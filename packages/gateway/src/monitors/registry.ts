@@ -237,6 +237,64 @@ function parseReportToBinding(raw: string | undefined): OriginRef | null | undef
 	return undefined;
 }
 
+function resolveReportToUpdate(
+	currentReportTo: OriginRef | null | undefined,
+	storedBinding: string | undefined,
+	storedProvenance: ReportToProvenance | undefined,
+	patch: {
+		readonly reportTo?: OriginRef | null;
+		readonly channelTarget?: MonitorChannelTarget | null;
+		readonly publication?: MonitorPublication;
+	},
+): {
+	readonly reportTo: OriginRef | null | undefined;
+	readonly binding?: { readonly raw: string | null };
+	readonly provenance?: ReportToProvenance | null;
+} {
+	if (patch.reportTo !== undefined) {
+		const reportTo = patch.reportTo;
+		return {
+			reportTo,
+			binding: { raw: JSON.stringify(reportTo) },
+			provenance: reportTo === null ? "null" : null,
+		};
+	}
+	if (!Object.hasOwn(patch, "channelTarget") && patch.publication === undefined) return { reportTo: currentReportTo };
+	const followsChannel = storedProvenance === "follow" || (storedBinding === undefined && storedProvenance !== "null");
+	if (!followsChannel) return { reportTo: currentReportTo };
+	const reportToChannelTarget = patch.publication !== undefined ? (patch.channelTarget ?? null) : patch.channelTarget;
+	const reportTo = defaultReportTo(reportToChannelTarget);
+	return {
+		reportTo,
+		binding: { raw: reportTo === undefined ? null : JSON.stringify(reportTo) },
+		provenance: "follow",
+	};
+}
+
+function decodePersistedRouting(
+	row: Pick<ReturnType<Store["monitors"]["rows"]>[number], "channel_target_json" | "publication_json">,
+	reportToJson: string | undefined,
+	reportToProvenance: ReportToProvenance | undefined,
+): {
+	readonly channelTarget: MonitorChannelTarget | null;
+	readonly publication: MonitorPublication | undefined;
+	readonly reportTo: OriginRef | null | undefined;
+} {
+	const channelTarget: MonitorChannelTarget | null = row.channel_target_json
+		? JSON.parse(row.channel_target_json)
+		: null;
+	return {
+		channelTarget,
+		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
+		reportTo:
+			reportToProvenance === "null"
+				? null
+				: reportToProvenance === "follow"
+					? defaultReportTo(channelTarget)
+					: parseReportToBinding(reportToJson),
+	};
+}
+
 function parseReportToProvenance(raw: string | undefined): ReportToProvenance | undefined {
 	return raw === "follow" || raw === "null" ? raw : undefined;
 }
@@ -518,6 +576,51 @@ export class MonitorRegistry {
 			continuousCoverage: this.#database.core.metaGet(coverageEnabledKey(monitorId)) === "true",
 		};
 	}
+	/**
+	 * Whether an update patch would change the monitor's output or report routing
+	 * (`reportTo`, `channelTarget`, `publication`). Reads persisted routing state
+	 * directly so a stored-but-unloadable row cannot bypass the routing authority gate.
+	 */
+	updateChangesRouting(monitorId: string, params: MonitorUpdateParams): boolean {
+		const row = this.#database.monitors.row(monitorId);
+		if (!row || !params || typeof params !== "object") return false;
+		if (params.reportTo === undefined && !Object.hasOwn(params, "channelTarget") && params.publication === undefined)
+			return false;
+		const reportToKey = monitorReportToMetaKey(monitorId);
+		const provenanceKey = monitorReportToProvenanceMetaKey(monitorId);
+		const storedBinding = this.#database.core.metaGet(reportToKey);
+		const storedProvenance = parseReportToProvenance(this.#database.core.metaGet(provenanceKey));
+		let channelTarget: MonitorChannelTarget | null;
+		let publication: MonitorPublication | undefined;
+		let currentReportTo: OriginRef | null | undefined;
+		try {
+			const decoded = decodePersistedRouting(row, storedBinding, storedProvenance);
+			channelTarget = decoded.channelTarget;
+			publication = decoded.publication;
+			currentReportTo = decoded.reportTo;
+		} catch {
+			// An update cannot load this row either; leave validation to the update itself.
+			return false;
+		}
+		const resolved = resolveReportToUpdate(currentReportTo, storedBinding, storedProvenance, params);
+		if (!isDeepStrictEqual(resolved.reportTo, currentReportTo)) return true;
+		if (resolved.provenance !== undefined) {
+			const nextStoredProvenance = resolved.provenance === null ? undefined : resolved.provenance;
+			if (nextStoredProvenance !== storedProvenance) return true;
+		}
+		if (params.publication !== undefined) {
+			if (!isDeepStrictEqual(params.channelTarget ?? null, channelTarget)) return true;
+			if (!isDeepStrictEqual(params.publication, publication)) return true;
+		} else if (Object.hasOwn(params, "channelTarget")) {
+			if (params.channelTarget === undefined) {
+				if (channelTarget !== null) return true;
+			} else {
+				if (!isDeepStrictEqual(params.channelTarget, channelTarget)) return true;
+				if (!isDeepStrictEqual(legacyPublication(params.channelTarget), publication)) return true;
+			}
+		}
+		return false;
+	}
 	#read(monitorId: string, checkCoverageCheckpoints = true) {
 		const row = this.#database.monitors.row(monitorId);
 		if (!row) return undefined;
@@ -599,24 +702,11 @@ export class MonitorRegistry {
 					: patch.channelTarget !== undefined
 						? { publication: legacyPublication(patch.channelTarget) }
 						: {};
-			const reportToChannelTarget =
-				patch.publication !== undefined ? (patch.channelTarget ?? null) : patch.channelTarget;
-			let reportTo = current.reportTo;
-			let binding: { readonly raw: string | null } | undefined;
-			let provenance: ReportToProvenance | null | undefined;
-			if (patch.reportTo !== undefined) {
-				reportTo = patch.reportTo;
-				binding = { raw: JSON.stringify(reportTo) };
-				provenance = reportTo === null ? "null" : null;
-			} else if (Object.hasOwn(patch, "channelTarget") || patch.publication !== undefined) {
-				const followsChannel =
-					storedProvenance === "follow" || (storedBinding === undefined && storedProvenance !== "null");
-				if (followsChannel) {
-					reportTo = defaultReportTo(reportToChannelTarget);
-					binding = { raw: reportTo === undefined ? null : JSON.stringify(reportTo) };
-					provenance = "follow";
-				}
-			}
+			const resolvedReportTo = resolveReportToUpdate(current.reportTo, storedBinding, storedProvenance, patch);
+			const reportTo = resolvedReportTo.reportTo;
+			const binding = resolvedReportTo.binding;
+			const provenance = resolvedReportTo.provenance;
+
 			const updated: MonitorRecord = {
 				...current,
 				...patch,
@@ -1167,9 +1257,7 @@ function rowToRecord(
 	checkCoverageCheckpoints = true,
 ): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
-	const channelTarget: MonitorChannelTarget | null = row.channel_target_json
-		? JSON.parse(row.channel_target_json)
-		: null;
+	const { channelTarget, publication, reportTo } = decodePersistedRouting(row, reportToJson, reportToProvenance);
 	const record: MonitorRecord = {
 		continuousCoverage,
 		monitorId: row.monitor_id,
@@ -1186,13 +1274,8 @@ function rowToRecord(
 		serviceTier: (row.service_tier as MonitorRecord["serviceTier"]) ?? undefined,
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
-		reportTo:
-			reportToProvenance === "null"
-				? null
-				: reportToProvenance === "follow"
-					? defaultReportTo(channelTarget)
-					: parseReportToBinding(reportToJson),
-		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
+		reportTo,
+		publication,
 		changeOnlyPolicy: Boolean(row.change_only_policy),
 		canonicalRepository: row.canonical_repository ?? undefined,
 		createdAt: row.created_at,

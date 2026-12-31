@@ -7115,6 +7115,114 @@ test("monitor verbs admit any current hosted session while enforcing token valid
 	}
 });
 
+test("non-owner hosted sessions cannot change monitor routing to redirect reports or published output", async () => {
+	const f = await workSocketFixture();
+	const operatorToken = "ac".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	const ownerOrigin = { platform: "discord", kind: "channel", conversationId: "results" } as const;
+	const ownerReportOrigin = { platform: "discord", kind: "channel", conversationId: "owner-report-target" } as const;
+	const otherOrigin = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "other-hosted-session",
+		peerId: "other",
+	} as const;
+	const ownerKey = originKey(ownerOrigin);
+	const otherKey = originKey(otherOrigin);
+	await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+	await f.port.bind({ originKey: otherKey, epoch: 0, repo: directory });
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `monitor-routing-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectSession = async (sessionToken: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], sessionToken } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const connectOperator = async (token: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], operatorToken: token } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const other = await connectSession(sessionPrincipalToken(f.database, otherKey, 0));
+	const owner = await connectSession(sessionPrincipalToken(f.database, ownerKey, 0));
+	const operator = await connectOperator(operatorToken);
+	const registry = new MonitorRegistry(f.database);
+	const trigger = { kind: "cron" as const, schedule: "0 0 1 1 *", timezone: "UTC" };
+	try {
+		const pinnedAdded = await request(owner, "monitor.add", {
+			name: "private-report-monitor",
+			trigger,
+			eventTypes: ["private.report"],
+			reportTo: ownerOrigin,
+		});
+		expect(pinnedAdded?.error).toBeUndefined();
+		const pinnedId = pinnedAdded?.result?.monitorId as string;
+		const followAdded = await request(owner, "monitor.add", {
+			name: "follow-channel-monitor",
+			trigger,
+			eventTypes: ["follow.report"],
+			channelTarget: { origin: ownerOrigin },
+		});
+		expect(followAdded?.error).toBeUndefined();
+		expect(followAdded?.result?.reportTo).toEqual(ownerOrigin);
+		const followId = followAdded?.result?.monitorId as string;
+		// A non-owner hosted session may operate an ordinary monitor, but must not redirect where its reports or output go.
+		expect(await request(other, "monitor.update", { monitorId: pinnedId, reportTo: otherOrigin })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(await request(other, "monitor.update", { monitorId: pinnedId, reportTo: null })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(
+			await request(other, "monitor.update", {
+				monitorId: pinnedId,
+				publication: { kind: "target", target: { origin: otherOrigin } },
+			}),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(
+			await request(other, "monitor.update", {
+				monitorId: followId,
+				channelTarget: { origin: otherOrigin },
+			}),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(registry.get(pinnedId)?.reportTo).toEqual(ownerOrigin);
+		expect(registry.get(followId)?.channelTarget).toEqual({ origin: ownerOrigin });
+		expect(registry.get(followId)?.reportTo).toEqual(ownerOrigin);
+		// Non-routing edits remain available to a current non-owner hosted session.
+		expect(await request(other, "monitor.update", { monitorId: pinnedId, enabled: false })).toMatchObject({
+			result: { monitorId: pinnedId },
+		});
+		// The configured owner session and a direct local operator may change routing.
+		expect(await request(owner, "monitor.update", { monitorId: pinnedId, reportTo: ownerReportOrigin })).toMatchObject({
+			result: { monitorId: pinnedId },
+		});
+		expect(registry.get(pinnedId)?.reportTo).toEqual(ownerReportOrigin);
+		expect(
+			await request(operator, "monitor.update", {
+				monitorId: followId,
+				channelTarget: { origin: ownerReportOrigin },
+			}),
+		).toMatchObject({ result: { monitorId: followId } });
+		expect(registry.get(followId)?.channelTarget).toEqual({ origin: ownerReportOrigin });
+		expect(registry.get(followId)?.reportTo).toEqual(ownerReportOrigin);
+	} finally {
+		other.close();
+		owner.close();
+		operator.close();
+		f.client.close();
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
+});
+
 test("monitor.list and monitor.inspect redact local canonical repository identities from tokenless, adapter, and non-owner session callers while revealing them to the owner and direct operators", async () => {
 	const f = await workSocketFixture();
 	const operatorToken = "ef".repeat(32);

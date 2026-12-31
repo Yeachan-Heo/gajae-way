@@ -3315,6 +3315,14 @@ async function handleRequest(
 					"monitor.update enabling continuous coverage or altering a continuous-coverage trigger requires direct local operator authority",
 				);
 			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
+			const changesRouting =
+				typeof params?.monitorId === "string" &&
+				runtime.registry.updateChangesRouting(params.monitorId, request.params as never);
+			if (changesRouting && !monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime))
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.update changing monitor routing requires the owner operator or direct local operator authority",
+				);
 			const prospectiveName = has("name") ? params?.name : target?.name;
 			const prospectiveEventTypes = has("eventTypes") ? params?.eventTypes : target?.eventTypes;
 			if (
