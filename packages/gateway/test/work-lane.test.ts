@@ -7617,15 +7617,28 @@ test("fact-shaped worker prose at the byte limit is not trusted as a report suff
 	}
 });
 
-test("legacy report revalidation preserves a fact-shaped token in a visible break part", () => {
-	const body = "[SILENT] private\n[BREAK]\npr=123";
+test("legacy report revalidation keeps unvalidated fact-shaped worker parts visible per BREAK", () => {
+	const head = "[lane a] completed: ";
+	const proofFor = (text: string) => ({ byteLength: Buffer.byteLength(text, "utf8") });
+	for (const workerPart of ["pr=123", "pr=123 head=1234567890ab pushed=true"]) {
+		const body = `[SILENT] private\n[BREAK]\n${workerPart}`;
+		expect(
+			reclassifyLegacyWorkReportText(`${head}${body}`, {
+				disposition: "available",
+				excerpt: body,
+				proof: proofFor(body),
+			}),
+		).toBe(`${head}${workerPart}`);
+	}
+	const workerBody = "[SILENT] private\n[BREAK]\npr=123";
+	const realSuffix = " head=1234567890ab pushed=true completion_check_waiting";
 	expect(
-		reclassifyLegacyWorkReportText(`[lane a] completed: ${body}`, {
+		reclassifyLegacyWorkReportText(`${head}${workerBody}${realSuffix}`, {
 			disposition: "available",
-			excerpt: body,
-			proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			excerpt: workerBody,
+			proof: proofFor(workerBody),
 		}),
-	).toBe("[lane a] completed: pr=123");
+	).toBe(`${head}pr=123${realSuffix}`);
 });
 
 test("legacy delivery revalidation ignores non-work text that starts with a lane header", async () => {
