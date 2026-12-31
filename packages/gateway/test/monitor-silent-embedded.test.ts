@@ -67,8 +67,7 @@ function eventsFromPrompt(text: string): Array<{ eventId: string }> {
 const stage = (db: Store, id: string) => db.monitors.eventRows().find((row) => row.event_id === id)?.stage;
 
 describe("isSilentOutput integration (issue #338: propagate.ts must use the closing-marker grammar)", () => {
-	test("note with a reasoning preamble closed by [SILENT] is NOT delivered", async () => {
-		const readinessSuccesses: Array<{ originKey: string; at: number }> = [];
+	test("deliver true with a reasoning preamble closed by [SILENT] is rejected, never delivered", async () => {
 		const {
 			propagator,
 			monitor,
@@ -76,22 +75,24 @@ describe("isSilentOutput integration (issue #338: propagate.ts must use the clos
 		} = await harness(
 			async (_id, text) =>
 				JSON.stringify(
-					eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Nothing new since last sweep.\n\n[SILENT]" })),
+					eventsFromPrompt(text).map(({ eventId }) => ({
+						eventId,
+						note: "Nothing new since last sweep.\n\n[SILENT]",
+						deliver: true,
+					})),
 				),
 			{
 				ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } },
-				onReadinessSuccess: (input) => readinessSuccesses.push(input),
 			},
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
-		for (let attempt = 0; attempt < 100 && db!.monitors.authoredOutput(eventId) === undefined; attempt++)
+		for (let attempt = 0; attempt < 100 && db!.monitors.eventGet(eventId)?.stage !== "failed_no_retry"; attempt++)
 			await Bun.sleep(10);
 		await propagator.drain();
-		expect(db!.monitors.authoredOutput(eventId)).toBe("Nothing new since last sweep.\n\n[SILENT]");
-		expect(stage(db!, eventId)).toBe("authored_no_delivery");
+		expect(stage(db!, eventId)).toBe("failed_no_retry");
+		expect(db!.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(db!.monitors.failure(eventId)?.code).toStartWith("authoring_response_invalid");
 		expect(db!.outbox.rows()).toHaveLength(0);
-		expect(readinessSuccesses).toHaveLength(1);
-		expect(Number.isFinite(readinessSuccesses[0]?.at)).toBe(true);
 	});
 
 	test("successful dispatch with no delivery target clears monitor readiness", async () => {
@@ -102,7 +103,7 @@ describe("isSilentOutput integration (issue #338: propagate.ts must use the clos
 			database: db,
 		} = await harness(
 			async (_id, text) =>
-				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "completed" }))),
+				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "completed", deliver: true }))),
 			{ onReadinessSuccess: (input) => readinessSuccesses.push(input) },
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
@@ -125,6 +126,7 @@ describe("isSilentOutput integration (issue #338: propagate.ts must use the clos
 					eventsFromPrompt(text).map(({ eventId }) => ({
 						eventId,
 						note: "Please see [SILENT] in docs for details",
+						deliver: true,
 					})),
 				),
 			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
@@ -138,21 +140,24 @@ describe("isSilentOutput integration (issue #338: propagate.ts must use the clos
 		expect(db!.outbox.rows()).toHaveLength(1);
 	});
 
-	test("only [SILENT] token (exact match) is also silent", async () => {
+	test("deliver false with a silence marker is rejected, never persisted or sent", async () => {
 		const {
 			propagator,
 			monitor,
 			database: db,
 		} = await harness(
-			async (_id, text) => JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" }))),
+			async (_id, text) =>
+				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]", deliver: false }))),
 			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
 		);
 		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
-		for (let attempt = 0; attempt < 100 && db!.monitors.authoredOutput(eventId) === undefined; attempt++)
+		for (let attempt = 0; attempt < 100 && db!.monitors.eventGet(eventId)?.stage !== "failed_no_retry"; attempt++)
 			await Bun.sleep(10);
 		await propagator.drain();
-		expect(db!.monitors.authoredOutput(eventId)).toBe("[SILENT]");
-		expect(stage(db!, eventId)).toBe("authored_no_delivery");
+		expect(db!.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(stage(db!, eventId)).toBe("failed_no_retry");
+		expect(db!.monitors.failure(eventId)?.code).toStartWith("authoring_response_invalid");
+		expect(db!.monitors.eventSettlement(eventId)).toBeDefined();
 		expect(db!.outbox.rows()).toHaveLength(0);
 	});
 });

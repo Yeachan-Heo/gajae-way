@@ -43,6 +43,21 @@ function pidAlive(pid: number): boolean {
 	}
 }
 
+async function waitForPidFile(path: string, timeoutMs = 1_000): Promise<number> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const raw = await Bun.file(path)
+			.text()
+			.catch(() => "");
+		if (/^\d+\n$/.test(raw)) {
+			const pid = Number(raw.trim());
+			if (Number.isSafeInteger(pid) && pid > 0) return pid;
+		}
+		await Bun.sleep(5);
+	}
+	throw new Error(`pid file ${path} did not contain a complete positive pid within ${timeoutMs}ms`);
+}
+
 async function waitForPidGone(pid: number, timeoutMs = 2_000): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
@@ -65,9 +80,17 @@ async function hangingAgyProbe(): Promise<{
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-agy-status-probe-"));
 	const exe = join(directory, "agy");
 	const pidPath = join(directory, "probe.pid");
-	await writeFile(exe, ["#!/bin/sh", `printf '%s\\n' "$$" > "$AGY_TEST_PID_FILE"`, "exec sleep 60", ""].join("\n"), {
-		mode: 0o700,
-	});
+	await writeFile(
+		exe,
+		[
+			"#!/bin/sh",
+			'printf \'%s\\n\' "$$" > "$AGY_TEST_PID_FILE.tmp"',
+			'mv "$AGY_TEST_PID_FILE.tmp" "$AGY_TEST_PID_FILE"',
+			"exec sleep 60",
+			"",
+		].join("\n"),
+		{ mode: 0o700 },
+	);
 	return { directory, exe, env: { PATH: process.env.PATH ?? "", AGY_TEST_PID_FILE: pidPath }, pidPath };
 }
 
@@ -416,8 +439,9 @@ test("a hanging agy server status probe is bounded, reaped, and trips the watchd
 		// Each probe is bounded by its deadline, so three hangs trip the watchdog quickly
 		// instead of parking on a wedged server forever.
 		expect(Date.now() - started).toBeLessThan(5_000);
-		const probePid = Number((await readFile(pidPath, "utf8")).trim());
+		const probePid = await waitForPidFile(pidPath);
 		expect(Number.isSafeInteger(probePid)).toBe(true);
+		expect(probePid).toBeGreaterThan(0);
 		expect(await waitForPidGone(probePid)).toBe(true);
 		expect(lines.some((line) => line.startsWith("agy_server_status_probe_reap_failed"))).toBe(false);
 	} finally {
@@ -470,9 +494,9 @@ test("aborting the watchdog kills and reaps an in-flight agy status probe", asyn
 			probeTimeoutMs: 30_000,
 			probeReapMs: 500,
 		});
-		expect(await waitForFile(pidPath)).toBe(true);
-		const probePid = Number((await readFile(pidPath, "utf8")).trim());
+		const probePid = await waitForPidFile(pidPath);
 		expect(Number.isSafeInteger(probePid)).toBe(true);
+		expect(probePid).toBeGreaterThan(0);
 		abort.abort();
 		expect(await watching).toBeUndefined();
 		expect(await waitForPidGone(probePid)).toBe(true);

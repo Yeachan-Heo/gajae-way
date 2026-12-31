@@ -12,6 +12,7 @@ import {
 	MAX_FRAME_BYTES,
 	MAX_REQUEST_ID_BYTES,
 	type MemoryOperationStatusResult,
+	monitorSessionOrigin,
 	OrderedFrameWriter,
 	originKey,
 	type PromptImage,
@@ -386,7 +387,7 @@ test("gateway.status stays responsive while monitor authoring is in flight (#998
 		respond: async () => {
 			entered?.();
 			await parked;
-			return JSON.stringify([{ eventId, note: "authored after status probe" }]);
+			return JSON.stringify([{ eventId, note: "authored after status probe", deliver: true }]);
 		},
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
@@ -1278,7 +1279,7 @@ test("confirming a valid note does not clear contract-unmet failures in its moni
 				firedAt: new Date().toISOString(),
 			});
 			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
-			database.monitors.authoredOutputCreate(tx, eventId, output);
+			database.monitors.authoredOutputCreate(tx, eventId, output, true);
 		});
 	};
 	for (let index = 0; index < 3; index++) {
@@ -1395,7 +1396,7 @@ test("delivery sweep expirations degrade delivery readiness, including monitor b
 				firedAt: new Date().toISOString(),
 			});
 			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
-			database.monitors.authoredOutputCreate(tx, eventId, "monitor report");
+			database.monitors.authoredOutputCreate(tx, eventId, "monitor report", true);
 		});
 		expect(
 			ledger.createPending({
@@ -1583,7 +1584,7 @@ test("an expired monitor delivery fails its authored events with evidence; a con
 			firedAt: new Date().toISOString(),
 		});
 		database.monitors.eventUpdate(tx, eventId, "authored", batchId);
-		database.monitors.authoredOutputCreate(tx, eventId, "report");
+		database.monitors.authoredOutputCreate(tx, eventId, "report", true);
 	});
 	const origin = { platform: "loopback", kind: "loopback", conversationId: "loopback" } as const;
 	const deliveryId = "monitor-delivery";
@@ -1731,6 +1732,86 @@ test("the sweep expires a stale unsettled row and alerts once even with no adapt
 		expect(logs.filter((line) => line.startsWith("delivery_expired deliveryId=orphan"))).toEqual([
 			"delivery_expired deliveryId=orphan origin=discord/channel/c attempts=2 reason=age",
 		]);
+	} finally {
+		console.error = originalError;
+	}
+});
+
+test("stale failed_ambiguous age expirations suppress the owner DM burst while fresh expirations still notify", async () => {
+	const logs: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => logs.push(values.map(String).join(" "));
+	const ownerTarget = {
+		origin: { platform: "discord" as const, kind: "dm" as const, conversationId: "owner", peerId: "owner" },
+	};
+	try {
+		const { client, config, database } = await startDeliveryServer({ ownerTarget, deliverySweepIntervalMs: 20 });
+		const ledger = new DeliveryService(database);
+		const deliveryOriginKey = "discord/dm/stale/peer=owner";
+		const staleIds: string[] = [];
+		for (let index = 0; index < 7; index++) {
+			const deliveryId = `stale-ambiguous-${index}`;
+			staleIds.push(deliveryId);
+			ledger.createPending({
+				deliveryId,
+				turnId: `turn-${deliveryId}`,
+				originKey: deliveryOriginKey,
+				payloadJson: "{}",
+			});
+			ledger.fail(deliveryId, true, "send unknown");
+		}
+		const freshId = "recent-ambiguous";
+		ledger.createPending({
+			deliveryId: freshId,
+			turnId: `turn-${freshId}`,
+			originKey: deliveryOriginKey,
+			payloadJson: "{}",
+		});
+		ledger.fail(freshId, true, "send unknown");
+		const oldAt = new Date(Date.now() - 103 * 24 * 60 * 60_000).toISOString();
+		const freshAt = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+		// Created long ago but requeued by an operator just now: losing it again is a fresh incident.
+		const requeuedId = "requeued-old";
+		ledger.createPending({
+			deliveryId: requeuedId,
+			turnId: `turn-${requeuedId}`,
+			originKey: deliveryOriginKey,
+			payloadJson: "{}",
+		});
+		const raw = new Database(config.dbPath);
+		raw
+			.query("UPDATE deliveries SET created_at = ?, updated_at = ? WHERE delivery_id LIKE 'stale-ambiguous-%'")
+			.run(oldAt, oldAt);
+		raw
+			.query("UPDATE deliveries SET created_at = ?, updated_at = ? WHERE delivery_id = ?")
+			.run(freshAt, freshAt, freshId);
+		raw.query("UPDATE deliveries SET created_at = ? WHERE delivery_id = ?").run(oldAt, requeuedId);
+		raw.close();
+		for (let attempt = 0; attempt < 400 && ledger.get(freshId)?.state !== "expired"; attempt++) await Bun.sleep(5);
+		expect(ledger.get(freshId)?.state).toBe("expired");
+		for (const id of staleIds) expect(ledger.get(id)?.state).toBe("expired");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) => frame.event === "chat.message" && String(frame.payload?.text ?? "").includes(freshId),
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		await Bun.sleep(100);
+		const notices = client.frames
+			.filter(
+				(frame) => frame.event === "chat.message" && String(frame.payload?.text ?? "").includes("[delivery lost]"),
+			)
+			.map((frame) => String(frame.payload?.text));
+		expect(notices).toHaveLength(2);
+		for (const id of [freshId, requeuedId])
+			expect(notices.filter((text) => text.includes(`gajaeway ops redeliver ${id}`))).toHaveLength(1);
+		for (const id of staleIds) expect(notices.some((text) => text.includes(id))).toBe(false);
+		for (const line of logs.filter((entry) => entry.startsWith("delivery_expired deliveryId=stale-ambiguous-")))
+			expect(line).toContain("stale=true owner_notice=suppressed");
+		client.close();
 	} finally {
 		console.error = originalError;
 	}
@@ -6229,7 +6310,19 @@ test("a fresh session's first turn carries recent conversation history, a later 
 			receivedAt: new Date(Date.now() - 30_000).toISOString(),
 		}),
 	);
-	database.transaction((tx) => database.inbox.contextCommitWindow(tx, key, ["old-1", "old-2", "old-3", "old-img"], 0));
+	database.transaction((tx) =>
+		database.inbox.contextRecord(tx, {
+			messageId: "old-img-bracket",
+			originKey: key,
+			authorId: "owner",
+			authorName: "bellman",
+			body: "[image · report].pdf · 20.1 KB · https://cdn.discordapp.com/attachments/1/2/report.pdf?ex=secret]",
+			receivedAt: new Date(Date.now() - 25_000).toISOString(),
+		}),
+	);
+	database.transaction((tx) =>
+		database.inbox.contextCommitWindow(tx, key, ["old-1", "old-2", "old-3", "old-img", "old-img-bracket"], 0),
+	);
 	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 	const client = await connect(config.socketPath);
 	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
@@ -6255,7 +6348,11 @@ test("a fresh session's first turn carries recent conversation history, a later 
 	// A replayed attachment keeps its label but never its url: the model must not
 	// re-fetch a days-old screenshot and treat it as the current message.
 	expect(turns[0]).toContain("[image · shot.png · 20.1 KB · past attachment; not part of this message, do not fetch]");
+	expect(turns[0]).toContain(
+		"[image · report].pdf · 20.1 KB · past attachment; not part of this message, do not fetch]",
+	);
 	expect(turns[0]).not.toContain("cdn.discordapp.com");
+	expect(turns[0]).not.toContain("ex=secret");
 	say("n2", "follow-up");
 	for (let attempt = 0; attempt < 400 && turns.length < 2; attempt++) await Bun.sleep(10);
 	expect(turns[1]).not.toContain("[Recent conversation history");
@@ -6847,6 +6944,372 @@ test("socket work.quarantine.lift rejects hosted session principals and accepts 
 		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
 		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
 	}
+	f.client.close();
+});
+
+async function seedUnprovenDisposeLane(
+	f: Awaited<ReturnType<typeof workSocketFixture>>,
+	name: string,
+	options: { repository?: string } = {},
+) {
+	const identity = laneJobIdentity(name);
+	const opRef = `op-${crypto.randomUUID()}`;
+	const attemptSessionId = crypto.randomUUID();
+	const closed = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({
+				jobId: identity.jobId,
+				branch: `work/${name}`,
+				worktreePath: directory,
+				...(options.repository === undefined ? {} : { repository: options.repository }),
+			}),
+			{ opRef, sessionId: attemptSessionId, startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "terminal_uncertain",
+		endedAt: new Date().toISOString(),
+	});
+	const record = { ...closed, state: "awaiting_operator" as const };
+	f.database.transaction((tx) => {
+		f.database.work.putLaneJob(tx, {
+			...record,
+			laneKey: identity.laneKey,
+			json: JSON.stringify(record),
+		});
+	});
+	return {
+		identity,
+		attemptSessionId,
+		params: {
+			name,
+			opRef,
+			reason: "disowned session reconciled",
+			evidence: "review:1022",
+			key: `${name}-1`,
+		},
+		state: () => parseLaneJobRecord(f.database.work.laneJobJson(identity.jobId)!).state,
+		json: () => f.database.work.laneJobJson(identity.jobId),
+	};
+}
+
+async function requestWorkDispose(
+	client: Awaited<ReturnType<typeof connect>>,
+	id: string,
+	params: Record<string, unknown>,
+) {
+	client.send({ v: "0.1", type: "request", id, verb: "work.dispose", params });
+	await waitFrame(client.frames, id);
+	return client.frames.find((frame) => frame.id === id);
+}
+
+test("socket work.dispose acceptUnprovenExit rejects authenticated session and adapter connections omitting callerSessionId", async () => {
+	const f = await workSocketFixture();
+	const lane = await seedUnprovenDisposeLane(f, "dispose-session");
+	let sequence = 0;
+	const ownerOrigin = f.config.ownerTarget?.origin;
+	if (!ownerOrigin) throw new Error("fixture owner target missing");
+	const ownerKey = originKey(ownerOrigin);
+	const ownerBinding = await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+
+	// A hosted session client is a session caller even when it omits callerSessionId.
+	const session = await connect(f.config.socketPath);
+	session.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], sessionToken: sessionPrincipalToken(f.database, ownerKey, 0) },
+	});
+	await waitFor(session.frames, 1);
+	const sessionOmitted = await requestWorkDispose(session, `dispose-${sequence++}`, {
+		...lane.params,
+		acceptUnprovenExit: true,
+	});
+	expect(sessionOmitted.error).toMatchObject({ code: "unauthorized" });
+	expect(sessionOmitted.error.message).toContain("acceptUnprovenExit");
+	expect(lane.state()).toBe("awaiting_operator");
+	const sessionMismatch = await requestWorkDispose(session, `dispose-${sequence++}`, {
+		...lane.params,
+		callerSessionId: crypto.randomUUID(),
+		acceptUnprovenExit: true,
+	});
+	expect(sessionMismatch.error).toMatchObject({
+		code: "unauthorized",
+		message: "caller session does not match authenticated conversation",
+	});
+	expect(lane.state()).toBe("awaiting_operator");
+	const sessionMatching = await requestWorkDispose(session, `dispose-${sequence++}`, {
+		...lane.params,
+		callerSessionId: ownerBinding.sessionId,
+		acceptUnprovenExit: true,
+	});
+	expect(sessionMatching.error).toMatchObject({ code: "unauthorized" });
+	expect(sessionMatching.error.message).toContain("acceptUnprovenExit");
+	expect(lane.state()).toBe("awaiting_operator");
+	session.close();
+
+	// An adapter connection is not a local operator either, with or without a hint.
+	const adapter = await connect(f.config.socketPath);
+	adapter.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
+	await waitFor(adapter.frames, 1);
+	expect(
+		(await requestWorkDispose(adapter, `dispose-${sequence++}`, { ...lane.params, acceptUnprovenExit: true })).error
+			?.code,
+	).toBe("unauthorized");
+	expect(lane.state()).toBe("awaiting_operator");
+	expect(
+		(
+			await requestWorkDispose(adapter, `dispose-${sequence++}`, {
+				...lane.params,
+				callerSessionId: ownerBinding.sessionId,
+				acceptUnprovenExit: true,
+			})
+		).error?.code,
+	).toBe("unauthorized");
+	expect(lane.state()).toBe("awaiting_operator");
+	adapter.close();
+
+	// A token-less socket connection cannot use a callerSessionId hint for either override or normal disposal.
+	const unchanged = lane.json();
+	expect(
+		(await requestWorkDispose(f.client, `dispose-${sequence++}`, { ...lane.params, acceptUnprovenExit: true })).error
+			?.code,
+	).toBe("unauthorized");
+	expect(
+		(
+			await requestWorkDispose(f.client, `dispose-${sequence++}`, {
+				...lane.params,
+				callerSessionId: ownerBinding.sessionId,
+				acceptUnprovenExit: true,
+				dryRun: true,
+			})
+		).error?.code,
+	).toBe("unauthorized");
+	expect(
+		(
+			await requestWorkDispose(f.client, `dispose-${sequence++}`, {
+				...lane.params,
+				callerSessionId: ownerBinding.sessionId,
+			})
+		).error?.code,
+	).toBe("unauthorized");
+	expect(lane.json()).toBe(unchanged);
+	expect(lane.state()).toBe("awaiting_operator");
+	f.client.close();
+});
+
+test("socket work.dispose acceptUnprovenExit accepts a verified local-operator connection", async () => {
+	const f = await workSocketFixture();
+	const lane = await seedUnprovenDisposeLane(f, "dispose-operator");
+	const operatorToken = "8c".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	try {
+		const operator = await connect(f.config.socketPath);
+		operator.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], operatorToken },
+		});
+		await waitFor(operator.frames, 1);
+		const accepted = await requestWorkDispose(operator, "dispose-operator-1", {
+			...lane.params,
+			acceptUnprovenExit: true,
+		});
+		expect(accepted.error).toBeUndefined();
+		expect(accepted.result).toMatchObject({
+			jobId: lane.identity.jobId,
+			eligible: true,
+			dryRun: false,
+			disposition: { actor: "local-operator", executionEndUnproven: true },
+		});
+		expect(lane.state()).toBe("disposed");
+		operator.close();
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
+	f.client.close();
+});
+
+test("socket work.dispose acceptUnprovenExit rejects combined credentials and stale session principals", async () => {
+	const f = await workSocketFixture();
+	const lane = await seedUnprovenDisposeLane(f, "dispose-combined");
+	const operatorToken = "8d".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	try {
+		const ownerOrigin = f.config.ownerTarget?.origin;
+		if (!ownerOrigin) throw new Error("fixture owner target missing");
+		const ownerKey = originKey(ownerOrigin);
+		const ownerBinding = await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+		let sequence = 0;
+
+		// Adapter + valid operator token is still an adapter connection.
+		const adapter = await connect(f.config.socketPath);
+		adapter.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" }, operatorToken },
+		});
+		await waitFor(adapter.frames, 1);
+		expect(
+			(await requestWorkDispose(adapter, `dispose-${sequence++}`, { ...lane.params, acceptUnprovenExit: true })).error
+				?.code,
+		).toBe("unauthorized");
+		expect(lane.state()).toBe("awaiting_operator");
+		adapter.close();
+
+		// A stale/invalid session token is still a declared session connection.
+		const stale = await connect(f.config.socketPath);
+		stale.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], sessionToken: "gwp1.invalid.invalid", operatorToken },
+		});
+		await waitFor(stale.frames, 1);
+		expect(
+			(await requestWorkDispose(stale, `dispose-${sequence++}`, { ...lane.params, acceptUnprovenExit: true })).error
+				?.code,
+		).toBe("unauthorized");
+		expect(lane.state()).toBe("awaiting_operator");
+		stale.close();
+
+		// A valid session principal + operator token is still a session caller.
+		const combined = await connect(f.config.socketPath);
+		combined.send({
+			v: "0.1",
+			type: "hello",
+			payload: {
+				supportedVersions: ["0.1"],
+				sessionToken: sessionPrincipalToken(f.database, ownerKey, 0),
+				operatorToken,
+			},
+		});
+		await waitFor(combined.frames, 1);
+		const combinedResult = await requestWorkDispose(combined, `dispose-${sequence++}`, {
+			...lane.params,
+			acceptUnprovenExit: true,
+		});
+		expect(combinedResult.error).toMatchObject({ code: "unauthorized" });
+		expect(combinedResult.error.message).toContain("acceptUnprovenExit");
+		expect(lane.state()).toBe("awaiting_operator");
+
+		// An epoch rotation invalidates the connection's authenticated principal.
+		f.database.transaction((tx) => f.database.bindings.rotateEpoch(tx, ownerKey));
+		const rotated = await requestWorkDispose(combined, `dispose-${sequence++}`, {
+			...lane.params,
+			callerSessionId: ownerBinding.sessionId,
+			acceptUnprovenExit: true,
+		});
+		expect(rotated.error).toMatchObject({
+			code: "unauthorized",
+			message: "authenticated session principal is no longer bound",
+		});
+		expect(lane.state()).toBe("awaiting_operator");
+		combined.close();
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
+	f.client.close();
+});
+
+test("socket work.dispose derives owner disposal authority from the authenticated session principal", async () => {
+	const f = await workSocketFixture();
+	const ownerOrigin = f.config.ownerTarget?.origin;
+	if (!ownerOrigin) throw new Error("fixture owner target missing");
+	const ownerKey = originKey(ownerOrigin);
+	const ownerBinding = await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+	const omitLane = await seedUnprovenDisposeLane(f, "dispose-owner-omit");
+	const matchLane = await seedUnprovenDisposeLane(f, "dispose-owner-match");
+	const mismatchLane = await seedUnprovenDisposeLane(f, "dispose-owner-mismatch");
+	for (const lane of [omitLane, matchLane, mismatchLane]) f.port.setHostExited(lane.attemptSessionId, true);
+	const session = await connect(f.config.socketPath);
+	session.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], sessionToken: sessionPrincipalToken(f.database, ownerKey, 0) },
+	});
+	await waitFor(session.frames, 1);
+
+	const mismatch = await requestWorkDispose(session, "dispose-owner-1", {
+		...mismatchLane.params,
+		callerSessionId: crypto.randomUUID(),
+	});
+	expect(mismatch.error).toMatchObject({
+		code: "unauthorized",
+		message: "caller session does not match authenticated conversation",
+	});
+	expect(mismatchLane.state()).toBe("awaiting_operator");
+
+	const omitted = await requestWorkDispose(session, "dispose-owner-2", omitLane.params);
+	expect(omitted.error).toBeUndefined();
+	expect(omitted.result).toMatchObject({
+		eligible: true,
+		dryRun: false,
+		disposition: { actor: ownerKey },
+	});
+	expect(omitLane.state()).toBe("disposed");
+
+	const matching = await requestWorkDispose(session, "dispose-owner-3", {
+		...matchLane.params,
+		callerSessionId: ownerBinding.sessionId,
+	});
+	expect(matching.error).toBeUndefined();
+	expect(matching.result).toMatchObject({ disposition: { actor: ownerKey } });
+	expect(matchLane.state()).toBe("disposed");
+	session.close();
+	f.client.close();
+});
+
+test("socket work.dispose derives monitor disposal authority from a matching authenticated session principal", async () => {
+	const f = await workSocketFixture();
+	const lane = await seedUnprovenDisposeLane(f, "dispose-monitor", {
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	f.port.setHostExited(lane.attemptSessionId, true);
+	const eventType = "repo-followup.clawhip.hourly";
+	const monitorOrigin = monitorSessionOrigin("monitor-clawhip", eventType);
+	f.database.transaction((tx) =>
+		f.database.monitors.create(tx, {
+			id: "monitor-clawhip",
+			name: "repo-followup-clawhip",
+			triggerJson: JSON.stringify({ kind: "cron", schedule: "0 * * * *", timezone: "UTC" }),
+			eventTypesJson: JSON.stringify([eventType]),
+			burstPolicy: "coalesce",
+			overlap: "queue",
+			channelTargetJson: JSON.stringify({
+				origin: { platform: "discord", kind: "channel", conversationId: "clawhip-channel" },
+			}),
+			enabled: true,
+			instruction: null,
+			modelJson: null,
+			serviceTier: null,
+			procedureFilesJson: null,
+			canonicalRepository: "acme/clawhip",
+		}),
+	);
+	const monitorKey = originKey(monitorOrigin);
+	await f.port.bind({ originKey: monitorKey, epoch: 0, repo: directory });
+	const session = await connect(f.config.socketPath);
+	session.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], sessionToken: sessionPrincipalToken(f.database, monitorKey, 0) },
+	});
+	await waitFor(session.frames, 1);
+	const result = await requestWorkDispose(session, "dispose-monitor-1", lane.params);
+	expect(result.error).toBeUndefined();
+	expect(result.result).toMatchObject({
+		eligible: true,
+		dryRun: false,
+		disposition: { actor: monitorKey },
+	});
+	expect(lane.state()).toBe("disposed");
+	session.close();
 	f.client.close();
 });
 

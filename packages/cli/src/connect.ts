@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { parseConfigFile } from "@gajae-gateway/protocol";
 import { type BrowserOpener, isSafeBrowserUrl, openBrowserUrl } from "./browser";
 import {
 	type FetchLike,
@@ -20,7 +21,7 @@ export const CONNECT_ENV = {
 } as const;
 
 export const CONNECT_USAGE =
-	"usage: gajaeway connect slack [--relay-url URL] [--engine gjc|agy] [--owner ID[,ID...]] [--no-browser] [--timeout-ms N]";
+	"usage: gajaeway connect slack [--relay-url URL] [--engine gjc|agy|claude|codex] [--owner ID[,ID...]] [--no-browser] [--timeout-ms N]";
 
 export interface ParsedConnectArgs {
 	readonly platform: ConnectPlatform;
@@ -33,6 +34,7 @@ export interface ParsedConnectArgs {
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
+const ACK_TIMEOUT_MS = 5_000;
 
 export function parseConnectArgs(args: readonly string[]): ParsedConnectArgs {
 	const [platformRaw, ...rest] = args;
@@ -127,6 +129,15 @@ export interface ConnectResult {
 	readonly written: readonly string[];
 }
 
+function assertValidGatewayConfig(config: Record<string, unknown>, configPath: string): void {
+	try {
+		parseConfigFile(config);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new SetupError(`refusing to write invalid configuration to ${configPath}: ${detail}`);
+	}
+}
+
 export async function runConnect(args: readonly string[], options: RunConnectOptions): Promise<ConnectResult> {
 	const parsed = parseConnectArgs(args);
 	const env = options.env ?? process.env;
@@ -145,13 +156,19 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 	// malformed, or incompatible with the requested engine transition.
 	const existingConfig = await readJsonObject(configPath);
 	const existingAdapter = await readJsonObject(adapterPath);
-	const { agyExecutableToPersist } = await validateEngineConfigTransition({
+	const { engineSection } = await validateEngineConfigTransition({
 		home: options.home,
 		configPath,
 		existingConfig,
 		engine: parsed.engine,
 		env,
 	});
+	const previewConfig: Record<string, unknown> = {
+		...(existingConfig ?? { schemaVersion: 1 }),
+		schemaVersion: 1,
+		...(parsed.engine ? { engine: parsed.engine } : {}),
+	};
+	assertValidGatewayConfig(previewConfig, configPath);
 
 	const fetcher = options.fetch ?? ((input, init) => fetch(input, init));
 	const openUrl = options.openUrl ?? openBrowserUrl;
@@ -161,12 +178,30 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 
 	const secrets: string[] = [];
 	try {
-		const createRes = await fetcher(`${relayUrl}/v1/connect/sessions`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ platform: parsed.platform }),
-		});
-		const created = (await createRes.json().catch(() => ({}))) as Record<string, unknown>;
+		const deadline = Date.now() + parsed.timeoutMs;
+		const createController = new AbortController();
+		const createAbortTimer = setTimeout(() => createController.abort(), Math.max(0, deadline - Date.now()));
+		let createRes: Response;
+		let created: Record<string, unknown>;
+		try {
+			createRes = await fetcher(`${relayUrl}/v1/connect/sessions`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ platform: parsed.platform }),
+				signal: createController.signal,
+			});
+			created = (await createRes.json().catch(() => ({}))) as Record<string, unknown>;
+		} catch (err) {
+			if (createController.signal.aborted) {
+				throw new SetupError(`timed out waiting for ${parsed.platform} OAuth authorization`);
+			}
+			throw err;
+		} finally {
+			clearTimeout(createAbortTimer);
+		}
+		if (createController.signal.aborted) {
+			throw new SetupError(`timed out waiting for ${parsed.platform} OAuth authorization`);
+		}
 		if (
 			!createRes.ok ||
 			typeof created.sessionId !== "string" ||
@@ -177,7 +212,12 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 			const detail = typeof created.error === "string" ? created.error : `http_${createRes.status}`;
 			throw new SetupError(`relay could not start ${parsed.platform} connect session (${detail})`);
 		}
-		const verifyOrigin = new URL(created.verificationUrl).origin;
+		let verifyOrigin: string;
+		try {
+			verifyOrigin = new URL(created.verificationUrl).origin;
+		} catch {
+			throw new SetupError("relay returned an invalid verificationUrl");
+		}
 		if (verifyOrigin !== new URL(relayUrl).origin) {
 			throw new SetupError("relay returned a verificationUrl on an unexpected origin");
 		}
@@ -187,19 +227,40 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 		log(`1. Open this link to connect ${parsed.platform}:`);
 		log(`   ${created.verificationUrl}`);
 		log(`2. Enter this one-time verification code from your terminal: ${created.userCode}`);
+		log("   Never enter a code sent to you by someone else.");
 		log("");
 		if (!parsed.noBrowser) {
 			const opened = await openUrl(created.verificationUrl);
 			if (opened) log("Opened in your browser. Waiting for authorization...");
 		}
 
-		const deadline = Date.now() + parsed.timeoutMs;
+		const sessionUrl = `${relayUrl}/v1/connect/sessions/${encodeURIComponent(created.sessionId)}`;
 		let credentials: Record<string, unknown> | undefined;
+		let lastPollError: string | undefined;
 		while (Date.now() < deadline) {
-			const pollRes = await fetcher(`${relayUrl}/v1/connect/sessions/${encodeURIComponent(created.sessionId)}`, {
-				headers: { authorization: `Bearer ${created.pollSecret}` },
-			});
-			const polled = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
+			const remainingMs = deadline - Date.now();
+			if (remainingMs <= 0) break;
+			const controller = new AbortController();
+			const abortTimer = setTimeout(() => controller.abort(), remainingMs);
+			let pollRes: Response;
+			let polled: Record<string, unknown>;
+			try {
+				pollRes = await fetcher(sessionUrl, {
+					headers: { authorization: `Bearer ${created.pollSecret}` },
+					signal: controller.signal,
+				});
+				polled = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
+			} catch (err) {
+				if (controller.signal.aborted) break;
+				// The relay keeps the result until it is acknowledged, so a dropped poll is retryable
+				// while this run continues polling.
+				lastPollError = err instanceof Error ? err.message : String(err);
+				await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+				continue;
+			} finally {
+				clearTimeout(abortTimer);
+			}
+			if (controller.signal.aborted) break;
 			if (!pollRes.ok) {
 				const detail = typeof polled.error === "string" ? polled.error : `http_${pollRes.status}`;
 				throw new SetupError(`relay pairing failed (${detail})`);
@@ -211,10 +272,14 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 				credentials = polled.credentials as Record<string, unknown>;
 				break;
 			}
-			await sleep(pollIntervalMs);
+			const waitMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
+			if (waitMs <= 0) break;
+			await sleep(waitMs);
 		}
 		if (!credentials) {
-			throw new SetupError(`timed out waiting for ${parsed.platform} OAuth authorization`);
+			throw new SetupError(
+				`timed out waiting for ${parsed.platform} OAuth authorization${lastPollError ? ` (last connection error: ${lastPollError})` : ""}`,
+			);
 		}
 
 		const relayToken = typeof credentials.relayToken === "string" ? credentials.relayToken : undefined;
@@ -225,13 +290,6 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 		}
 		secrets.push(relayToken, botToken);
 
-		const secretsDir = join(options.home, "secrets");
-		await mkdir(options.home, { recursive: true, mode: 0o700 });
-		await chmod(options.home, 0o700);
-		await mkdir(secretsDir, { recursive: true, mode: 0o700 });
-		await chmod(secretsDir, 0o700);
-
-		const written: string[] = [];
 		const ownerUserId = typeof credentials.ownerUserId === "string" ? credentials.ownerUserId : undefined;
 		const base = existingConfig ?? { schemaVersion: 1 };
 		const rawExistingCredentials =
@@ -243,7 +301,29 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 			? base.mentionAllowlist.filter((id): id is string => typeof id === "string")
 			: [];
 		const mergedOwners = [...new Set([...existingAllowlist, ...parsed.owners, ...(ownerUserId ? [ownerUserId] : [])])];
+		const nextConfig: Record<string, unknown> = {
+			...base,
+			schemaVersion: 1,
+			...(parsed.engine ? { engine: parsed.engine } : {}),
+			...engineSection,
+			credentials: {
+				...existingCredentials,
+				"slack-bot": { credentialFile: "secrets/slack-bot-token" },
+				"slack-relay": { credentialFile: "secrets/slack-relay-token" },
+			},
+			...(mergedOwners.length > 0 ? { mentionAllowlist: mergedOwners } : {}),
+		};
+		// Validate the complete prospective configuration with the real gateway
+		// parser before creating directories, credential files, or adapter config.
+		assertValidGatewayConfig(nextConfig, configPath);
 
+		const secretsDir = join(options.home, "secrets");
+		await mkdir(options.home, { recursive: true, mode: 0o700 });
+		await chmod(options.home, 0o700);
+		await mkdir(secretsDir, { recursive: true, mode: 0o700 });
+		await chmod(secretsDir, 0o700);
+
+		const written: string[] = [];
 		const botTokenPath = join(secretsDir, "slack-bot-token");
 		const relayTokenPath = join(secretsDir, "slack-relay-token");
 		await writePrivateFile(botTokenPath, `${botToken}\n`);
@@ -268,27 +348,16 @@ export async function runConnect(args: readonly string[], options: RunConnectOpt
 		);
 		written.push(adapterPath);
 
-		const existingAgy =
-			base.agy && typeof base.agy === "object" && !Array.isArray(base.agy)
-				? (base.agy as Record<string, unknown>)
-				: undefined;
-		const agy =
-			agyExecutableToPersist === undefined ? undefined : { ...(existingAgy ?? {}), executable: agyExecutableToPersist };
-
-		const nextConfig: Record<string, unknown> = {
-			...base,
-			schemaVersion: 1,
-			...(parsed.engine ? { engine: parsed.engine } : {}),
-			...(agy ? { agy } : {}),
-			credentials: {
-				...existingCredentials,
-				"slack-bot": { credentialFile: "secrets/slack-bot-token" },
-				"slack-relay": { credentialFile: "secrets/slack-relay-token" },
-			},
-			...(mergedOwners.length > 0 ? { mentionAllowlist: mergedOwners } : {}),
-		};
 		await writePrivateFile(configPath, `${JSON.stringify(nextConfig, null, "\t")}\n`);
 		written.push(configPath);
+
+		// Everything is on disk: tell the relay to erase its copy. If this fails, the
+		// relay erases it when the pairing session expires.
+		await fetcher(sessionUrl, {
+			method: "DELETE",
+			headers: { authorization: `Bearer ${created.pollSecret}` },
+			signal: AbortSignal.timeout(ACK_TIMEOUT_MS),
+		}).catch(() => undefined);
 
 		log(`✓ Connected ${parsed.platform} (${workspaceId})`);
 		if (ownerUserId) log(`  Allowlisted owner user: ${ownerUserId}`);

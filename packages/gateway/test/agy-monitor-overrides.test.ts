@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MonitorRegistry, reconcileAgyMonitorOverrides } from "../src/monitors/registry";
+import { MonitorRegistry, reconcileCliMonitorOverrides } from "../src/monitors/registry";
 import { Store } from "../src/store";
 
 const BASE_SPEC = {
@@ -110,7 +110,7 @@ describe("agy monitor overrides", () => {
 				serviceTier: "auto",
 			});
 			const logs: string[] = [];
-			expect(reconcileAgyMonitorOverrides(store, agentDir, (line) => logs.push(line))).toEqual({
+			expect(reconcileCliMonitorOverrides("agy", store, agentDir, (line) => logs.push(line))).toEqual({
 				checked: 2,
 				clearedTiers: 1,
 				clearedModels: 1,

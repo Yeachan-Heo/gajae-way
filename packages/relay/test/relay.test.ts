@@ -10,8 +10,17 @@ import { computeSlackSignature, signRelayToken, verifyRelayToken, verifySlackSig
 import { type RunningRelayServer, startRelayServer } from "../src/server";
 
 const SLACK_SIGNING_SECRET = "slack-signing-secret-test-value";
+const RELAY_TOKEN_SECRET = "relay-token-secret-test-value-independent";
 const SLACK_BOT_TOKEN = "xoxb-relay-test-token-1234567890";
 const SLACK_APP_TOKEN = "xapp-1-A111-3333-slack-app-secret";
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error("timed out waiting for condition");
+		await Bun.sleep(10);
+	}
+}
 
 function makeSlackRelay(extraFetch?: (url: string, init?: RequestInit) => Promise<Response>): RunningRelayServer {
 	return startRelayServer({
@@ -20,6 +29,7 @@ function makeSlackRelay(extraFetch?: (url: string, init?: RequestInit) => Promis
 			clientSecret: "slack-client-secret",
 			signingSecret: SLACK_SIGNING_SECRET,
 		},
+		tokenSecret: RELAY_TOKEN_SECRET,
 		fetch:
 			extraFetch ??
 			(async (url) => {
@@ -45,20 +55,25 @@ async function simulateSlackDeviceCodeAllow(
 	verificationUrl: string,
 	userCode: string,
 ): Promise<boolean> {
-	// 1. User opens verification page and enters the terminal's one-time device code
 	const formRes = await fetch(verificationUrl, {
 		method: "POST",
-		headers: { "content-type": "application/x-www-form-urlencoded" },
+		headers: {
+			"content-type": "application/x-www-form-urlencoded",
+			origin: new URL(relayBaseUrl).origin,
+		},
 		body: new URLSearchParams({ user_code: userCode }).toString(),
 		redirect: "manual",
 	});
 	expect(formRes.status).toBe(302);
+	const setCookie = formRes.headers.get("set-cookie");
+	expect(setCookie).toBeTruthy();
+	const cookie = (setCookie as string).split(";")[0] as string;
 	const location = new URL(formRes.headers.get("location") as string);
 	expect(location.origin).toBe("https://slack.com");
 	const state = location.searchParams.get("state") as string;
-	// 2. Slack redirects back with the server-minted OAuth state
 	const cbRes = await fetch(
 		`${relayBaseUrl}/v1/oauth/slack/callback?code=oauth-code-123&state=${encodeURIComponent(state)}`,
+		{ headers: { cookie } },
 	);
 	expect(cbRes.status).toBe(200);
 	return true;
@@ -102,15 +117,16 @@ describe("relay security", () => {
 	});
 
 	test("signs and verifies stateless HMAC relay tokens across restarts and rejects tampering", () => {
-		const token = signRelayToken({ platform: "slack", workspaceId: "T_ACME", iat: 1700000000 }, SLACK_SIGNING_SECRET);
+		const token = signRelayToken({ platform: "slack", workspaceId: "T_ACME", iat: 1700000000 }, RELAY_TOKEN_SECRET);
 		expect(token).toStartWith("gwrelay_v1.");
-		expect(verifyRelayToken(token, SLACK_SIGNING_SECRET)).toEqual({
+		expect(verifyRelayToken(token, RELAY_TOKEN_SECRET)).toEqual({
 			platform: "slack",
 			workspaceId: "T_ACME",
 			iat: 1700000000,
 		});
+		expect(verifyRelayToken(token, SLACK_SIGNING_SECRET)).toBeUndefined();
 		expect(verifyRelayToken(token, "wrong-secret")).toBeUndefined();
-		expect(verifyRelayToken(`${token}x`, SLACK_SIGNING_SECRET)).toBeUndefined();
+		expect(verifyRelayToken(`${token}x`, RELAY_TOKEN_SECRET)).toBeUndefined();
 	});
 });
 
@@ -268,6 +284,7 @@ describe("hosted OAuth relay + gajaeway connect end-to-end", () => {
 
 		try {
 			await socketMode.start();
+			await waitForCondition(() => socketMode.connected);
 			expect(socketMode.connected).toBe(true);
 			expect(relay2.connectedCount()).toBe(1);
 
@@ -369,6 +386,54 @@ describe("hosted OAuth relay + gajaeway connect end-to-end", () => {
 		const updatedGatewayConfig = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
 		expect(updatedGatewayConfig.credentials["slack-relay"]).toBeUndefined();
 		expect(updatedGatewayConfig.credentials["slack-app"]).toBeDefined();
+	});
+
+	test("keeps credentials retrievable until the CLI has saved them, then erases the relay copy", async () => {
+		const relay = makeSlackRelay();
+		runningServers.push(relay);
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-connect-ack-"));
+		tempHomes.push(home);
+
+		const logs: string[] = [];
+		let droppedResponses = 0;
+		let sessionUrl = "";
+		let pollAuthorization = "";
+		let savedBeforeDelete = false;
+		await runConnect(["slack", "--relay-url", relay.baseUrl], {
+			home,
+			pollIntervalMs: 10,
+			log: (line) => logs.push(line),
+			openUrl: async (verificationUrl) => {
+				const codeMatch = logs.join("\n").match(/verification code from your terminal: ([A-Z0-9]{4}-[A-Z0-9]{4})/);
+				return simulateSlackDeviceCodeAllow(relay.baseUrl, verificationUrl, codeMatch?.[1] as string);
+			},
+			fetch: async (input, init) => {
+				const url = String(input);
+				if (init?.method === "DELETE") {
+					savedBeforeDelete =
+						(await readFile(join(home, "secrets/slack-bot-token"), "utf8")).trim() === SLACK_BOT_TOKEN &&
+						(await readFile(join(home, "config.json"), "utf8")).includes("slack-relay");
+					const denied = await fetch(url, { method: "DELETE", headers: { authorization: "Bearer wrong" } });
+					expect(denied.status).toBe(401);
+					expect((await fetch(url, { headers: { authorization: pollAuthorization } })).status).toBe(200);
+				}
+				const response = await fetch(url, init as RequestInit);
+				if (init?.method === undefined && droppedResponses === 0) {
+					sessionUrl = url;
+					pollAuthorization = new Headers(init?.headers as Record<string, string>).get("authorization") ?? "";
+					const body = (await response.clone().json()) as { status?: string };
+					if (body.status === "completed") {
+						droppedResponses += 1;
+						throw new Error("connection reset");
+					}
+				}
+				return response;
+			},
+		});
+
+		expect(droppedResponses).toBe(1);
+		expect(savedBeforeDelete).toBe(true);
+		expect((await fetch(sessionUrl, { headers: { authorization: pollAuthorization } })).status).toBe(404);
 	});
 
 	test("preserves existing config permissions check on unreadable file", async () => {

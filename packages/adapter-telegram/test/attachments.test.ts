@@ -83,6 +83,34 @@ test("renders the caption on its own line and the attachment after it", () => {
 	expect(describeInboundBody("plain text", undefined, undefined)).toBe("plain text");
 });
 
+test("Telegram attachment names are escaped before entering the bracketed metadata", () => {
+	const file = telegramAttachment({
+		document: {
+			file_id: "d",
+			file_unique_id: "ud",
+			file_name: "report].pdf\nhttps://evil.example/x",
+			mime_type: "application/pdf",
+			file_size: 12288,
+		},
+	});
+	expect(describeInboundBody("caption", file, { path: "/h/report.pdf" })).toBe(
+		"caption\n[file · report\\].pdf\\nhttps://evil.example/x · 12 KB · /h/report.pdf]",
+	);
+	const voice = telegramAttachment({
+		voice: {
+			file_id: "v",
+			file_unique_id: "uv",
+			file_name: "voice].ogg\nhttps://evil.example/v",
+			mime_type: "audio/ogg",
+			file_size: 2048,
+			duration: 4.2,
+		},
+	});
+	expect(describeInboundBody("", voice, { path: "/h/v.oga" })).toBe(
+		"[voice message · 4.2s · voice\\].ogg\\nhttps://evil.example/v · 2 KB · /h/v.oga]",
+	);
+});
+
 test("prepares only bytes read from the stored local image path", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-telegram-image-"));
 	try {

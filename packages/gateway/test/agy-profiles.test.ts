@@ -2,22 +2,23 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveGjcProfileForCliEngine } from "@gajae-gateway/protocol";
 import { loadConfig } from "../src/config";
-import { resolveGjcProfileToAgy, validateAgyModelSelection } from "../src/orchestrator/agy-profiles";
 import { resolveAgyModelAndEffort } from "../src/orchestrator/agy-stream";
+import { validateCliModelSelection } from "../src/orchestrator/cli-profiles";
 
 describe("agy profiles", () => {
 	test("resolves a google-antigravity profile default into an agy model and effort", () => {
-		const resolved = resolveGjcProfileToAgy({
+		const resolved = resolveGjcProfileForCliEngine("agy", {
 			model_mapping: { default: "google-antigravity/gemini-4-pro:high" },
 		});
 		expect(resolved).toEqual({ ok: true, selection: "gemini-4-pro:high" });
 		expect(
-			resolveGjcProfileToAgy({
+			resolveGjcProfileForCliEngine("agy", {
 				model_mapping: { default: ["openai/gpt-6", "google-antigravity/gemini-4-pro:medium"] },
 			}),
 		).toEqual({ ok: true, selection: "gemini-4-pro:medium" });
-		expect(resolveGjcProfileToAgy({ model_mapping: { default: "openai/gpt-6:high" } })).toMatchObject({
+		expect(resolveGjcProfileForCliEngine("agy", { model_mapping: { default: "openai/gpt-6:high" } })).toMatchObject({
 			ok: false,
 		});
 	});
@@ -36,7 +37,7 @@ describe("agy profiles", () => {
 				].join("\n"),
 			);
 
-			expect(await validateAgyModelSelection({ preset: "agy-balanced" }, agentDir)).toEqual({
+			expect(await validateCliModelSelection("agy", { preset: "agy-balanced" }, agentDir)).toEqual({
 				ok: true,
 				selection: { preset: "gemini-4-pro:high" },
 			});
@@ -44,25 +45,25 @@ describe("agy profiles", () => {
 				model: "gemini-4-pro",
 				effort: "high",
 			});
-			expect(await validateAgyModelSelection({ preset: "gjc-only" }, agentDir)).toMatchObject({
+			expect(await validateCliModelSelection("agy", { preset: "gjc-only" }, agentDir)).toMatchObject({
 				ok: false,
 			});
-			expect(await validateAgyModelSelection({ preset: "gemini-4-neon-high" }, agentDir)).toEqual({
+			expect(await validateCliModelSelection("agy", { preset: "gemini-4-neon-high" }, agentDir)).toEqual({
 				ok: true,
 				selection: { preset: "gemini-4-neon-high" },
 			});
-			expect(await validateAgyModelSelection("openai/gpt-6-luna", agentDir)).toMatchObject({ ok: false });
-			expect(await validateAgyModelSelection("z-ai/glm-5.3", agentDir)).toMatchObject({ ok: false });
-			expect(await validateAgyModelSelection({ preset: "openai/gpt-6-luna" }, agentDir)).toMatchObject({
+			expect(await validateCliModelSelection("agy", "openai/gpt-6-luna", agentDir)).toMatchObject({ ok: false });
+			expect(await validateCliModelSelection("agy", "z-ai/glm-5.3", agentDir)).toMatchObject({ ok: false });
+			expect(await validateCliModelSelection("agy", { preset: "openai/gpt-6-luna" }, agentDir)).toMatchObject({
 				ok: false,
 				error: expect.stringContaining("targets another provider"),
 			});
-			expect(await validateAgyModelSelection({ preset: "z-ai/glm-5.3" }, agentDir)).toMatchObject({ ok: false });
-			expect(await validateAgyModelSelection("google-antigravity/gemini-4-pro:high", agentDir)).toEqual({
+			expect(await validateCliModelSelection("agy", { preset: "z-ai/glm-5.3" }, agentDir)).toMatchObject({ ok: false });
+			expect(await validateCliModelSelection("agy", "google-antigravity/gemini-4-pro:high", agentDir)).toEqual({
 				ok: true,
 				selection: "google-antigravity/gemini-4-pro:high",
 			});
-			expect(await validateAgyModelSelection("claude-opus-5-5:high", agentDir)).toEqual({
+			expect(await validateCliModelSelection("agy", "claude-opus-5-5:high", agentDir)).toEqual({
 				ok: true,
 				selection: "claude-opus-5-5:high",
 			});

@@ -331,7 +331,7 @@ async function installUpdatedServices(options: {
 			if (enableUnits.length > 0) await execute(["systemctl", "--user", "enable", ...enableUnits]);
 		}
 	}
-	return engineConfig.skipBrokerUnit || engineConfig.engine === "agy" ? false : !brokerProvisioned;
+	return engineConfig.skipBrokerUnit || engineConfig.engine !== "gjc" ? false : !brokerProvisioned;
 }
 export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult> {
 	const deps = options.deps ?? {};
@@ -390,7 +390,7 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 
 			const engineConfig = await readServiceEngineConfig(options.home);
 			const gjcVersion =
-				engineConfig.engine === "agy" ? undefined : await readPinnedGjcVersion(join(staged.dir, "package.json"));
+				engineConfig.engine !== "gjc" ? undefined : await readPinnedGjcVersion(join(staged.dir, "package.json"));
 			if (gjcVersion !== undefined) {
 				await installPinnedGjcWithoutFlip({
 					home: options.home,
@@ -440,7 +440,7 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 
 	if (options.args.noRestart) {
 		// When not restarting, flip the pin immediately since restart-stack won't do it.
-		// The agy engine does not install or launch gjc, so there is no pin to flip.
+		// CLI engines do not install or launch gjc, so there is no pin to flip.
 		if (installed.gjcVersion !== undefined) {
 			try {
 				await flipGjcPin({ home: options.home, version: installed.gjcVersion });

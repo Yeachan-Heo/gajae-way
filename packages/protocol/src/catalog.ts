@@ -64,6 +64,44 @@ export interface AdapterOwnersResult {
 }
 
 /**
+ * `gateway.adapterRecovery`: an authenticated adapter reports the end of a
+ * recovery pass so the gateway can admit legacy Discord parent-channel roots
+ * after thread-origin reconciliation had its chance. The platform must match
+ * the connection's declared platform. `complete: false` records progress
+ * without releasing the hold and returns one frame-bounded page of pending
+ * roots; pass the previous result's `nextCursor` back as `cursor` until
+ * `nextCursor` is absent. A failed or replaced query page is not completion.
+ */
+export interface AdapterRecoveryParams {
+	readonly platform: string;
+	readonly complete: boolean;
+	/**
+	 * Last pending-root message id already received from the previous page.
+	 * Only valid with `complete: false` on a coordinating Discord connection.
+	 */
+	readonly cursor?: string;
+}
+
+/** A startup-held legacy Discord parent-channel root still awaiting thread reconciliation. */
+export interface PendingLegacyThreadRoot {
+	readonly messageId: string;
+	readonly channelId: string;
+}
+
+export interface AdapterRecoveryResult {
+	readonly recorded: true;
+	/**
+	 * Startup legacy roots still pending under their parent-channel origin for
+	 * this page, ordered by message id. Returned to a coordinating Discord
+	 * adapter (normally on complete: false) so recovery can reconcile roots the
+	 * persisted watermark already skipped.
+	 */
+	readonly pendingThreadRoots?: readonly PendingLegacyThreadRoot[];
+	/** Last message id in this page when more pending roots remain; `cursor` for the next query. */
+	readonly nextCursor?: string;
+}
+
+/**
  * Maximum pre-listener startup window after acquiring the gateway lease. Covers
  * the two bounded broker waits (10 minutes each) plus boot overhead while still
  * bounding a stalled pre-bind startup: status probes fail past it and the
@@ -262,11 +300,26 @@ export interface ChatPreflightResult {
 	readonly engaged: boolean;
 }
 
+/** One earlier message attached to a trigger as read-only reference history. */
+export interface ChatHistoryEntry {
+	/** Platform message id; unchanged so normal delivery still handles the message. */
+	readonly messageId: string;
+	readonly authorId?: string;
+	readonly authorName?: string;
+	readonly authorIsBot?: boolean;
+	/** Existing text body (attachment descriptions included; image bytes excluded). */
+	readonly body: string;
+	/** Platform event time as an ISO timestamp. */
+	readonly receivedAt: string;
+}
+
 export interface ChatSendParams {
 	readonly origin: OriginRef;
 	readonly text: string;
 	/** Prepared, bounded JPEG images attached to the prompt. */
 	readonly images?: readonly PromptImage[];
+	/** Read-only history of earlier messages in a thread this trigger joined. */
+	readonly history?: readonly ChatHistoryEntry[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
 	/** Discord backfill may acknowledge a completed message despite changed image bytes. */
@@ -660,7 +713,31 @@ export type TriggerSpec =
 			readonly command: readonly string[];
 			readonly intervalMs: number;
 			readonly coverageCheckpoints?: readonly MonitorCoverageCheckpoint[];
+			/**
+			 * Opt-in typed pre-author change check (#940). When set to "json-v1", the
+			 * allowlisted script emits a typed JSON observation on stdout and only a
+			 * complete, proven-unchanged observation skips admission and model authoring.
+			 */
+			readonly preAuthorCheck?: MonitorPreAuthorCheckMode;
 	  };
+
+export type MonitorPreAuthorCheckMode = "json-v1";
+
+export interface MonitorPreAuthorObservation {
+	readonly observedAt: string;
+	readonly outcome: "unchanged" | "changed" | "fallback";
+	readonly revision?: string;
+	readonly proofRef?: string;
+	readonly reason?: string;
+}
+
+export interface MonitorPreAuthorDiagnostic {
+	readonly processedRevision?: string;
+	readonly processedAt?: string;
+	readonly skippedTotal: number;
+	readonly lastSkippedAt?: string;
+	readonly lastObservation?: MonitorPreAuthorObservation;
+}
 
 /** Trusted operator-declared interval for an exact native notification source. */
 export interface MonitorCoverageCheckpoint {
@@ -1347,13 +1424,22 @@ export interface WorkDisposition {
 	readonly evidence: string;
 	readonly at: string;
 	readonly priorState: "awaiting_operator";
+	/**
+	 * Present only when a local operator disposed a disowned session with
+	 * `acceptUnprovenExit`; execution end was not proven. Absent when proof exists.
+	 */
+	readonly executionEndUnproven?: true;
 }
 /**
  * Dispose an unbound `awaiting_operator` obligation with an ended attempt.
- * Only the owning conversation, a local operator, or an operator-authorized
- * repo-followup monitor session whose canonical repository identity matches
- * the lane's persisted repository prove authorization. A repository-less lane
- * (no persisted `lane.repository`) cannot be disposed by a monitor session.
+ * Disposal authority is derived from the server-verified connection identity,
+ * never from the `callerSessionId` routing hint. Only the owning conversation,
+ * a verified local-operator connection (direct connection authenticated with
+ * the operator credential, without a session token or adapter declaration),
+ * or an operator-authorized repo-followup monitor session whose canonical
+ * repository identity matches the lane's persisted repository prove
+ * authorization. A repository-less lane (no persisted `lane.repository`) cannot
+ * be disposed by a monitor session.
  */
 export interface WorkDisposeParams {
 	readonly name: string;
@@ -1363,6 +1449,12 @@ export interface WorkDisposeParams {
 	readonly key: string;
 	readonly callerSessionId?: string;
 	readonly dryRun?: boolean;
+	/**
+	 * Verified-local-operator-only explicit override for a disowned session with
+	 * unknown liveness. Records an unproven execution-end disposition instead of
+	 * refusing; session, adapter and token-less connections are rejected.
+	 */
+	readonly acceptUnprovenExit?: boolean;
 }
 export interface WorkDisposeResult {
 	readonly jobId: string;
@@ -2050,6 +2142,7 @@ export interface VerbCatalogV01 {
 	 * (revocation; lookup failures resolve undefined, never a stale set).
 	 */
 	"gateway.adapterOwners": { params: AdapterOwnersParams; result: AdapterOwnersResult };
+	"gateway.adapterRecovery": { params: AdapterRecoveryParams; result: AdapterRecoveryResult };
 	"gateway.reloadConfig": { params: undefined; result: ConfigReloadResult };
 	"chat.send": { params: ChatSendParams; result: ChatSendResult };
 	"chat.preflight": { params: ChatPreflightParams; result: ChatPreflightResult };
@@ -2084,6 +2177,8 @@ export interface VerbCatalogV01 {
 			readonly coverage?: MonitorCoverageState & { nextOffset?: number };
 			/** Present once a cron catch-up sweep has refused slots under its age/count policy. */
 			readonly catchUp?: MonitorCatchUpDiagnostic;
+			/** Present for monitors with an opt-in pre-author change check once observed. */
+			readonly preAuthor?: MonitorPreAuthorDiagnostic;
 		};
 	};
 	"monitor.test": { params: MonitorTestParams; result: { readonly eventId: string } };
@@ -2184,6 +2279,7 @@ export const VERBS_V01 = [
 	"gateway.restart.terminalDeliveries",
 	"gateway.restart.cancel",
 	"gateway.adapterOwners",
+	"gateway.adapterRecovery",
 	"chat.send",
 	"chat.preflight",
 	"chat.edit",

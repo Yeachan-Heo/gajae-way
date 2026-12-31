@@ -2,12 +2,19 @@ import { realpath } from "node:fs/promises";
 import { sep } from "node:path";
 import { ActionGuard } from "../../guard/action-guard";
 
+export interface ScriptRunDetail {
+	readonly exitCode: number | null;
+	readonly expired: boolean;
+	readonly truncated: boolean;
+}
+
 export async function startScript(
 	command: readonly string[],
 	intervalMs: number,
 	scriptRoot: string,
-	fire: (output: string, complete: boolean) => void,
+	fire: (output: string, complete: boolean, detail: ScriptRunDetail) => void,
 	overlap: "skip" | "queue" = "skip",
+	timeoutMs = 30_000,
 ): Promise<() => void> {
 	if (!command.length) throw new Error("script command is required");
 	const root = await realpath(scriptRoot);
@@ -21,7 +28,17 @@ export async function startScript(
 	let running = false;
 	let stopped = false;
 	let queued = false;
+	let activeChild: ReturnType<typeof Bun.spawn> | null = null;
+	const killActiveChild = (child: ReturnType<typeof Bun.spawn> | null) => {
+		if (!child) return;
+		try {
+			child.kill();
+		} catch {
+			// Process may have already exited.
+		}
+	};
 	const run = async () => {
+		if (stopped) return;
 		if (running) {
 			if (overlap === "queue") queued = true;
 			return;
@@ -34,17 +51,28 @@ export async function startScript(
 				stderr: "ignore",
 				env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
 			});
+			activeChild = child;
+			if (stopped) {
+				killActiveChild(child);
+				return;
+			}
 			let expired = false;
 			const timer = setTimeout(() => {
 				expired = true;
-				child.kill();
-			}, 30_000);
+				killActiveChild(child);
+			}, timeoutMs);
 			try {
 				const limit = 64 * 1024;
 				const [captured, code] = await Promise.all([readBoundedStdout(child.stdout, limit), child.exited]);
-				if (!stopped) fire(captured.text, !expired && code === 0 && !captured.truncated);
+				if (!stopped)
+					fire(captured.text, !expired && code === 0 && !captured.truncated, {
+						exitCode: code,
+						expired,
+						truncated: captured.truncated,
+					});
 			} finally {
 				clearTimeout(timer);
+				if (activeChild === child) activeChild = null;
 			}
 		} finally {
 			running = false;
@@ -59,6 +87,7 @@ export async function startScript(
 	return () => {
 		stopped = true;
 		clearInterval(timer);
+		killActiveChild(activeChild);
 	};
 }
 

@@ -78,7 +78,13 @@ async function exercisePublication(options: {
 		const sessionPort = sessionPortFromScript({
 			bind: async () => ({ sessionId: "publication-session" }),
 			respond: async (_sessionId, text) =>
-				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: silent ? "[SILENT]" : note }))),
+				JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({
+						eventId,
+						note: silent ? "Checked; nothing to deliver." : note,
+						deliver: !silent,
+					})),
+				),
 		});
 		propagator = new MonitorPropagator({
 			database,

@@ -33,6 +33,15 @@ describe("browser opener helpers", () => {
 		expect(browserOpenCommand(queryUrl, "win32")).toEqual(["rundll32.exe", "url.dll,FileProtocolHandler", queryUrl]);
 		expect(browserOpenCommand("file:///tmp/x", "darwin")).toBeUndefined();
 	});
+
+	test("passes raw ampersands in HTTPS URLs to the Windows native URI handler", () => {
+		const malicious = "https://relay.example.com/oauth?code=abc&notepad=1&calc=1";
+		expect(isSafeBrowserUrl(malicious)).toBe(true);
+		const command = browserOpenCommand(malicious, "win32");
+		expect(command).toEqual(["rundll32.exe", "url.dll,FileProtocolHandler", malicious]);
+		expect(command).not.toContain("cmd");
+		expect(command).not.toContain("/c");
+	});
 });
 
 describe("Slack 1-click app manifest", () => {
@@ -47,6 +56,25 @@ describe("Slack 1-click app manifest", () => {
 		expect(manifest.oauth_config.scopes.bot).toEqual([...SLACK_BOT_SCOPES]);
 		expect(manifest.settings.event_subscriptions.bot_events).toEqual([...SLACK_BOT_EVENTS]);
 		expect(manifest.features.slash_commands.map((c) => c.command)).toEqual(SLACK_SLASH_COMMANDS.map((c) => c.command));
+	});
+
+	test("rejects non-loopback plaintext http relayBaseUrl and allows loopback http", () => {
+		expect(() => buildSlackAppManifest({ relayBaseUrl: "http://relay.example.com" })).toThrow(/https:\/\//);
+		expect(() => generateSlackManifestUrl({ relayBaseUrl: "http://192.168.1.5:8787" })).toThrow(/https:\/\//);
+
+		const manifest = buildSlackAppManifest({ relayBaseUrl: "http://127.0.0.1:8787/" });
+		expect(manifest.settings.socket_mode_enabled).toBe(false);
+		expect(manifest.oauth_config.redirect_urls).toEqual(["http://127.0.0.1:8787/v1/oauth/slack/callback"]);
+		expect(manifest.settings.event_subscriptions.request_url).toBe("http://127.0.0.1:8787/v1/webhooks/slack/events");
+		expect(manifest.settings.interactivity.request_url).toBe("http://127.0.0.1:8787/v1/webhooks/slack/interactive");
+		for (const cmd of manifest.features.slash_commands) {
+			expect(cmd.url).toBe("http://127.0.0.1:8787/v1/webhooks/slack/commands");
+		}
+
+		const localhostManifest = buildSlackAppManifest({ relayBaseUrl: "http://localhost:8787" });
+		expect(localhostManifest.oauth_config.redirect_urls).toEqual(["http://localhost:8787/v1/oauth/slack/callback"]);
+		const ipv6Manifest = buildSlackAppManifest({ relayBaseUrl: "http://[::1]:8787" });
+		expect(ipv6Manifest.oauth_config.redirect_urls).toEqual(["http://[::1]:8787/v1/oauth/slack/callback"]);
 	});
 
 	test("builds hosted relay HTTP manifest when relayBaseUrl is provided", () => {
@@ -85,6 +113,19 @@ describe("Slack 1-click app manifest", () => {
 		expect(output).toContain("connections:write");
 		expect(output).toContain("xoxb-");
 		expect(output).toContain("xapp-");
+	});
+
+	test("branches the setup guide for hosted relay mode and omits Socket Mode / app-token steps", () => {
+		const lines: string[] = [];
+		const url = printSlackSetupGuide((line) => lines.push(line), { relayBaseUrl: "https://relay.example.com/" });
+		const output = lines.join("\n");
+		expect(output).toContain(url);
+		expect(output).toContain("1-Click Slack App Setup (Hosted OAuth Relay");
+		expect(output).toContain("gajaeway connect slack --relay-url https://relay.example.com");
+		expect(output).not.toContain("1-Click Slack App Setup (Socket Mode");
+		expect(output).not.toContain("connections:write");
+		expect(output).not.toContain("xapp-");
+		expect(output).not.toContain("xoxb-");
 	});
 });
 
@@ -131,6 +172,24 @@ describe("gajaeway setup --slack-manifest and interactive guide", () => {
 			});
 			expect(opened).toHaveLength(1);
 			expect(opened[0]).toStartWith("https://api.slack.com/apps?new_app=1&manifest_json=");
+		} finally {
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("prints hosted relay guide for --slack-manifest --relay-url", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-slack-relay-guide-"));
+		try {
+			const lines: string[] = [];
+			await runSetup(["--slack-manifest", "--relay-url", "https://relay.example.com"], {
+				home,
+				log: (line) => lines.push(line),
+			});
+			const output = lines.join("\n");
+			expect(output).toContain("gajaeway connect slack --relay-url https://relay.example.com");
+			expect(output).not.toContain("connections:write");
+			expect(output).not.toContain("xapp-");
+			expect(output).not.toContain("xoxb-");
 		} finally {
 			await rm(home, { recursive: true, force: true });
 		}

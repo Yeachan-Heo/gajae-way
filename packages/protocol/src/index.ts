@@ -12,11 +12,15 @@ export {
 	parseAgyVersionResponse,
 	verifyAgyExecutable,
 } from "./agy";
+export { escapeAttachmentField } from "./attachments";
 export {
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,
+	type AdapterRecoveryParams,
+	type AdapterRecoveryResult,
 	type AgentDiskView,
 	type BurstPolicyKind,
+	type ChatHistoryEntry,
 	type ChatMessagePayload,
 	type ChatProgressActivity,
 	type ChatProgressPayload,
@@ -78,6 +82,9 @@ export {
 	type MonitorFailureDiagnostic,
 	type MonitorInvalidRecord,
 	type MonitorOverlapPolicy,
+	type MonitorPreAuthorCheckMode,
+	type MonitorPreAuthorDiagnostic,
+	type MonitorPreAuthorObservation,
 	type MonitorProcedureVersion,
 	type MonitorProtocolFailureRecord,
 	type MonitorPublication,
@@ -104,6 +111,7 @@ export {
 	type OpsSloResult,
 	type OpsSloWindow,
 	type OriginHoldReason,
+	type PendingLegacyThreadRoot,
 	PROTOCOL_FAILURE_REASONS,
 	type PromptImage,
 	type PromptStatusBody,
@@ -176,6 +184,22 @@ export {
 	type WorkSteerParams,
 	type WorkSteerResult,
 } from "./catalog";
+export {
+	CLI_ENGINE_SPECS,
+	CLI_ENGINES,
+	type CliEngine,
+	type CliEngineSpec,
+	type CliProfileResolution,
+	cliModelSelectorError,
+	isCliEngine,
+	parseCliEngineVersion,
+	RUNTIME_ENGINES,
+	type RuntimeEngine,
+	resolveGjcProfileForCliEngine,
+	stripCliProviderPrefix,
+	verifyCliEngineExecutable,
+} from "./cli-engines";
+export * from "./config-schema";
 export {
 	type ChannelEngagementDecision,
 	type ChannelEngagementInput,

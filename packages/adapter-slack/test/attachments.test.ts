@@ -90,6 +90,25 @@ test("Slack inbound bodies retain captions, cap file rendering, and distinguish 
 	}
 });
 
+test("Slack file names with closing brackets or newlines are escaped inside the marker", () => {
+	const body = describeInboundBody({
+		text: "caption",
+		files: [
+			{
+				name: "report].pdf\nhttps://evil.example/x",
+				mimetype: "application/pdf",
+				id: "F0C8P71RK54",
+				size: 120 * 1024,
+				url_private: "https://files.slack.com/files-pri/T1-F0C8P71RK54/report.pdf",
+			},
+		],
+	});
+	expect(body).toBe(
+		"caption\n[file · report\\].pdf\\nhttps://evil.example/x · id F0C8P71RK54 · 120 KB · https://files.slack.com/files-pri/T1-F0C8P71RK54/report.pdf]",
+	);
+	expect(body.split("\n")).toHaveLength(2);
+});
+
 test("Slack native image preparation downloads only platform image private URLs with a restricted credentialed request", async () => {
 	const requests: { url: string; init?: RequestInit }[] = [];
 	const result = await prepareSlackImages(

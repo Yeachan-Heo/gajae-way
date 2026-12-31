@@ -130,7 +130,15 @@ async function isEffectiveGatewaySocket(socketPath: string, home: string): Promi
 	return effective !== undefined && resolve(socketPath) === effective;
 }
 
-async function socketAcceptsConnections(socketPath: string): Promise<boolean> {
+type SocketConnectProbe = { readonly accepts: true } | { readonly accepts: false; readonly error: unknown };
+
+function socketConnectErrorCode(error: unknown): string | undefined {
+	if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
+	const code = (error as { code?: unknown }).code;
+	return typeof code === "string" ? code : undefined;
+}
+
+async function probeSocketConnection(socketPath: string): Promise<SocketConnectProbe> {
 	try {
 		const socket = await Bun.connect<undefined>({
 			unix: socketPath,
@@ -142,10 +150,15 @@ async function socketAcceptsConnections(socketPath: string): Promise<boolean> {
 			},
 		});
 		socket.end();
-		return true;
-	} catch {
-		return false;
+		return { accepts: true };
+	} catch (error) {
+		return { accepts: false, error };
 	}
+}
+
+/** True when a listener accepts a Unix socket connection at `socketPath`. */
+export async function gatewaySocketAcceptsConnections(socketPath: string): Promise<boolean> {
+	return (await probeSocketConnection(socketPath)).accepts;
 }
 
 /**
@@ -158,7 +171,17 @@ export async function readGatewayStatus(
 	home: string,
 	options: GatewayStatusReadOptions = {},
 ): Promise<GatewayStatusResult> {
-	if (!(await socketAcceptsConnections(socketPath))) {
+	const socketProbe = await probeSocketConnection(socketPath);
+	if (!socketProbe.accepts) {
+		// A client-side sandbox can deny connect(2) with EPERM/EACCES even though the
+		// gateway lease is readable and the gateway is healthy. Never turn that
+		// permission failure into a fabricated stopping/booting status.
+		const code = socketConnectErrorCode(socketProbe.error);
+		if (code === "EPERM" || code === "EACCES") {
+			throw new Error(`gateway socket connect permission denied (${code}) at ${socketPath}`, {
+				cause: socketProbe.error,
+			});
+		}
 		const owner = await liveGatewayLease(home);
 		if (owner && (await isEffectiveGatewaySocket(socketPath, home))) {
 			const stopping = await readGatewayStoppingMarker(home);

@@ -1,11 +1,48 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.7.2] - 2026-12-31
+
+### Upgrade notes
+- The database schema moves from 72 to 75. Schema 73 adds nullable `inbound_messages.history_json`, schema 74 adds nullable `authored_outputs.deliver` and backfills legacy rows from their pre-decision note rule, and schema 75 is a compatibility marker for `trigger.preAuthorCheck`. Take a backup before upgrading: 0.7.1 refuses a database that has been opened by 0.7.2.
+- The GJC runtime pin moves from 0.24.1 to 0.24.3.
+- `gajaeway status` now exits 1 without status JSON when the connection to the gateway socket is denied, for example inside a sandbox (#1089).
+
+### Features
+- **monitors**: Record the authoring deliver/don't-deliver decision as a required boolean `deliver` field persisted with `authored_outputs`, reject contradictory `deliver:true` answers, use the stored decision across recovery, reconcile, digests and coverage accounting, and rebalance `MAX_BURST_EVENTS_PER_TURN` for the 16 KiB response ceiling
+- **cli**: Setup gives a new Discord or Telegram bot the mascot in one of ten random colours as its profile picture, and saves it as `avatar.jpg` for upload to Slack; a bot that already has a picture keeps it
+- **gateway**: Add Claude Code (`engine: "claude"`) and Codex CLI (`engine: "codex"`) as runtime engines on the same session transport as `agy`, always running with permission checks and sandboxing skipped, with conversation resume, crash recovery, `/model`, and `gajaeway setup --engine claude|codex`
+
+- **monitors**: Add an opt-in pre-author change check (`trigger.preAuthorCheck: "json-v1"`) that lets script monitors without `continuousCoverage` skip model authoring when a complete observation is unchanged (#1119)
+- **cli**: Show the planned action for each file in `gajaeway spawn --dry-run`, also exposed as `planned` in `--json` output (#1120)
+- **work**: Let the local operator dispose a lane whose session the broker disowned without exit proof, with the audited `--accept-unproven-exit` override (#1103)
+
+### Deps
+- **gateway**: Pin GJC 0.24.3 (a patch update within the verified 0.24 contract, replacing 0.24.1), which admits Anthropic OAuth tool calls by canonical name (#1078)
+
+### Fixes
+- **build**: Compile the standalone binaries with `--no-compile-autoload-dotenv` and `--no-compile-autoload-bunfig`, so a compiled binary no longer reads `.env` or `bunfig.toml` from the current directory and a repository cannot inject `GAJAEWAY_*` or other environment variables into it
+- **cli**: Reject project-dotenv `GAJAEWAY_BIN_DIR`, `GAJAEWAY_LAUNCH_AGENTS_DIR`, and `GAJAEWAY_GJC_VERSION_TO_PIN` selectors in restart-stack launch and worker paths, keeping explicit launcher values trusted through the restart receipt
+- **docker**: Install the GJC release pinned by the gateway manifest, downloading its binary and checksum directly instead of running the installer from `main`, so the build needs no GitHub API request
+- **gateway**: Hold a monitor event whose CLI-engine turn (`agy`, `claude`, `codex`) ended without a result, such as one cut off by a restart, instead of authoring it a second time
+- **monitors**: Let a newer finished dedupe slot supersede older persisted slots, and count and log recovery-coalesced skips in the cron skipped total and summary (#1099)
+- **relay**: Correct the pairing-session retention comment to state that a failed credential write ends the run instead of being retryable (#1099)
+- **cli**: Harden `gajaeway up`/`down`: drop the invocation-cwd `dist/` binary fallback, hold the lifecycle lock through setup/spawn, and send `gateway.shutdown` only to the socket recorded for a verified up-managed daemon (#1097)
+- **discord**: Join the existing thread when another bot wins the thread-creation race, instead of answering beside it in the parent channel, and give the turn the thread's earlier messages (#1064)
+- **monitors**: Reject authored notes that end in a bare silence token, and keep the chunks of one large cron catch-up from superseding each other (#1118)
+- **monitors**: Replay only the newest missed cron slot for `burstPolicy: dedupe` monitors after downtime, and stop sending owner DMs for lost deliveries unchanged for more than seven days (#1090)
+- **gateway**: Verify that an `agy` compaction reduced the context, and move the conversation to a fresh session after two consecutive compactions without effect (#1091)
+- **gateway**: Keep follow-ups queued during a per-turn `agy` turn without logging a steering error, and log idle observer and recovery sweeps at `debug` (#1092)
+- **cli**: Report a denied gateway socket connection as a permission error instead of a stopping gateway (#1089)
+- **cli**: Publish `gajaeway spawn` persona files atomically, and describe repository `AGENTS.md`/`CLAUDE.md` files as untrusted content in the generated workspace guidance (#1104)
+
 ## [0.7.1] - 2026-12-30
 
 ### Features
 - **onboarding**: Add one-line standalone binary installer (`scripts/install.sh`) installing `gajaeway`, `gajaeway-gateway`, and channel adapters (`adapter-slack`, `adapter-discord`, `adapter-telegram`) from GitHub Releases (#1095)
 - **cli**: Add `gajaeway up` / `gajaeway down` single-command employee launcher & clean shutdown (auto-runs setup, scans the workspace via `gajaeway spawn`, starts broker + daemon + configured channel adapters, persists managed PIDs, and prints live readiness status) (#1095)
-- **cli**: Add `gajaeway spawn` deterministic workspace scanner that detects stack, docs, git history, and existing memory to generate an initial `MEMORY.md` employee onboarding profile (#1095)
+- **cli**: Add `gajaeway spawn` deterministic workspace scanner that discovers local git repositories (default roots or `--scan-dir`), inspecting repo stacks/lockfiles, git remote/branch/latest-commit time, `AGENTS.md`/`CLAUDE.md`/`.github/workflows` presence, git owner identity, detected runtimes, and configured adapters to write `workspace/SOUL.md`, `workspace/USER.md`, `workspace/AGENTS.md`, and `workspace/spawn-plan.json` (with suggested proactive monitors) (#1095)
 - **docs**: Streamline `README.md` and `README.ko.md` Quick Start around the 2-line `install.sh` + `gajaeway up` onboarding flow (#1095)
 
 ## [0.7.0] - 2026-12-29

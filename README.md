@@ -31,10 +31,12 @@ Two commands — no Bun, Docker, Redis, or Postgres required (macOS Apple Silico
 curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
 
 # 2. 1-click Slack App Manifest setup + repo auto-scan (`spawn`) + start broker/daemon/adapter
-gajaeway up --engine agy --open
+$HOME/.local/bin/gajaeway up --engine agy --open
 ```
 
-Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). `gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
+Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). On a fresh home, `$HOME/.local/bin/gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
+
+> **Existing configuration:** `gajaeway up` forwards setup flags (`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`) to setup only when `$GAJAEWAY_HOME/config.json` is missing; with an existing configuration those flags are ignored. To change the configuration, run `gajaeway setup --engine agy --open` first, then `gajaeway up` to start or reconcile the stack.
 
 <details>
 <summary>Other install &amp; setup paths (manual tarball, zero-portal OAuth relay, GJC runtime, source build, 3-terminal debug)</summary>
@@ -71,6 +73,14 @@ Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy mod
 </details>
 
 > **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. Verify anytime with `gajaeway status`, test locally with `gajaeway chat`, or stop the stack with `gajaeway down`. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
+
+> **Stopping the stack:** `gajaeway down` binds each verified PID to a Linux `pidfd` before sending signals so a reused PID can never be signaled. On platforms without `pidfd` (including macOS), `down` fails closed before stopping anything; use the installed `launchd`/service manager or stop the broker, daemon, and adapters manually there. A live gateway without an `up-pids.json` ledger is reported as unmanaged rather than silently treated as stopped.
+
+<p align="center">
+  <img src="assets/mascot-colors.png" alt="The gajae-way mascot in ten colours" width="760">
+</p>
+
+<p align="center"><sub><strong>What colour is your gajae?</strong> Setup picks one of ten at random as your new employee's profile picture. Discord and Telegram get it automatically; for Slack, setup shows you where to upload it.</sub></p>
 
 ---
 
@@ -163,6 +173,17 @@ Drop `SOUL.md`, `USER.md`, and `AGENTS.md` into `$GAJAEWAY_HOME/workspace`:
 - **Built-in ActionGuard floor** — every turn forbids destructive commands (`/` recursive delete, disk format, raw device writes, fork bombs, recursive deletion outside allowed roots) and routes coding work through `work.start`.
 - **Chat commands & media** — `/new` (fresh room session), `/model set <id>`, `MEDIA:/abs/path` local file replies (allowlisted roots), and native PNG/JPEG vision input (up to 4 images, 20 MiB / 16 MP cap, 96 KiB prepared budget).
 
+### Agent-to-Employee onboarding (`gajaeway spawn`)
+
+`gajaeway spawn` scans primary git repositories read-only and drafts persona files under `$GAJAEWAY_HOME/workspace`:
+
+```sh
+./dist/gajaeway spawn --dry-run --lang en
+./dist/gajaeway spawn --scan-dir ~/code --name Gajae
+```
+
+It never reads `.env` or secret files and never runs repository-local Git config such as `core.fsmonitor`; its Git probes are read-only with bounded time and output, and timeouts terminate the whole child process group. The workspace may be a symlink (for example a deployment pointing `workspace` at another checkout); `spawn` writes through the symlink but never chmods its target, and a dangling link fails with a clear `SetupError`. At most 12 repositories are selected by most recent commit after bounded discovery, and any truncation is reported in the output and `--json` result. Repository names, paths, branches, and GitHub slugs are kept exact in the in-memory profile, `--json`, and `spawn-plan.json` (JSON escaping only); commit subjects are omitted. Trusted persona markdown (`SOUL.md`, `USER.md`, `AGENTS.md`) includes a scanned repository value only when the exact value matches a conservative validator (ASCII letters, digits and `. _ / - @ +`, with a length bound), always as a code span in a section labelled as scanned data, not instructions; failing values are omitted with a note that the value is not safe to embed and that `gajaeway spawn --dry-run --json` shows current scan values; `spawn-plan.json` always holds the latest scan and is not loaded into the persona preamble. Human terminal output neutralises control characters. The owner name and email come only from global Git config (not repository-local config), are validated, and appear only in labelled scanned-data fields while instruction prose uses the neutral word owner; ordinary names (including `O'Brien`, spaces, hyphens, and Korean) are accepted, and invalid values fall back as before. An allowed owner name can still contain readable instruction-like words; it appears only as labelled scanned data and never in instruction prose. `--name` is validated with a `SetupError` rather than rewritten. Existing persona entries of any type (including empty files, symlinks, dangling links, directories, and FIFOs) are preserved without being opened unless `--force` is passed; non-force writes write and chmod a sibling temporary file and publish it atomically with a no-clobber hard link, so the final path never exists with incomplete content, a destination that appears concurrently is preserved, and two concurrent runs leave one intact winner with no temp files left behind. If the filesystem does not support hard links (`EPERM`, `ENOTSUP`, `EOPNOTSUPP`), spawn fails with a clear `SetupError` instead of falling back to a non-atomic write. `--force` replaces a file entry atomically via `rename()` and never writes through a symlink target; a directory destination is refused with a clear `SetupError` and left untouched. `spawn-plan.json` is always replaced atomically in the same way (a symlink entry is replaced, not followed; a FIFO is replaced without opening; a directory destination fails with a clear `SetupError`). `spawn` applies `0700` only to directories it creates and never chmods through a symlinked workspace or home; a dangling workspace symlink fails with a clear `SetupError`. Suggested monitors are suggestions only, not installed; each entry's `spec` is a valid `MonitorSpec` ready for `gajaeway monitors add --json '<spec>'` (local operator CLI). `backlog.watch` suggestions bind the exact repository with `canonicalRepository`, carry a concrete `instruction` naming the repository path and the `[SILENT]`-when-clean rule, use deterministic names unique even for same-basename repositories, and are skipped (and reported) when the path cannot be embedded safely; `memory-canonicalize` and `memory-audit` rely on the gateway's built-in maintenance guidance.
+
 ---
 
 ## Documentation
@@ -242,6 +263,10 @@ That run-scoped key is deliberate: manual dispatches on a branch that request no
 [`ci.yml`](.github/workflows/ci.yml) covers pushes and PRs to `main`, `v*` tags, and daily runs. [`dev-ci.yml`](.github/workflows/dev-ci.yml) covers `dev` and feature PRs across macOS arm64, Linux x64, and Linux arm64. [`release.yml`](.github/workflows/release.yml) runs on `v*.*.*` tag pushes (or `workflow_dispatch`), verifies all 3 platforms, publishes the 4 npm packages via OIDC trusted publishing, builds the 6 standalone binaries per platform, and publishes the GitHub Release.
 
 </details>
+
+## Contact
+
+Questions, partnerships or press: [contact@layofflabs.com](mailto:contact@layofflabs.com)
 
 ## License
 

@@ -3,15 +3,10 @@ import { realpathSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	AgyClient,
-	AgyTurnCancelledError,
-	compareSemver,
-	parseAgyServerStatus,
-	parseAgyVersion,
-	resolveAgyExecutable,
-} from "../src/orchestrator/agy-client";
+import { compareSemver, parseAgyVersion } from "@gajae-gateway/protocol";
+import { AgyClient, parseAgyServerStatus } from "../src/orchestrator/agy-client";
 import { GjcCliUnavailableError, isBrokerUnavailable, type SpawnFn } from "../src/orchestrator/broker";
+import { CliTurnCancelledError, resolveCliExecutable } from "../src/orchestrator/cli-client";
 
 function makeFakeSpawn(
 	handler: (cmd: readonly string[]) => { exitCode: number; stdout?: string; stderr?: string },
@@ -66,18 +61,18 @@ describe("AgyClient", () => {
 			await writeFile(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 			await chmod(binary, 0o755);
 			await writeFile(join(cwd, ".env"), `AGY_EXECUTABLE=${binary}\n`);
-			expect(() => resolveAgyExecutable(undefined, { AGY_EXECUTABLE: binary, PATH: "/usr/bin" }, { cwd })).toThrow(
-				"project-declared AGY_EXECUTABLE",
-			);
+			expect(() =>
+				resolveCliExecutable("agy", undefined, { AGY_EXECUTABLE: binary, PATH: "/usr/bin" }, { cwd }),
+			).toThrow("project-declared AGY_EXECUTABLE");
 
 			const plain = join(cwd, "not-executable");
 			await writeFile(plain, "not executable", { mode: 0o644 });
-			expect(() => resolveAgyExecutable(plain, {}, { cwd })).toThrow("not an executable file");
+			expect(() => resolveCliExecutable("agy", plain, {}, { cwd })).toThrow("not an executable file");
 
 			const trusted = join(cwd, "trusted-agy");
 			await writeFile(trusted, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 			await chmod(trusted, 0o755);
-			expect(resolveAgyExecutable(trusted, {}, { cwd })).toBe(realpathSync(trusted));
+			expect(resolveCliExecutable("agy", trusted, {}, { cwd })).toBe(realpathSync(trusted));
 		} finally {
 			await rm(cwd, { recursive: true, force: true });
 		}
@@ -167,7 +162,7 @@ describe("AgyClient", () => {
 		await Bun.sleep(10);
 		expect(spawned).toHaveLength(4);
 		controller.abort();
-		expect(await queued).toBeInstanceOf(AgyTurnCancelledError);
+		expect(await queued).toBeInstanceOf(CliTurnCancelledError);
 
 		// A freed slot must not start the cancelled launch.
 		spawned[0]?.resolveExit(0);

@@ -25,6 +25,7 @@ import {
 	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
+import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import type {
 	CompletionCheckClient,
@@ -93,6 +94,11 @@ afterEach(async () => {
 const origin: OriginRef = { platform: "discord", kind: "dm", conversationId: "work-results", peerId: "owner" };
 const TEST_OPERATOR_TOKEN = "12".repeat(32);
 const TEST_OPERATOR_VERIFIER = createHash("sha256").update(TEST_OPERATOR_TOKEN).digest("hex");
+const LOCAL_OPERATOR_CONNECTION = {
+	sessionTokenDeclared: false,
+	adapterDeclared: false,
+	operatorAuthenticated: true,
+} as const;
 
 async function reportsAsOperator(f: Awaited<ReturnType<typeof fixture>>, params: Record<string, unknown>) {
 	const previous = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
@@ -2617,7 +2623,11 @@ test("dispose dry-run leaves journal state unchanged and live bindings reject", 
 	expect(await f.manager.dispose({ ...f.params, dryRun: true })).toMatchObject({ eligible: true });
 	expect(f.db.work.projectionRows()).toEqual(before);
 	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("dispose"), crypto.randomUUID()));
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
 	await expect(f.manager.dispose(f.params)).rejects.toThrow();
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION)).rejects.toThrow(
+		"unbound",
+	);
 	expect(f.job("dispose").state).toBe("awaiting_operator");
 });
 
@@ -2718,8 +2728,221 @@ test("dispose rejects live uncertain operation and unknown liveness", async () =
 	f.port.liveness = async () => ({ live: undefined, disowned: false });
 	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
 	f.port.liveness = async () => ({ live: undefined, disowned: true });
-	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("acceptUnprovenExit");
 	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose local-operator acceptUnprovenExit records a disowned session without exit proof (#1022)", async () => {
+	const f = await disposableFixture();
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	f.port.setHostExited(f.sessionId, false);
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: "true" }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toThrow("acceptUnprovenExit must be boolean");
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: false }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toThrow("acceptUnprovenExit");
+	const before = f.db.work.projectionRows();
+	const dry = await f.manager.dispose(
+		{ ...f.params, acceptUnprovenExit: true, dryRun: true },
+		LOCAL_OPERATOR_CONNECTION,
+	);
+	expect(dry).toMatchObject({
+		eligible: true,
+		dryRun: true,
+		disposition: { actor: "local-operator", executionEndUnproven: true },
+	});
+	expect(f.db.work.projectionRows()).toEqual(before);
+	expect(f.job("dispose").state).toBe("awaiting_operator");
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("acceptUnprovenExit");
+	const result = await f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION);
+	expect(result.disposition).toMatchObject({ actor: "local-operator", executionEndUnproven: true });
+	expect(f.job("dispose").state).toBe("disposed");
+	expect(f.job("dispose").disposition).toEqual(result.disposition);
+	expect((await f.manager.status({ name: "dispose" })).disposition).toEqual(result.disposition);
+	await expect(f.manager.dispose(f.params)).resolves.toMatchObject({
+		disposition: { executionEndUnproven: true },
+	});
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION),
+	).resolves.toEqual(result);
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: true, reason: "different" }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toThrow("conflicting disposition");
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: true, key: "different" }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toThrow("conflicting disposition");
+	const raw = new Database(join(f.directory, "gateway.db"));
+	try {
+		raw.exec("DELETE FROM lane_jobs");
+		f.db.replayJournal();
+		expect(f.job("dispose").state).toBe("disposed");
+		expect(f.job("dispose").disposition).toEqual(result.disposition);
+		expect(f.job("dispose").disposition?.executionEndUnproven).toBe(true);
+		expect(
+			raw.query("SELECT COUNT(*) AS count FROM work_journal WHERE event_type = 'lane_job_disposed'").get(),
+		).toEqual({ count: 1 });
+	} finally {
+		raw.close();
+	}
+});
+
+test("dispose acceptUnprovenExit still refuses live, correlated operation, unprovenDead and unanswerable probes", async () => {
+	const f = await disposableFixture();
+	f.port.setHostExited(f.sessionId, false);
+	const livenessCases: Array<{
+		label: string;
+		live: { live: boolean | undefined; disowned: boolean; unprovenDead?: true };
+	}> = [
+		{ label: "live", live: { live: true, disowned: false } },
+		{ label: "live-disowned", live: { live: true, disowned: true } },
+		{ label: "unprovenDead", live: { live: undefined, disowned: false, unprovenDead: true } },
+		{ label: "unprovenDead-disowned", live: { live: undefined, disowned: true, unprovenDead: true } },
+		{ label: "unanswerable", live: { live: undefined, disowned: false } },
+	];
+	for (const entry of livenessCases) {
+		f.port.liveness = async () => entry.live;
+		f.port.status = async () => {
+			throw new Error("offline");
+		};
+		await expect(
+			f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION),
+			`expected refusal for ${entry.label}`,
+		).rejects.toThrow("unproven");
+		expect(f.job("dispose").state).toBe("awaiting_operator");
+	}
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	for (const status of ["accepted", "in_flight"] as const) {
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status, clientRef: input.opRef },
+			summaryCompleted: false,
+		});
+		await expect(
+			f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION),
+		).rejects.toThrow("unproven");
+		expect(f.job("dispose").state).toBe("awaiting_operator");
+	}
+});
+
+test("dispose acceptUnprovenExit never marks a disposition backed by real proof", async () => {
+	const dead = await disposableFixture();
+	dead.port.liveness = async () => ({ live: false, disowned: false });
+	const deadResult = await dead.manager.dispose(
+		{ ...dead.params, acceptUnprovenExit: true },
+		LOCAL_OPERATOR_CONNECTION,
+	);
+	expect(dead.job("dispose").state).toBe("disposed");
+	expect("executionEndUnproven" in deadResult.disposition).toBe(false);
+
+	const hostExited = await disposableFixture();
+	hostExited.port.status = async () => {
+		throw new Error("offline");
+	};
+	hostExited.port.liveness = async () => ({ live: undefined, disowned: true });
+	hostExited.port.setHostExited(hostExited.sessionId, true);
+	const hostResult = await hostExited.manager.dispose(
+		{ ...hostExited.params, acceptUnprovenExit: true },
+		LOCAL_OPERATOR_CONNECTION,
+	);
+	expect(hostExited.job("dispose").state).toBe("disposed");
+	expect("executionEndUnproven" in hostResult.disposition).toBe(false);
+
+	const terminal = await disposableFixture();
+	terminal.port.liveness = async () => ({ live: undefined, disowned: true });
+	terminal.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			receiptState: "present",
+			clientRef: input.opRef,
+			outcome: { reason: "end_turn" },
+		},
+		summaryCompleted: true,
+	});
+	const terminalResult = await terminal.manager.dispose(
+		{ ...terminal.params, acceptUnprovenExit: true },
+		LOCAL_OPERATOR_CONNECTION,
+	);
+	expect(terminal.job("dispose").state).toBe("disposed");
+	expect("executionEndUnproven" in terminalResult.disposition).toBe(false);
+});
+
+test("dispose acceptUnprovenExit is rejected for persona and monitor callers", async () => {
+	const persona = await disposableFixture();
+	const ownerSession = crypto.randomUUID();
+	persona.setOwnerTarget(origin);
+	persona.db.transaction((tx) => persona.db.bindings.bind(tx, originKey(origin), ownerSession));
+	persona.port.liveness = async () => ({ live: undefined, disowned: true });
+	await expect(
+		persona.manager.dispose({ ...persona.params, callerSessionId: ownerSession, acceptUnprovenExit: true }),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	expect(persona.job("dispose").state).toBe("awaiting_operator");
+
+	const monitorFixture = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(monitorFixture, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	monitorFixture.port.setHostExited(monitorFixture.sessionId, true);
+	await expect(
+		monitorFixture.manager.dispose({
+			...monitorFixture.params,
+			callerSessionId: monitor.sessionId,
+			acceptUnprovenExit: true,
+		}),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	expect(monitorFixture.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose acceptUnprovenExit requires a verified local-operator connection for manager-direct callers", async () => {
+	const f = await disposableFixture();
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	f.port.setHostExited(f.sessionId, false);
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true })).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	const invalidConnections = [
+		{ sessionTokenDeclared: true, adapterDeclared: false, operatorAuthenticated: true },
+		{ sessionTokenDeclared: false, adapterDeclared: true, operatorAuthenticated: true },
+		{ sessionTokenDeclared: false, adapterDeclared: false, operatorAuthenticated: false },
+		{
+			sessionTokenDeclared: false,
+			adapterDeclared: false,
+			operatorAuthenticated: true,
+			principal: { originKey: originKey(origin), epoch: 0, sessionId: "stale-session" },
+		},
+	];
+	for (const connection of invalidConnections) {
+		await expect(
+			f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, connection),
+			JSON.stringify(connection),
+		).rejects.toMatchObject({ code: "unauthorized" });
+		expect(f.job("dispose").state).toBe("awaiting_operator");
+	}
+	await expect(
+		f.manager.dispose(f.params, { sessionTokenDeclared: false, adapterDeclared: false, operatorAuthenticated: false }),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose of a disowned-session lane clears its stale_session_identity gate (#1022)", async () => {
+	const f = await disposableFixture();
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	const before = new RuntimeCycleProjector(f.db, { queueDepth: 0 }).project();
+	expect(before.gates).toContain("stale_session_identity");
+	await f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION);
+	const after = new RuntimeCycleProjector(f.db, { queueDepth: 0 }).project();
+	expect(after.gates).not.toContain("stale_session_identity");
 });
 
 test("dispose accepts a broker-deleted session as proof the attempt ended (#1022)", async () => {
@@ -4392,6 +4615,9 @@ test("dispose rejects durable pending attempt dispatch", async () => {
 		}),
 	);
 	await expect(f.manager.dispose(f.params)).rejects.toThrow("dispatch pending");
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION)).rejects.toThrow(
+		"dispatch pending",
+	);
 });
 
 test("dispose fixture batch accounts for 401 decisions and leaves 16 retained lanes untouched", async () => {
@@ -4432,8 +4658,15 @@ test("dispose fixture batch accounts for 401 decisions and leaves 16 retained la
 });
 
 async function until(predicate: () => boolean): Promise<void> {
-	for (let i = 0; i < 600 && !predicate(); i++) await Bun.sleep(5);
+	for (let i = 0; i < 2_000 && !predicate(); i++) await Bun.sleep(5);
 	expect(predicate()).toBe(true);
+}
+async function untilSettled(f: Awaited<ReturnType<typeof fixture>>, opRef: string, advance: () => void): Promise<void> {
+	await until(() => {
+		if (f.db.work.workAttemptGet(opRef)?.settledAt != null) return true;
+		advance();
+		return false;
+	});
 }
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -6302,6 +6535,12 @@ test("a nested report from an owned_uncertain held-wait source stays parked unti
 	});
 	if (!child.started) throw new Error("child did not start");
 	await until(() => f.job("child").state === "awaiting_operator");
+	// Hold admission moves the job to awaiting_operator before the cancelled
+	// terminal settles the attempt; wait for settlement so the resume cannot
+	// race the still-open attempt.
+	await until(() => f.db.work.workAttemptGet(child.opRef)?.settledAt !== null);
+	// This window is not needed for the resume; it only gives a wrongly
+	// released report time to wake or steer the parent before asserting.
 	await Bun.sleep(50);
 	expect(f.db.work.workAttemptGet(child.opRef)?.heldWaitAbort?.outcome).toBe("owned_uncertain");
 	const parkedReports = f.db.work.laneReportsByParent("parent");
@@ -9093,10 +9332,9 @@ test("#1037 resumed execution after a failed lifecycle end invalidates execution
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the session is idle, the genuine failure settles exactly once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -9162,10 +9400,9 @@ test("#1037 recovery revalidates a persisted execution-end proof after execution
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -9226,10 +9463,9 @@ test("#1037 recovery revalidates a persisted proof when terminal is discovered a
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -9282,10 +9518,9 @@ test("#1037 broker-generation recovery revalidates persisted proof after observe
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -9329,10 +9564,9 @@ test("#1037 idle session after a failed lifecycle end settles failed once", asyn
 			provenance: "agent_failed",
 		},
 	});
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.status?.receiptState).toBe("missing");
@@ -9412,10 +9646,9 @@ test("#1037 a resumed session that completes after a failed lifecycle end is set
 	// The session keeps running and later completes the resumed execution.
 	completed = true;
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -9479,10 +9712,9 @@ test("#1037 host death after a failed lifecycle end settles the attempt once", a
 	f.port.hostTurnRunning.delete(result.sessionId);
 	f.port.setSessionState(result.sessionId, { live: false });
 	f.port.liveness = async () => ({ live: false, disowned: false });
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -9533,10 +9765,9 @@ test("#1037 host death after a failed lifecycle end settles without a relay tail
 			provenance: "agent_failed",
 		},
 	});
-	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.turnEndObservedAt).toBeDefined();
@@ -9600,10 +9831,9 @@ test("#1037 host death after a failed lifecycle end settles when the tail closes
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	await tail.close();
 	release.resolve();
-	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.turnEndObservedAt).toBeDefined();
@@ -9671,10 +9901,9 @@ for (const variant of ["throwing", "omitted"] as const) {
 		expect(f.notices).toEqual([]);
 		expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 		f.port.turnRunning = async () => false;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		await untilSettled(f, result.opRef, () => {
 			now += 10_000;
-			await Bun.sleep(10);
-		}
+		});
 		const settled = f.db.work.workAttemptGet(result.opRef);
 		expect(settled?.settledAt).not.toBeNull();
 		expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -9749,7 +9978,7 @@ test("#1037 host death after a failed lifecycle end requires the dead verdict to
 	await until(() => inspections > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) await Bun.sleep(10);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -9790,10 +10019,9 @@ test("#1037 disowned host after a failed lifecycle end settles host_lost once af
 	await until(() => inspections > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 1_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("host_lost");
@@ -9842,11 +10070,10 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 		await until(() => inspections >= 1);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 2_000;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
-			now += 1_000;
-			await Bun.sleep(10);
-		}
 		if (settles) {
+			await untilSettled(f, result.opRef, () => {
+				now += 1_000;
+			});
 			const settled = f.db.work.workAttemptGet(result.opRef);
 			expect(settled?.settledAt).not.toBeNull();
 			expect(settled?.terminal?.reasonCode).toBe("host_lost");
@@ -9854,6 +10081,11 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 			expect(f.job().attempts[0]?.errorCode).toBe("host_lost");
 			expect(f.notices).toHaveLength(1);
 		} else {
+			for (let i = 0; i < 3; i++) {
+				const prior = inspections;
+				now += 1_000;
+				await until(() => inspections > prior);
+			}
 			expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 			expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeDefined();
 			expect(f.job().state).toBe("awaiting_operator");
@@ -10061,15 +10293,19 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 		await until(() => inspections >= 1);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 2_000;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
-			now += 1_000;
-			await Bun.sleep(10);
-		}
 		if (settles) {
+			await untilSettled(f, result.opRef, () => {
+				now += 1_000;
+			});
 			expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 			expect(f.job().attempts[0]?.endState).toBe("failed");
 			expect(f.notices).toHaveLength(1);
 		} else {
+			for (let i = 0; i < 3; i++) {
+				const prior = inspections;
+				now += 1_000;
+				await until(() => inspections > prior);
+			}
 			expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 			expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeDefined();
 			expect(f.job().state).toBe("awaiting_operator");
@@ -10146,10 +10382,9 @@ test("#1068 recovered persisted proof with live:false and turnRunning:true stays
 	// Positive process-death evidence only resolves the conflict once running
 	// evidence is gone and the continuous grace window elapses.
 	Object.assign(f.port, { turnRunning: async () => false });
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 5_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 });
@@ -10267,10 +10502,9 @@ test("#1068 terminal-null persisted proof with live:false settles after continuo
 	await until(() => probes > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 1_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.turnEndObservedAt).toBeDefined();
@@ -10333,10 +10567,9 @@ for (const [label, shape] of [
 		expect(f.job().state).toBe("awaiting_operator");
 		expect(f.notices).toEqual([]);
 		complete = true;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		await untilSettled(f, result.opRef, () => {
 			now += 1_000;
-			await Bun.sleep(10);
-		}
+		});
 		const settled = f.db.work.workAttemptGet(result.opRef);
 		expect(settled?.settledAt).not.toBeNull();
 		expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -10416,10 +10649,9 @@ test("#1037 pending failed-lifecycle revalidation fetches eligible late output",
 	expect(f.job().state).toBe("awaiting_operator");
 	expect(f.notices).toEqual([]);
 	outputReady = true;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 1_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -10534,10 +10766,9 @@ test("#1037 hold and status report an unverified failed lifecycle end until reva
 	expect(hold().body).toContain("Execution: unproven");
 	expect(await f.manager.status({ name: "a" })).toMatchObject({ recoveryHold: "execution_end_unproven" });
 	f.port.turnRunning = async () => false;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(hold()).toMatchObject({ execution: "ended" });
 	expect(hold().body).toContain("Execution: ended");
@@ -10604,10 +10835,11 @@ test("#1037 pending execution-end proof preserves output retries for a late fina
 		code: "cancelled",
 		outcome: failedStatus.outcome,
 	});
-	for (let i = 0; i < 16 && outputReads < 5; i++) {
+	await until(() => {
+		if (outputReads >= 5) return true;
 		now += 2_000;
-		await Bun.sleep(10);
-	}
+		return false;
+	});
 	expect(outputReads).toBeGreaterThanOrEqual(5);
 	const held = f.db.work.workAttemptGet(result.opRef)!;
 	expect(held.settledAt).toBeNull();
@@ -10615,10 +10847,9 @@ test("#1037 pending execution-end proof preserves output retries for a late fina
 	expect(held.output.reads).toBeLessThan(3);
 	outputReady = true;
 	f.port.turnRunning = async () => false;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -10756,12 +10987,20 @@ for (const path of sharedDecisionPaths) {
 						await until(() => statusCalls >= 2);
 					}
 					const expected = sharedDecisionSettles(statusKind, livenessLabel, turnRunning);
-					for (let i = 0; i < 6 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
-						now += 5_000;
-						await Bun.sleep(10);
+					if (expected) {
+						await untilSettled(f, result.opRef, () => {
+							now += 5_000;
+						});
+						expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+					} else {
+						// Advance past the grace window and give reconciliation ticks time to
+						// prove that settlement stays withheld.
+						for (let i = 0; i < 6; i++) {
+							now += 5_000;
+							await Bun.sleep(10);
+						}
+						expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 					}
-					if (expected) expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
-					else expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 				});
 			}
 		}
@@ -10868,7 +11107,7 @@ for (const path of sharedDecisionPaths) {
 		await tick();
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 100;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) await Bun.sleep(10);
+		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	});
 }
@@ -11171,10 +11410,9 @@ test("#1037 held output budget still enables transcript fallback after an unavai
 	await until(() => fetchReads >= 1 && f.db.work.workAttemptGet(result.opRef)?.output.disposition === "unavailable");
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	running = false;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.output.excerpt).toBe("transcript recovered after held loss");
@@ -17599,7 +17837,16 @@ test("issue #579: a compiled binary resolves the service directory from its own 
 			`import { getServiceDirectory } from ${JSON.stringify(join(import.meta.dir, "../src/orchestrator/work-lane"))};\nconsole.log(getServiceDirectory());\n`,
 		);
 		const outfile = join(dir, "probe");
-		const build = Bun.spawnSync([process.execPath, "build", "--compile", entry, "--outfile", outfile]);
+		const build = Bun.spawnSync([
+			process.execPath,
+			"build",
+			"--compile",
+			"--no-compile-autoload-dotenv",
+			"--no-compile-autoload-bunfig",
+			entry,
+			"--outfile",
+			outfile,
+		]);
 		expect(build.exitCode).toBe(0);
 		const run = Bun.spawnSync([outfile], { cwd: dir });
 		expect(run.exitCode).toBe(0);
