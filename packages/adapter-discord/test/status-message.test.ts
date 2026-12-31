@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChatProgressPayload } from "@gajae-gateway/protocol";
+import type { ChatProgressActivity, ChatProgressPayload } from "@gajae-gateway/protocol";
 import { DiscordAdapterStartupError, loadDiscordAdapterConfig } from "../src/config";
 import {
 	type DiscordClientLike,
@@ -38,7 +38,7 @@ function progress(overrides: Partial<ChatProgressPayload> = {}): ChatProgressPay
 		elapsedMs: 61_000,
 		toolCalls: 1,
 		outputTokens: 100,
-		activity: { kind: "tool", label: "bash", detail: "Running tests", detailSource: "intent" },
+		activity: { kind: "tool", label: "bash", detail: "Running tests" },
 		statusMessageAllowed: true,
 		...overrides,
 	};
@@ -202,7 +202,7 @@ test("status message posts after the configured delay with activity and elapsed 
 		await Bun.sleep(10);
 		expect(sends).toEqual([]);
 		await eventually(() => sends.length === 1);
-		expect(sends).toEqual(["Running tests · 1 min"]);
+		expect(sends).toEqual(["bash · 1 min"]);
 		expect(payloads[0]?.allowedMentions).toEqual({ parse: [] });
 		await status.clear("channel-1");
 	});
@@ -226,15 +226,15 @@ test("re-arming an ongoing turn preserves the visible status message", async () 
 		status.arm("channel-1");
 		await status.drain();
 		expect(deletions).toEqual([]);
-		expect(sends).toEqual(["Running tests · 1 min"]);
+		expect(sends).toEqual(["bash · 1 min"]);
 		await Bun.sleep(2);
 		await status.update(
 			progress({
-				activity: { kind: "tool", label: "bash", detail: "Editing files", detailSource: "intent" },
+				activity: { kind: "tool", label: "edit", detail: "Editing files" },
 			}),
 		);
 		await eventually(() => edits.length === 1);
-		expect(edits).toEqual(["Editing files · 1 min"]);
+		expect(edits).toEqual(["edit · 1 min"]);
 		expect(deletions).toEqual([]);
 		await status.clear("channel-1");
 	});
@@ -262,7 +262,7 @@ test("re-arming an ongoing turn does not restart the status delay", async () => 
 		// The original 1200ms delay expires ~700ms after the re-arm; a restarted
 		// delay would not fire until ~1200ms after it.
 		await eventually(() => sends.length === 1, 900);
-		expect(sends).toEqual(["Running tests · 1 min"]);
+		expect(sends).toEqual(["bash · 1 min"]);
 		await status.clear("channel-1");
 	});
 });
@@ -284,7 +284,7 @@ test("re-arming retries a status message whose post failed", async () => {
 		status.arm("channel-1");
 		await status.update(progress());
 		await eventually(() => sends.length === 1);
-		expect(sends).toEqual(["Running tests · 1 min"]);
+		expect(sends).toEqual(["bash · 1 min"]);
 		await status.clear("channel-1");
 	});
 });
@@ -307,7 +307,7 @@ test("re-arming after a never-progressed scheduled entry expires reschedules the
 		await status.update(progress({ turnId: "turn-2", elapsedMs: 5_000 }));
 		expect(sends).toEqual([]);
 		await eventually(() => sends.length === 1);
-		expect(sends).toEqual(["Running tests · 5s"]);
+		expect(sends).toEqual(["bash · 5s"]);
 		await status.clear("channel-1");
 	});
 });
@@ -367,7 +367,7 @@ test("progress from a new turn replaces an entry preserved across a missed final
 		);
 		await eventually(() => sends.length === 2);
 		await eventually(() => deletions.length === 1);
-		expect(sends).toEqual(["Running tests · 1 min", "Planning · 5s"]);
+		expect(sends).toEqual(["bash · 1 min", "Planning · 5s"]);
 		await status.clear("channel-1");
 	});
 });
@@ -391,7 +391,7 @@ test("a genuine new turn after clear schedules a fresh status message", async ()
 		status.arm("channel-1");
 		await status.update(progress({ turnId: "turn-2", elapsedMs: 5_000 }));
 		await eventually(() => sends.length === 2);
-		expect(sends).toEqual(["Running tests · 1 min", "Running tests · 5s"]);
+		expect(sends).toEqual(["bash · 1 min", "bash · 5s"]);
 		await status.clear("channel-1");
 	});
 });
@@ -412,27 +412,30 @@ test("status message fails closed until the first authoritative progress frame a
 		expect(sends).toEqual([]);
 		await status.update(progress());
 		await eventually(() => sends.length === 1);
-		expect(sends).toEqual(["Running tests · 1 min"]);
+		expect(sends).toEqual(["bash · 1 min"]);
 		await status.clear("channel-1");
 	});
 });
 
-test("status message renders stated intent but never raw argument summaries", async () => {
-	expect(renderStatusActivity({ kind: "tool", label: "bash", detail: "Running tests", detailSource: "intent" })).toBe(
-		"Running tests",
-	);
-	expect(renderStatusActivity({ kind: "tool", label: "bash", detail: "cat /etc/secrets", detailSource: "args" })).toBe(
-		"bash",
-	);
+test("status message renders only the tool label and never intent or argument detail", async () => {
+	expect(renderStatusActivity({ kind: "tool", label: "bash", detail: "Running tests" })).toBe("bash");
+	expect(renderStatusActivity({ kind: "tool", label: "bash", detail: "cat /etc/secrets" })).toBe("bash");
 	expect(renderStatusActivity({ kind: "tool", label: "bash", detail: "unclassified path" })).toBe("bash");
+	// An older producer tagged model-written intent with detailSource=intent; the
+	// status must ignore it because model intent can echo injected profile data.
+	const legacyIntent = {
+		kind: "tool",
+		label: "bash",
+		detail: "Email operator@example.com the deploy key",
+		detailSource: "intent",
+	} as ChatProgressActivity & { detailSource: "intent" };
+	expect(renderStatusActivity(legacyIntent)).toBe("bash");
 	expect(renderStatusActivity({ kind: "thinking", label: "thinking" })).toBe("thinking");
 	expect(renderStatusActivity(undefined)).toBe("Working");
 	expect(formatStatusElapsed(45_000)).toBe("45s");
 	expect(formatStatusElapsed(4 * 60_000)).toBe("4 min");
 	expect(formatStatusElapsed(65 * 60_000)).toBe("1h 5m");
-	expect(
-		formatStatusMessage({ kind: "tool", label: "read", detail: "/home/me/secret", detailSource: "args" }, 61_000),
-	).toBe("read · 1 min");
+	expect(formatStatusMessage({ kind: "tool", label: "read", detail: "/home/me/secret" }, 61_000)).toBe("read · 1 min");
 
 	await withTempHome(async (home) => {
 		const { discord, sends } = harness();
@@ -445,11 +448,7 @@ test("status message renders stated intent but never raw argument summaries", as
 			join(home, "status-messages.json"),
 		);
 		status.arm("channel-1");
-		await status.update(
-			progress({
-				activity: { kind: "tool", label: "bash", detail: "cat /private/key", detailSource: "args" },
-			}),
-		);
+		await status.update(progress({ activity: legacyIntent }));
 		await eventually(() => sends.length === 1);
 		expect(sends).toEqual(["bash · 1 min"]);
 		await status.clear("channel-1");
@@ -471,7 +470,7 @@ test("status message edits only on activity change, throttles edits, and never o
 		status.arm("channel-1");
 		await status.update(progress());
 		await eventually(() => sends.length === 1);
-		expect(sends).toEqual(["Running tests · 1 min"]);
+		expect(sends).toEqual(["bash · 1 min"]);
 
 		// Same activity with later elapsed: no edit just to advance the clock.
 		await status.update(progress({ elapsedMs: 125_000 }));
@@ -481,24 +480,24 @@ test("status message edits only on activity change, throttles edits, and never o
 		await status.update(
 			progress({
 				elapsedMs: 130_000,
-				activity: { kind: "tool", label: "bash", detail: "Fixing the bug", detailSource: "intent" },
+				activity: { kind: "tool", label: "edit", detail: "Fixing the bug" },
 			}),
 		);
 		await status.update(
 			progress({
 				elapsedMs: 140_000,
-				activity: { kind: "tool", label: "bash", detail: "Deploying the fix", detailSource: "intent" },
+				activity: { kind: "tool", label: "write", detail: "Deploying the fix" },
 			}),
 		);
 		expect(edits).toEqual([]);
 		await eventually(() => edits.length === 1);
-		expect(edits).toEqual(["Deploying the fix · 2 min"]);
+		expect(edits).toEqual(["write · 2 min"]);
 
 		// The clock moving alone still does not edit.
 		await status.update(
 			progress({
 				elapsedMs: 200_000,
-				activity: { kind: "tool", label: "bash", detail: "Deploying the fix", detailSource: "intent" },
+				activity: { kind: "tool", label: "write", detail: "Deploying the fix" },
 			}),
 		);
 		expect(edits).toHaveLength(1);
@@ -511,7 +510,7 @@ test("status message edits only on activity change, throttles edits, and never o
 				activity: { kind: "thinking", label: "thinking" },
 			}),
 		);
-		expect(edits).toEqual(["Deploying the fix · 2 min", "thinking · 4 min"]);
+		expect(edits).toEqual(["write · 2 min", "thinking · 4 min"]);
 		await status.clear("channel-1");
 	});
 });
@@ -627,7 +626,7 @@ test("thread turns inherit parent channel policy for multi-bot safety and overri
 		enabledFromParent.arm("thread-on", "parentOn");
 		await enabledFromParent.update(threadProgress("thread-on", "parentOn"));
 		await eventually(() => (sendsByThread.get("thread-on") ?? []).length === 1);
-		expect(sendsByThread.get("thread-on")).toEqual(["Running tests · 1 min"]);
+		expect(sendsByThread.get("thread-on")).toEqual(["bash · 1 min"]);
 		for (const id of ["thread-bot", "thread-quiet", "thread-on"]) await status.clear(id);
 		await enabledFromParent.clear("thread-on");
 	});
@@ -1231,12 +1230,10 @@ test("status message edits carry mention suppression on both edit paths", async 
 		await status.update(progress());
 		await eventually(() => h.sends.length === 1);
 		await Bun.sleep(2);
-		await status.update(
-			progress({ activity: { kind: "tool", label: "bash", detail: "Editing files", detailSource: "intent" } }),
-		);
+		await status.update(progress({ activity: { kind: "tool", label: "edit", detail: "Editing files" } }));
 		await eventually(() => h.editPayloads.length === 1);
 		expect(h.editPayloads[0]).toEqual({
-			content: "Editing files · 1 min",
+			content: "edit · 1 min",
 			allowedMentions: { parse: [] },
 		});
 		await status.clear("channel-1");
@@ -1278,7 +1275,7 @@ test("status message edits carry mention suppression on both edit paths", async 
 		await fallback.update(progress());
 		await eventually(() => editPayloads.length === 1);
 		expect(editPayloads[0]).toEqual({
-			content: "Running tests · 1 min",
+			content: "bash · 1 min",
 			allowedMentions: { parse: [] },
 		});
 		await fallback.clear("channel-1");
@@ -2065,7 +2062,7 @@ test("final clear during persisted adoption does not install a deleted status en
 	});
 });
 
-test("scan-failed pending reconciliation retains fresh records and expires old ones", async () => {
+test("scan-failed pending reconciliation retains identities even past the age limit", async () => {
 	await withTempHome(async (home) => {
 		const storePath = join(home, "status-messages.json");
 		const nonce = "e".repeat(25);
@@ -2073,7 +2070,7 @@ test("scan-failed pending reconciliation retains fresh records and expires old o
 			conversationId: "channel-1",
 			channelId: "channel-1",
 			nonce,
-			content: "Running tests · 1 min",
+			content: "bash · 1 min",
 			createdAt: Date.now(),
 		};
 		await writeFile(storePath, JSON.stringify({ version: 1, messages: {}, pending: { [nonce]: fresh } }));
@@ -2092,29 +2089,23 @@ test("scan-failed pending reconciliation retains fresh records and expires old o
 			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
 			{},
 			storePath,
-			{ botUserId: () => "bot-1", orphanReconcileMs: 0 },
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 60_000 },
 		);
-		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 1 });
 		const retained = JSON.parse(await readFile(storePath, "utf8")) as { pending?: Record<string, unknown> };
 		expect(retained.pending?.[nonce]).toEqual(fresh);
 
+		// Even a pending identity past the age limit is not discarded while the
+		// scan itself keeps failing: only a complete scan proves the post absent.
 		const oldNonce = "f".repeat(25);
-		await writeFile(
-			storePath,
-			JSON.stringify({
-				version: 1,
-				messages: {},
-				pending: {
-					[oldNonce]: {
-						conversationId: "channel-1",
-						channelId: "channel-1",
-						nonce: oldNonce,
-						content: "Running tests · 1 min",
-						createdAt: 1_000,
-					},
-				},
-			}),
-		);
+		const old = {
+			conversationId: "channel-1",
+			channelId: "channel-1",
+			nonce: oldNonce,
+			content: "bash · 1 min",
+			createdAt: 1_000,
+		};
+		await writeFile(storePath, JSON.stringify({ version: 1, messages: {}, pending: { [oldNonce]: old } }));
 		const oldStatus = new ActivityStatusMessage(
 			unreadable,
 			{ error: () => {} },
@@ -2122,10 +2113,11 @@ test("scan-failed pending reconciliation retains fresh records and expires old o
 			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
 			{},
 			storePath,
-			{ botUserId: () => "bot-1", orphanReconcileMs: 0 },
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 60_000 },
 		);
-		expect(await oldStatus.cleanupOrphans()).toEqual({ deleted: 0, failed: 0 });
-		expect(JSON.parse(await readFile(storePath, "utf8"))).toEqual({ version: 1, messages: {} });
+		expect(await oldStatus.cleanupOrphans()).toEqual({ deleted: 0, failed: 1 });
+		const oldRetained = JSON.parse(await readFile(storePath, "utf8")) as { pending?: Record<string, unknown> };
+		expect(oldRetained.pending?.[oldNonce]).toEqual(old);
 	});
 });
 
@@ -2173,5 +2165,480 @@ test("concurrent status posts in different conversations keep both persisted rec
 		await status.drain();
 		const stored = JSON.parse(await readFile(storePath, "utf8")) as { messages?: Record<string, unknown> };
 		expect(Object.keys(stored.messages ?? {}).sort()).toEqual(["msg-channel-a", "msg-channel-b"]);
+	});
+});
+
+test("restarted adapter schedules a status when live progress has no persisted message", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 60_000, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		// No arm() and no persisted message: adapter restarted before the delay
+		// elapsed and a later progress frame arrives with the turn already past it.
+		await status.update(progress({ elapsedMs: 61_000 }));
+		await status.drain();
+		expect(h.sends).toEqual(["bash · 1 min"]);
+		await eventually(async () => (await readFile(storePath, "utf8")).includes("status-1"));
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toMatchObject({
+			messages: { "status-1": { conversationId: "channel-1", turnId: "turn-1" } },
+		});
+	});
+});
+
+test("restarted adapter schedules a delayed status when progress arrives before the delay", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 150, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		await status.update(progress({ elapsedMs: 100 }));
+		expect(h.sends).toEqual([]);
+		await eventually(() => h.sends.length === 1);
+		await status.clear("channel-1");
+		await status.drain();
+		expect(h.deletions).toEqual(["status-1"]);
+	});
+});
+
+test("allowed=false clear followed by allowed progress schedules a fresh status", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const h = harness();
+		const status = new ActivityStatusMessage(
+			h.discord,
+			h.log,
+			Date.now,
+			{ enabled: true, delayMs: 60_000, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		status.arm("channel-1", undefined, "turn-1");
+		await status.update(progress({ statusMessageAllowed: false }));
+		await status.update(progress({ statusMessageAllowed: true, elapsedMs: 61_000 }));
+		await status.drain();
+		expect(h.sends).toEqual(["bash · 1 min"]);
+		await eventually(async () => (await readFile(storePath, "utf8")).includes("status-1"));
+		expect(JSON.parse(await readFile(storePath, "utf8"))).toMatchObject({
+			messages: { "status-1": { conversationId: "channel-1", turnId: "turn-1" } },
+		});
+	});
+});
+
+test("final progress retries a scan-failed pending send and deletes an accepted post", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "g".repeat(25);
+		const createdAt = 10_000;
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "bash · 1 min",
+						createdAt,
+						turnId: "turn-1",
+					},
+				},
+			}),
+		);
+		let channelAvailable = false;
+		const deletions: string[] = [];
+		const message = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			nonce,
+			createdTimestamp: createdAt,
+		};
+		const channel = {
+			send: async () => ({}),
+			messages: {
+				fetch: async (target: string | { limit?: number }) => (typeof target === "string" ? message : [message]),
+				delete: async (id: string) => void deletions.push(id),
+				edit: async () => {},
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => {
+					if (!channelAvailable) throw new Error("channel unavailable");
+					return channel;
+				},
+			},
+		};
+		const errors: string[] = [];
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			() => createdAt + 24 * 60 * 60 * 1000,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 60_000 },
+		);
+		// Past the age limit but scan-failed: the identity must stay unresolved.
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 1 });
+		const retained = JSON.parse(await readFile(storePath, "utf8")) as { pending?: Record<string, unknown> };
+		expect(Object.keys(retained.pending ?? {})).toEqual([nonce]);
+
+		channelAvailable = true;
+		await status.update(progress({ final: true }));
+		await eventually(() => deletions.includes("status-1"));
+		await status.drain();
+		await eventually(async () => {
+			const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+				pending?: Record<string, unknown>;
+				messages?: Record<string, unknown>;
+			};
+			return stored.pending === undefined && Object.keys(stored.messages ?? {}).length === 0;
+		});
+		expect(deletions).toEqual(["status-1"]);
+	});
+});
+
+test("connected progress retries a scan-failed pending send and adopts the recovered post", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "h".repeat(25);
+		const createdAt = 10_000;
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "bash · 1 min",
+						createdAt,
+						turnId: "turn-1",
+					},
+				},
+			}),
+		);
+		let channelAvailable = false;
+		const sends: string[] = [];
+		const edits: string[] = [];
+		const message = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			nonce,
+			createdTimestamp: createdAt,
+			edit: async (payload: { content: string }) => void edits.push(payload.content),
+			delete: async () => {},
+		};
+		const channel = {
+			send: async (payload: { content: string }) => {
+				sends.push(payload.content);
+				return message;
+			},
+			messages: {
+				fetch: async (target: string | { limit?: number }) => (typeof target === "string" ? message : [message]),
+				delete: async () => {},
+				edit: async (_id: string, payload: { content: string }) => void edits.push(payload.content),
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => {
+					if (!channelAvailable) throw new Error("channel unavailable");
+					return channel;
+				},
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			() => createdAt + 24 * 60 * 60 * 1000,
+			{ enabled: true, delayMs: 60_000, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 60_000 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 1 });
+		channelAvailable = true;
+		await status.update(progress({ turnId: "turn-1", elapsedMs: 100 }));
+		await eventually(() => edits.length === 1);
+		expect(edits).toEqual(["bash · 0s"]);
+		expect(sends).toEqual([]);
+		const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+			pending?: Record<string, unknown>;
+			messages?: Record<string, unknown>;
+		};
+		expect(stored.pending).toBeUndefined();
+		expect(Object.keys(stored.messages ?? {})).toEqual(["status-1"]);
+		await status.clear("channel-1");
+	});
+});
+
+test("after a final clear with a still-failed scan, the pending identity retries and deletes the accepted post", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "j".repeat(25);
+		const createdAt = 10_000;
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "bash · 1 min",
+						createdAt,
+						turnId: "turn-1",
+					},
+				},
+			}),
+		);
+		let channelAvailable = false;
+		const deletions: string[] = [];
+		const message = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			nonce,
+			createdTimestamp: createdAt,
+		};
+		const channel = {
+			send: async () => ({}),
+			messages: {
+				fetch: async (target: string | { limit?: number }) => (typeof target === "string" ? message : [message]),
+				delete: async (id: string) => void deletions.push(id),
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => {
+					if (!channelAvailable) throw new Error("channel unavailable");
+					return channel;
+				},
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			() => createdAt + 24 * 60 * 60 * 1000,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 10 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 1 });
+		await status.update(progress({ final: true }));
+		// The final clear retried while the scan still failed and retained the identity.
+		const afterFinal = JSON.parse(await readFile(storePath, "utf8")) as { pending?: Record<string, unknown> };
+		expect(Object.keys(afterFinal.pending ?? {})).toEqual([nonce]);
+		channelAvailable = true;
+		await eventually(() => deletions.includes("status-1"));
+		await eventually(async () => {
+			const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+				pending?: Record<string, unknown>;
+				messages?: Record<string, unknown>;
+			};
+			return stored.pending === undefined && Object.keys(stored.messages ?? {}).length === 0;
+		});
+		expect(deletions).toEqual(["status-1"]);
+	});
+});
+
+test("pending reconciliation retries on a bounded timer while connected", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const nonce = "i".repeat(25);
+		const createdAt = 10_000;
+		await writeFile(
+			storePath,
+			JSON.stringify({
+				version: 1,
+				messages: {},
+				pending: {
+					[nonce]: {
+						conversationId: "channel-1",
+						channelId: "channel-1",
+						nonce,
+						content: "bash · 1 min",
+						createdAt,
+					},
+				},
+			}),
+		);
+		let channelAvailable = false;
+		const message = {
+			id: "status-1",
+			author: { id: "bot-1", bot: true },
+			content: "bash · 1 min",
+			nonce,
+			createdTimestamp: createdAt,
+		};
+		const channel = {
+			send: async () => ({}),
+			messages: { fetch: async () => [message] },
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: {
+				fetch: async () => {
+					if (!channelAvailable) throw new Error("channel unavailable");
+					return channel;
+				},
+			},
+		};
+		const status = new ActivityStatusMessage(
+			discord,
+			{ error: () => {} },
+			() => createdAt + 24 * 60 * 60 * 1000,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1", orphanReconcileMs: 0, pendingReconcileRetryMs: 5 },
+		);
+		expect(await status.cleanupOrphans()).toEqual({ deleted: 0, failed: 1 });
+		channelAvailable = true;
+		await eventually(async () => {
+			const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+				pending?: Record<string, unknown>;
+				messages?: Record<string, unknown>;
+			};
+			return stored.pending === undefined && Object.keys(stored.messages ?? {}).includes("status-1");
+		});
+	});
+});
+
+test("restart adopts the live turn's saved record and removes a stale failed-delete record without reposting", async () => {
+	await withTempHome(async (home) => {
+		const storePath = join(home, "status-messages.json");
+		const edits: Array<{ id: string; content: string }> = [];
+		const sends: string[] = [];
+		const deletions: string[] = [];
+		const messages = new Map<
+			string,
+			{ id: string; edit: (payload: { content: string }) => Promise<void>; delete: () => Promise<void> }
+		>();
+		let sentCount = 0;
+		let failDeleteOf: string | undefined = "msg-A";
+		const channel = {
+			send: async (payload: { content: string }) => {
+				sends.push(payload.content);
+				const id = sentCount++ === 0 ? "msg-A" : "msg-B";
+				const message = {
+					id,
+					edit: async (editPayload: { content: string }) => {
+						edits.push({ id, content: editPayload.content });
+					},
+					delete: async () => {
+						if (failDeleteOf === id) throw Object.assign(new Error("delete failed"), { status: 500 });
+						deletions.push(id);
+					},
+				};
+				messages.set(id, message);
+				return message;
+			},
+			messages: {
+				fetch: async (target: string | { limit?: number }) => (typeof target === "string" ? messages.get(target) : []),
+				delete: async (id: string) => {
+					if (failDeleteOf === id) throw Object.assign(new Error("delete failed"), { status: 500 });
+					deletions.push(id);
+				},
+				edit: async (id: string, payload: { content: string }) => {
+					edits.push({ id, content: payload.content });
+				},
+			},
+		};
+		const discord: DiscordClientLike = {
+			user: { id: "bot-1" },
+			channels: { fetch: async () => channel },
+		};
+		const errors: string[] = [];
+		const first = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		first.arm("channel-1", undefined, "turn-A");
+		await first.update(progress({ turnId: "turn-A" }));
+		await eventually(() => sends.length === 1);
+		await first.drain();
+		// Turn A ended and its delete exhausted retries, so its durable record remains.
+		await first.clear("channel-1");
+		expect(errors.some((line) => line.includes("delete failed"))).toBe(true);
+		// Turn B posts its own separate record while A's stale record is still stored.
+		first.arm("channel-1", undefined, "turn-B");
+		await first.update(progress({ turnId: "turn-B", elapsedMs: 5_000 }));
+		await eventually(() => sends.length === 2);
+		await first.drain();
+		await eventually(async () => {
+			const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+				messages: Record<string, { turnId?: string }>;
+			};
+			return (
+				Object.keys(stored.messages).sort().join(",") === "msg-A,msg-B" && stored.messages["msg-B"]?.turnId === "turn-B"
+			);
+		});
+
+		// Restart while turn B is still active; A's record can now be deleted.
+		failDeleteOf = undefined;
+		const restarted = new ActivityStatusMessage(
+			discord,
+			{ error: (line: string) => void errors.push(line) },
+			Date.now,
+			{ enabled: true, delayMs: 1, editThrottleMs: 1, deleteRetries: 0 },
+			{},
+			storePath,
+			{ botUserId: () => "bot-1" },
+		);
+		await restarted.update(
+			progress({
+				turnId: "turn-B",
+				elapsedMs: 6_000,
+				activity: { kind: "tool", label: "edit" },
+			}),
+		);
+		await eventually(() => edits.some((entry) => entry.id === "msg-B" && entry.content === "edit · 6s"));
+		expect(sends).toHaveLength(2);
+		expect(deletions).toEqual(["msg-A"]);
+		expect(edits.some((entry) => entry.id === "msg-A")).toBe(false);
+		await restarted.drain();
+		await eventually(async () => {
+			const stored = JSON.parse(await readFile(storePath, "utf8")) as {
+				messages: Record<string, { turnId?: string }>;
+			};
+			return Object.keys(stored.messages).length === 1 && stored.messages["msg-B"]?.turnId === "turn-B";
+		});
+		await restarted.clear("channel-1");
+		expect(deletions).toEqual(["msg-A", "msg-B"]);
 	});
 });

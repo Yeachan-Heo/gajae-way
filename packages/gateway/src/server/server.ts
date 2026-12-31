@@ -6530,7 +6530,7 @@ async function createInboundTurnLifecycle(
 			elapsedMs: now - startedAt,
 			toolCalls: progress.toolCalls,
 			outputTokens: progress.outputTokens,
-			statusMessageAllowed: statusMessageAllowedForOrigin(origin, runtime.config),
+			statusMessageAllowed: statusMessageAllowedForOrigin(origin, runtime.config, connection),
 			...(activity ? { activity } : {}),
 			...(final ? { final: true } : {}),
 		};
@@ -6612,8 +6612,7 @@ async function createInboundTurnLifecycle(
 			(previousActivity === undefined ||
 				previousActivity.kind !== activity.kind ||
 				previousActivity.label !== activity.label ||
-				previousActivity.detail !== activity.detail ||
-				previousActivity.detailSource !== activity.detailSource);
+				previousActivity.detail !== activity.detail);
 		const reportedTools = frame.payload.toolCalls;
 		const reportedTokens = frame.payload.outputTokens;
 		lastKnown = {

@@ -23,7 +23,6 @@ export {
 	type ChatHistoryEntry,
 	type ChatMessagePayload,
 	type ChatProgressActivity,
-	type ChatProgressDetailSource,
 	type ChatProgressPayload,
 	type ChatReactParams,
 	type ChatReactResult,

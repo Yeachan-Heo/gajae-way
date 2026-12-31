@@ -518,42 +518,108 @@ export function resolveChannelPolicy(
 	return undefined;
 }
 
+type PlatformOwnerConnection = {
+	readonly platformOwnerIds?: readonly string[];
+	readonly platformOwnerPlatform?: string;
+};
+
+type ClosedGateAuthority =
+	| { readonly kind: "allowlist"; readonly ids: readonly string[] }
+	| { readonly kind: "ownerTarget"; readonly platform: string; readonly id: string }
+	| { readonly kind: "platformOwners"; readonly platform: string; readonly ids: readonly string[] }
+	| { readonly kind: "none" };
+
+/**
+ * Single source of the closed gate's authorization identities, shared by the
+ * live engagement decision and the auxiliary status-message safety decision so
+ * the two cannot drift.
+ */
+function closedGateAuthority(
+	config: GatewayConfig,
+	connection: PlatformOwnerConnection | undefined,
+	originPlatform: string | undefined,
+): ClosedGateAuthority {
+	const allowlist = config.mentionAllowlist;
+	if (allowlist && allowlist.length > 0) return { kind: "allowlist", ids: allowlist };
+	const owner = configuredOwner(config);
+	if (owner === null) return { kind: "none" };
+	if (owner !== undefined) {
+		if (originPlatform !== undefined && originPlatform !== owner.platform) return { kind: "none" };
+		return { kind: "ownerTarget", platform: owner.platform, id: owner.id };
+	}
+	const platform = connection?.platformOwnerPlatform;
+	const ids = connection?.platformOwnerIds;
+	if (platform === undefined || ids === undefined || ids.length === 0) return { kind: "none" };
+	if (originPlatform === undefined || originPlatform !== platform) return { kind: "none" };
+	return { kind: "platformOwners", platform, ids };
+}
+
 function closedAuthorAuthorized(
 	authorId: string,
 	config: GatewayConfig,
-	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
+	connection?: PlatformOwnerConnection,
 	origin?: Pick<OriginRef, "platform">,
 ): boolean {
-	const allowlist = config.mentionAllowlist;
-	if (!allowlist || allowlist.length === 0) return ownerIdMatches(authorId, config, connection, origin?.platform);
-	return allowlist.includes(authorId);
+	const authority = closedGateAuthority(config, connection, origin?.platform);
+	switch (authority.kind) {
+		case "allowlist":
+			return authority.ids.includes(authorId);
+		case "ownerTarget":
+			return authority.id === authorId;
+		case "platformOwners":
+			return authority.ids.includes(authorId);
+		case "none":
+			return false;
+	}
 }
 
 /**
- * Whether the closed gate can authorize a bot author. Platform owners are human
- * accounts; only the mention allowlist can contain bot ids, and the config does
- * not label entries, so any configured allowlist entry may be an authorized bot.
+ * Whether the closed gate can authorize a bot author. An allowlist entry is an
+ * arbitrary operator id and may be a bot. A configured `ownerTarget` id is also
+ * arbitrary and may be a sibling bot unless the adapter reported that same id
+ * as a human application owner on its platform. Adapter-reported platform
+ * application owners are human accounts, so the no-`ownerTarget` fallback
+ * stays available to human owner installs.
  */
-export function closedGateAuthorizesBots(config: GatewayConfig): boolean {
-	return (config.mentionAllowlist?.length ?? 0) > 0;
+export function closedGateAuthorizesBots(
+	config: GatewayConfig,
+	connection?: PlatformOwnerConnection,
+	origin?: Pick<OriginRef, "platform">,
+): boolean {
+	const authority = closedGateAuthority(config, connection, origin?.platform);
+	switch (authority.kind) {
+		case "allowlist":
+			return true;
+		case "platformOwners":
+			return false;
+		case "ownerTarget": {
+			const knownHuman =
+				connection?.platformOwnerPlatform === authority.platform &&
+				connection.platformOwnerIds?.includes(authority.id) === true;
+			return !knownHuman;
+		}
+		case "none":
+			return false;
+	}
 }
 
 /**
  * Whether an auxiliary bot-authored status message may be posted in `origin`.
  * Mirrors the live gateway engagement policy. Closed-gate authorization for any
- * bot (a configured mention allowlist) suppresses the post: an authorized bot
- * can consume the status message through thread follow-up, a native reply, or
- * an explicit mention.
+ * bot (an allowlist id or an ownerTarget id not proven to be a human platform
+ * owner) suppresses the post: an authorized bot can consume the status message
+ * through thread follow-up, a native reply, or an explicit mention.
  */
 export function statusMessageAllowedForOrigin(
 	origin: Pick<OriginRef, "platform" | "kind" | "conversationId" | "parentId">,
 	config: GatewayConfig,
+	connection?: PlatformOwnerConnection,
 ): boolean {
 	// DMs hold only this persona and its human peer; another bot cannot consume the
 	// status message there, so closed-gate bot authorization does not apply.
 	if (origin.kind === "dm") return true;
 	return !channelPolicyAdmitsBotChatter(resolveChannelPolicy(origin, config), {
-		closedGateAuthorizesBots: closedGateAuthorizesBots(config),
+		closedGateAuthorizesBots: closedGateAuthorizesBots(config, connection, origin),
 	});
 }
 

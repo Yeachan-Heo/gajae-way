@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { channelPolicyAdmitsBotChatter, originKey } from "@gajae-gateway/protocol";
+import { channelPolicyAdmitsBotChatter } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { closedGateAuthorizesBots, decideEngagement, statusMessageAllowedForOrigin } from "../src/engagement/policy";
 
@@ -217,4 +217,46 @@ test("closed-gate authorized bots suppress auxiliary status messages in threads 
 	).toBe(true);
 	// DMs cannot contain a sibling bot consumer even with a global allowlist.
 	expect(statusMessageAllowedForOrigin({ platform: "discord", kind: "dm", conversationId: "D1" }, base)).toBe(true);
+});
+
+test("closed-gate ownerTarget bot authorization suppresses status unless the owner is a known human platform owner", () => {
+	const channel = { platform: "discord" as const, kind: "channel" as const, conversationId: "C1" };
+	const ownerTarget = (peerId: string, platform: "discord" | "slack" = "discord"): GatewayConfig => ({
+		...config,
+		mentionAllowlist: [],
+		channels: { C1: { engagement: "closed" } },
+		ownerTarget: {
+			origin: { platform, kind: "dm", conversationId: "dm-owner", peerId },
+		},
+	});
+	const botOwner = ownerTarget("sibling-bot");
+	// The real closed gate admits a bot owner replying to the status message.
+	expect(
+		decideEngagement(
+			channel,
+			{
+				mentioned: true,
+				group: true,
+				authorId: "sibling-bot",
+				authorIsBot: true,
+				replyTo: { messageId: "status-1", fromSelf: true },
+			},
+			botOwner,
+		).engaged,
+	).toBe(true);
+	// A configured ownerTarget id is not proven human, so status stays suppressed.
+	expect(closedGateAuthorizesBots(botOwner)).toBe(true);
+	expect(statusMessageAllowedForOrigin(channel, botOwner)).toBe(false);
+	// A normal owner-configured install stays eligible when the adapter reported
+	// that same ownerTarget id as a human platform application owner.
+	const connection = { platformOwnerIds: ["owner-1"], platformOwnerPlatform: "discord" };
+	const humanOwner = ownerTarget("owner-1");
+	expect(closedGateAuthorizesBots(humanOwner, connection, channel)).toBe(false);
+	expect(statusMessageAllowedForOrigin(channel, humanOwner, connection)).toBe(true);
+	// A different configured ownerTarget remains unproven even with owners reported.
+	expect(closedGateAuthorizesBots(botOwner, connection, channel)).toBe(true);
+	expect(statusMessageAllowedForOrigin(channel, botOwner, connection)).toBe(false);
+	// An ownerTarget on another platform cannot authorize this room at all.
+	expect(closedGateAuthorizesBots(ownerTarget("sibling-bot", "slack"), connection, channel)).toBe(false);
+	expect(statusMessageAllowedForOrigin(channel, ownerTarget("sibling-bot", "slack"), connection)).toBe(true);
 });

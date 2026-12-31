@@ -40,11 +40,7 @@ export function deriveActivity(
 		const label = clean(payload.toolName, LABEL_MAX, redact) ?? "tool";
 		const intent = clean(payload.intent, DETAIL_MAX, redact);
 		const detail = intent ?? summarizeArgs(payload.args, redact);
-		return {
-			kind: "tool",
-			label,
-			...(detail ? { detail, detailSource: intent ? "intent" : "args" } : {}),
-		};
+		return { kind: "tool", label, ...(detail ? { detail } : {}) };
 	}
 	if (TOOL_END.has(kind)) {
 		// The model gets the result back and thinks about it next.

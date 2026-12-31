@@ -363,18 +363,10 @@ export interface ChatEditResult {
  * `writing` is assistant text being produced. Labels are bounded, single-line
  * and control-character free: they are rendered verbatim into chat.
  */
-export type ChatProgressDetailSource = "intent" | "args";
-
 export interface ChatProgressActivity {
 	readonly kind: "tool" | "thinking" | "writing";
 	readonly label: string;
 	readonly detail?: string;
-	/**
-	 * Where `detail` came from: the model's traced intent or a local summary of
-	 * tool arguments. Adapters that render into a public room must not expose
-	 * raw argument summaries (paths, commands) that this field cannot classify.
-	 */
-	readonly detailSource?: ChatProgressDetailSource;
 }
 
 /** Periodic liveness for a long-running turn: the persona is working, not gone. */

@@ -20,6 +20,8 @@ export const DEFAULT_STATUS_MESSAGE_DELETE_RETRY_DELAY_MS = 5_000;
  * reattaches the persisted message inside this window instead of losing it.
  */
 export const DEFAULT_STATUS_MESSAGE_ORPHAN_RECONCILE_MS = 30_000;
+/** Retry delay for pending sends whose history scan failed while the adapter stays up. */
+export const DEFAULT_STATUS_MESSAGE_PENDING_RETRY_MS = 30_000;
 /** How far a recovered bot-authored post may sit from the recorded send time. */
 const PENDING_RECONCILE_TIME_WINDOW_MS = 10 * 60_000;
 /** Recent channel history pages scanned for a crash-interrupted status post. */
@@ -55,13 +57,10 @@ export function statusMessageAllowedForChannel(
 /** Human-readable current activity, bounded because it lands in a chat message. */
 export function renderStatusActivity(activity: ChatProgressActivity | undefined): string {
 	if (!activity) return "Working";
-	if (activity.kind === "tool") {
-		// Public rooms must not see raw argument summaries (paths, commands).
-		// `detail` is only safe to render when the gateway classified it as the
-		// model's own stated intent.
-		if (activity.detail && activity.detailSource === "intent") return activity.detail;
-		return activity.label || "tool";
-	}
+	// Status messages are public. Render only the bounded tool label (or the
+	// fixed thinking/writing label), never model-authored intent or argument
+	// detail, which can carry operator profile data injected into the model.
+	if (activity.kind === "tool") return activity.label || "tool";
 	return activity.label || activity.kind;
 }
 
@@ -135,6 +134,8 @@ export interface ActivityStatusMessageOptions {
 	readonly botUserId?: () => string | undefined;
 	/** Override for tests; production waits {@link DEFAULT_STATUS_MESSAGE_ORPHAN_RECONCILE_MS}. */
 	readonly orphanReconcileMs?: number;
+	/** Override for tests; how long to wait before retrying an unresolved pending send scan. */
+	readonly pendingReconcileRetryMs?: number;
 }
 
 function isStatusMessageChannel(value: unknown): value is StatusMessageChannel {
@@ -498,7 +499,11 @@ export class ActivityStatusMessage {
 	readonly #inflight = new Set<Promise<void>>();
 	readonly #orphanSweeps = new Set<Promise<void>>();
 	readonly #orphanReconcileMs: number;
+	readonly #pendingReconcileRetryMs: number;
 	readonly #store: StatusMessageStore;
+	#pendingReconcileChain: Promise<void> = Promise.resolve();
+	#pendingRetryTimer: ReturnType<typeof setTimeout> | undefined;
+	#pendingDeleteOnRecovery = new Set<string>();
 
 	constructor(
 		readonly discord: StatusMessageDiscordLike,
@@ -511,6 +516,7 @@ export class ActivityStatusMessage {
 	) {
 		this.#store = new StatusMessageStore(storePath, log);
 		this.#orphanReconcileMs = options.orphanReconcileMs ?? DEFAULT_STATUS_MESSAGE_ORPHAN_RECONCILE_MS;
+		this.#pendingReconcileRetryMs = options.pendingReconcileRetryMs ?? DEFAULT_STATUS_MESSAGE_PENDING_RETRY_MS;
 	}
 
 	#enabledFor(conversationId: string, parentId?: string): boolean {
@@ -593,6 +599,10 @@ export class ActivityStatusMessage {
 		// frame is about to reattach.
 		this.#liveProgressConversations.add(conversationId);
 		const clearEpoch = this.#clearEpochs.get(conversationId) ?? 0;
+		// The adapter is still connected and heartbeating: retry any unresolved
+		// pending send reconciliation for this conversation before rendering.
+		await this.#reconcilePendingSends(conversationId);
+		if ((this.#clearEpochs.get(conversationId) ?? 0) !== clearEpoch) return;
 		let entry = this.#entries.get(conversationId);
 		if (!entry || entry.retired) {
 			if (!this.#enabledFor(conversationId, progress.origin.parentId)) {
@@ -602,11 +612,17 @@ export class ActivityStatusMessage {
 			}
 			// A restarted adapter has no in-memory entry during a gateway-owned
 			// turn. Reattach the persisted status message from this progress frame
-			// instead of leaving it orphaned or posting a duplicate.
+			// instead of leaving it orphaned or posting a duplicate. A restart that
+			// happened before the delay elapsed (or an authoritative allowed=false
+			// frame that cleared the entry) has no persisted message to adopt, so
+			// schedule a fresh entry anchored to the turn's elapsed clock.
 			entry = await this.#adoptPersisted(conversationId, progress);
-			if (!entry) return;
 			if ((this.#clearEpochs.get(conversationId) ?? 0) !== clearEpoch) return;
-			this.#entries.set(conversationId, entry);
+			if (entry) {
+				this.#entries.set(conversationId, entry);
+			} else {
+				entry = this.#scheduleEntry(conversationId, this.now() - Math.max(0, progress.elapsedMs), progress.turnId);
+			}
 		}
 		if (!entry || entry.retired) return;
 		if (entry.turnId !== undefined && entry.turnId !== progress.turnId) {
@@ -648,7 +664,11 @@ export class ActivityStatusMessage {
 		if (!entry) {
 			// Turn end can arrive before a restarted adapter adopts a persisted
 			// status (e.g., the turn ends inside the first heartbeat window).
+			await this.#reconcilePendingSends(conversationId);
 			await this.#clearPersistedConversation(conversationId);
+			for (const pending of await this.#store.pendingEntries()) {
+				if (pending.conversationId === conversationId) this.#pendingDeleteOnRecovery.add(pending.nonce);
+			}
 			return;
 		}
 		this.#entries.delete(conversationId);
@@ -662,6 +682,15 @@ export class ActivityStatusMessage {
 			entry.editTimer = undefined;
 		}
 		await this.#enqueue(entry, () => this.#deleteEntry(entry));
+		// Turn end is also a reconciliation point for an ambiguous pending send:
+		// settle it first so any accepted post becomes a persisted record, then
+		// delete records this conversation no longer owns. Skip the entry's own id:
+		// a failed delete already retained its record for startup retry.
+		await this.#reconcilePendingSends(conversationId);
+		await this.#clearPersistedConversation(conversationId, entry.messageId);
+		for (const pending of await this.#store.pendingEntries()) {
+			if (pending.conversationId === conversationId) this.#pendingDeleteOnRecovery.add(pending.nonce);
+		}
 	}
 
 	/**
@@ -676,11 +705,17 @@ export class ActivityStatusMessage {
 	async cleanupOrphans(options?: {
 		readonly liveConversations?: ReadonlySet<string>;
 	}): Promise<{ readonly deleted: number; readonly failed: number }> {
-		await this.#reconcilePendingSends();
-		if (options?.liveConversations) return await this.#sweepOrphans(options.liveConversations);
-		if (this.#orphanReconcileMs <= 0) return await this.#sweepOrphans();
+		const pending = await this.#reconcilePendingSends();
+		if (options?.liveConversations) {
+			const sweep = await this.#sweepOrphans(options.liveConversations);
+			return { deleted: sweep.deleted, failed: sweep.failed + pending.failed };
+		}
+		if (this.#orphanReconcileMs <= 0) {
+			const sweep = await this.#sweepOrphans();
+			return { deleted: sweep.deleted, failed: sweep.failed + pending.failed };
+		}
 		this.#scheduleOrphanSweep();
-		return { deleted: 0, failed: 0 };
+		return { deleted: 0, failed: pending.failed };
 	}
 
 	#scheduleOrphanSweep(): void {
@@ -743,10 +778,48 @@ export class ActivityStatusMessage {
 		return nonEmptyString(this.options.botUserId?.()) ?? statusMessageUserId(this.discord.user);
 	}
 
-	async #reconcilePendingSends(): Promise<void> {
+	async #reconcilePendingSends(
+		conversationId?: string,
+	): Promise<{ readonly failed: number; readonly remaining: number }> {
+		const run = this.#pendingReconcileChain.then(() => this.#runReconcilePendingSends(conversationId));
+		this.#pendingReconcileChain = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return await run;
+	}
+
+	async #runReconcilePendingSends(
+		conversationId?: string,
+	): Promise<{ readonly failed: number; readonly remaining: number }> {
+		let failed = 0;
 		for (const pending of await this.#store.pendingEntries()) {
-			await this.#reconcilePendingSend(pending);
+			if (conversationId !== undefined && pending.conversationId !== conversationId) continue;
+			if (await this.#reconcilePendingSend(pending)) failed++;
 		}
+		const remaining = (await this.#store.pendingEntries()).length;
+		if (remaining > 0) this.#schedulePendingRetry();
+		else this.#cancelPendingRetry();
+		return { failed, remaining };
+	}
+
+	#schedulePendingRetry(): void {
+		if (this.#pendingRetryTimer) return;
+		const delay = Math.max(1, this.#pendingReconcileRetryMs);
+		const timer = setTimeout(() => {
+			this.#pendingRetryTimer = undefined;
+			void this.#reconcilePendingSends().catch((error: unknown) => {
+				this.log.error(`Discord status message pending reconciliation failed: ${errorText(error)}`);
+			});
+		}, delay);
+		timer.unref?.();
+		this.#pendingRetryTimer = timer;
+	}
+
+	#cancelPendingRetry(): void {
+		if (!this.#pendingRetryTimer) return;
+		clearTimeout(this.#pendingRetryTimer);
+		this.#pendingRetryTimer = undefined;
 	}
 
 	async #scanPendingSend(
@@ -818,19 +891,35 @@ export class ActivityStatusMessage {
 		return coveredRecordedWindow ? { status: "unmatched" } : { status: "scan-failed" };
 	}
 
-	async #reconcilePendingSend(pending: PersistedPendingStatusSend): Promise<void> {
+	/** Returns true when reconciliation failed and the pending identity must be retried. */
+	async #reconcilePendingSend(pending: PersistedPendingStatusSend): Promise<boolean> {
 		const scan = await this.#scanPendingSend(pending);
 		if (scan.status === "scan-failed") {
-			if (this.now() - pending.createdAt >= PENDING_RECONCILE_MAX_AGE_MS) {
-				await this.#store.forgetPending(pending.nonce);
-			}
-			return;
+			// Never discard an ambiguous identity on a failed scan: only a complete
+			// history scan proving the post absent may drop it.
+			return true;
 		}
 		if (scan.status === "unmatched") {
 			if (this.now() - pending.createdAt >= PENDING_RECONCILE_MAX_AGE_MS) {
 				await this.#store.forgetPending(pending.nonce);
+				this.#pendingDeleteOnRecovery.delete(pending.nonce);
 			}
-			return;
+			return false;
+		}
+		if (scan.status === "found") {
+			if (this.#pendingDeleteOnRecovery.has(pending.nonce)) {
+				try {
+					await this.#effortDelete(() => this.#deletePersisted(pending.channelId, scan.messageId));
+					await this.#store.forgetPending(pending.nonce);
+					this.#pendingDeleteOnRecovery.delete(pending.nonce);
+					return false;
+				} catch (error) {
+					this.log.error(
+						`Discord status message pending send cleanup failed for message=${scan.messageId}: ${errorText(error)}`,
+					);
+					return true;
+				}
+			}
 		}
 		try {
 			await this.#store.settlePending(pending.nonce, scan.messageId, {
@@ -838,10 +927,12 @@ export class ActivityStatusMessage {
 				channelId: pending.channelId,
 				...(pending.turnId ? { turnId: pending.turnId } : {}),
 			});
+			return false;
 		} catch (error) {
 			this.log.error(
 				`Discord status message pending send could not be recorded for message=${scan.messageId}: ${errorText(error)}`,
 			);
+			return true;
 		}
 	}
 
@@ -850,7 +941,13 @@ export class ActivityStatusMessage {
 		progress: ChatProgressPayload,
 	): Promise<StatusMessageEntry | undefined> {
 		const matches = await this.#store.messagesForConversation(conversationId);
-		const match = matches[0];
+		const match =
+			matches.find(({ message }) => message.turnId === progress.turnId) ??
+			matches.find(({ message }) => message.turnId === undefined);
+		// Stale same-conversation records (for example a turn whose delete failed)
+		// must not linger beside the live turn, and the live turn must adopt its own
+		// record so a restart cannot post a duplicate.
+		await this.#discardStalePersisted(matches, match?.messageId);
 		if (!match) return undefined;
 		const now = this.now();
 		const throttleMs = this.config?.editThrottleMs ?? DEFAULT_STATUS_MESSAGE_EDIT_THROTTLE_MS;
@@ -871,8 +968,32 @@ export class ActivityStatusMessage {
 		};
 	}
 
-	async #clearPersistedConversation(conversationId: string): Promise<void> {
+	async #discardStalePersisted(
+		matches: readonly { readonly messageId: string; readonly message: PersistedStatusMessage }[],
+		keepMessageId: string | undefined,
+	): Promise<void> {
+		for (const match of matches) {
+			if (match.messageId === keepMessageId) continue;
+			if (this.#activeMessageIds().has(match.messageId)) continue;
+			try {
+				await this.#effortDelete(() =>
+					this.#deletePersisted(match.message.channelId, match.messageId, () =>
+						this.#activeMessageIds().has(match.messageId),
+					),
+				);
+				await this.#store.forget(match.messageId);
+			} catch (error) {
+				if (error instanceof StatusMessageDeleteAborted) continue;
+				this.log.error(
+					`Discord status message stale cleanup failed for message=${match.messageId} channel=${match.message.channelId}: ${errorText(error)}`,
+				);
+			}
+		}
+	}
+
+	async #clearPersistedConversation(conversationId: string, skipMessageId?: string): Promise<void> {
 		for (const match of await this.#store.messagesForConversation(conversationId)) {
+			if (match.messageId === skipMessageId) continue;
 			if (this.#isMessageLiveOwned(match.messageId, conversationId)) continue;
 			try {
 				await this.#effortDelete(() =>
@@ -982,10 +1103,12 @@ export class ActivityStatusMessage {
 				// a stale pending identity until restart; an unmatched scan retains the
 				// record for bounded retry because history may not have surfaced it yet.
 				const scan = await this.#scanPendingSend(pending);
+				let pendingCleared = false;
 				if (scan.status === "found") {
 					try {
 						await this.#effortDelete(() => this.#deletePersisted(entry.channelId, scan.messageId));
 						await this.#store.forgetPending(nonce);
+						pendingCleared = true;
 					} catch (deleteError) {
 						if (!isGoneError(deleteError)) {
 							this.log.error(
@@ -993,8 +1116,13 @@ export class ActivityStatusMessage {
 							);
 						} else {
 							await this.#store.forgetPending(nonce);
+							pendingCleared = true;
 						}
 					}
+				}
+				if (!pendingCleared) {
+					this.#pendingDeleteOnRecovery.add(nonce);
+					this.#schedulePendingRetry();
 				}
 				throw sendError;
 			}
@@ -1019,6 +1147,7 @@ export class ActivityStatusMessage {
 							entry.lastRenderedActivity = rendered;
 							entry.lastRenderedAt = this.now();
 							entry.phase = "posted";
+							this.#schedulePendingRetry();
 							return;
 						}
 					}

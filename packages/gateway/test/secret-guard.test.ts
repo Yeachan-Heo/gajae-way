@@ -558,7 +558,7 @@ describe("frames", () => {
 		expect(g.guardFrame(response)).toBe(response);
 	});
 
-	test("chat.progress short configured secrets are redacted from tool intent through status rendering", () => {
+	test("chat.progress short configured secrets are redacted from tool activity and never rendered in status", () => {
 		const shortSecret = "s7K2p9";
 		const logs: string[] = [];
 		const g = guard({ env: { SHORT_TOKEN: shortSecret } }, logs);
@@ -573,7 +573,6 @@ describe("frames", () => {
 			} as TailFrame,
 			undefined,
 		);
-		expect(activity?.detailSource).toBe("intent");
 		const progress = {
 			v: "0.1",
 			type: "event",
@@ -591,14 +590,15 @@ describe("frames", () => {
 		const guarded = g.guardFrame(progress) as Extract<Frame, { type: "event" }>;
 		const payload = guarded.payload as ChatProgressPayload;
 		const rendered = renderStatusActivity(payload.activity);
-		expect(rendered).toContain("deploy");
+		expect(rendered).toBe("bash");
 		expect(rendered).not.toContain(shortSecret);
-		expect(rendered).toContain("[REDACTED:known_secret]");
+		expect(rendered).not.toContain("deploy");
+		expect(payload.activity?.detail).toContain("[REDACTED:known_secret]");
+		expect(payload.activity?.detail).not.toContain(shortSecret);
 		expect(payload.turnId).toBe("t");
 		expect(payload.statusMessageAllowed).toBe(true);
 		expect(payload.activity?.kind).toBe("tool");
 		expect(payload.activity?.label).toBe("bash");
-		expect(payload.activity?.detailSource).toBe("intent");
 		expect(logs.filter((line) => line.startsWith("secret_guard_redacted"))).toEqual([
 			"secret_guard_redacted event=chat.progress kinds=known_secret:1",
 		]);
@@ -612,7 +612,7 @@ describe("frames", () => {
 				elapsedMs: 1,
 				toolCalls: 1,
 				outputTokens: 1,
-				activity: { kind: "tool", label: "bash", detail: "Running tests", detailSource: "intent" },
+				activity: { kind: "tool", label: "bash", detail: "Running tests" },
 				statusMessageAllowed: true,
 			},
 		} as Frame;
