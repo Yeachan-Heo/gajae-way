@@ -12447,6 +12447,25 @@ test("#924 transcript recovery rejects a previous turn's answer inside the skew 
 	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: output_unavailable"]);
 });
 
+test("#924 transcript recovery skips a leading-silent MEDIA row for an earlier deliverable row", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.complete(result.opRef, "unused operation output");
+	const at = Date.now();
+	f.port.appendAssistant(result.sessionId, "earlier spoken row", at, "stop");
+	f.port.appendAssistant(result.sessionId, "[SILENT] routine note\nMEDIA:/absolute/report.txt", at + 1, "stop");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.excerpt).toBe("earlier spoken row");
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: earlier spoken row"]);
+});
+
 test("#924 missing-receipt lane settlement prefers the transcript over final_response_missing", async () => {
 	let now = Date.now();
 	const f = await fixture({ now: () => now });

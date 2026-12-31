@@ -801,6 +801,51 @@ test("mixed-owner text resolution and unknown IDs roll back the entire send", as
 	expect(f.answers().answers[0].deliveryId).toBeNull();
 });
 
+test("requester answer drops silent [BREAK] parts and keeps the speakable part", async () => {
+	const f = await fixture();
+	const started = await f.start();
+	if (!started.started) throw new Error("not started");
+	expect(() =>
+		f.answers({
+			action: "resolve",
+			requestIds: ["request-1"],
+			text: "[SILENT] internal note\n[BREAK]\n[SILENT] second silent part",
+		}),
+	).toThrow();
+	expect(f.sent).toHaveLength(0);
+	f.answers({
+		action: "resolve",
+		requestIds: ["request-1"],
+		text: "[SILENT] internal note\n[BREAK]\nvisible requester answer",
+	});
+	expect(f.sent).toHaveLength(1);
+	expect(f.sent[0]?.text).toBe("visible requester answer");
+	expect(f.db.answers.get("request-1")?.deliveryId).toBe(f.sent[0]?.deliveryId);
+
+	const longHidden = await fixture();
+	const longStarted = await longHidden.start();
+	if (!longStarted.started) throw new Error("not started");
+	longHidden.answers({
+		action: "resolve",
+		requestIds: ["request-1"],
+		text: `[SILENT] ${"x".repeat(16010)}\n[BREAK]\nshort visible answer`,
+	});
+	expect(longHidden.sent).toHaveLength(1);
+	expect(longHidden.sent[0]?.text).toBe("short visible answer");
+
+	const oversized = await fixture();
+	const oversizedStarted = await oversized.start();
+	if (!oversizedStarted.started) throw new Error("not started");
+	expect(() =>
+		oversized.answers({
+			action: "resolve",
+			requestIds: ["request-1"],
+			text: "visible".repeat(2300),
+		}),
+	).toThrow();
+	expect(oversized.sent).toHaveLength(0);
+});
+
 test("journal repair retains ambiguous answer correlation and text retry without resending", async () => {
 	const f = await fixture();
 	await f.start();

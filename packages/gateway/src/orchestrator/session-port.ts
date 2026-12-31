@@ -527,7 +527,9 @@ export interface SessionPort {
 	 * a silent row is returned only when no spoken row qualifies. The default
 	 * lower bound tolerates TURN_FLOOR_SKEW_MS of clock skew; callers attributing
 	 * a row to a specific turn from host-stamped bounds pass `strictLowerBound`
-	 * to exclude earlier-row answers stamped just before the floor.
+	 * to exclude earlier-row answers stamped just before the floor. Callers whose
+	 * downstream projection differs from ordinary delivery can pass `deliverable`
+	 * to decide which rows qualify as spoken.
 	 */
 	fetchAssistantSince?(input: {
 		sessionId: string;
@@ -537,6 +539,7 @@ export interface SessionPort {
 		relay?: TailHandle;
 		preferSpoken?: boolean;
 		strictLowerBound?: boolean;
+		deliverable?: (text: string) => boolean;
 	}): Promise<LastAssistantResult | undefined>;
 	attachTail(input: TailAttachInput): Promise<TailHandle>;
 	runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult>;
@@ -3084,13 +3087,20 @@ export class BrokerSessionPort implements SessionPort {
 		relay?: TailHandle;
 		preferSpoken?: boolean;
 		strictLowerBound?: boolean;
+		deliverable?: (text: string) => boolean;
 	}): Promise<LastAssistantResult | undefined> {
 		this.#assertOwned(input);
 		return await this.#overRelay(input, "transcript.list", async (sdk) => await this.#assistantSince(input, sdk));
 	}
 
 	async #assistantSince(
-		input: { notBeforeMs: number; notAfterMs?: number; preferSpoken?: boolean; strictLowerBound?: boolean },
+		input: {
+			notBeforeMs: number;
+			notAfterMs?: number;
+			preferSpoken?: boolean;
+			strictLowerBound?: boolean;
+			deliverable?: (text: string) => boolean;
+		},
 		sdk: SdkTransport,
 	): Promise<LastAssistantResult | undefined> {
 		let cursor: string | undefined;
@@ -3126,7 +3136,7 @@ export class BrokerSessionPort implements SessionPort {
 				if (input.notAfterMs !== undefined && at > input.notAfterMs) continue;
 				latest = row;
 				const text = rowText(row);
-				if (text.trim() && isDeliverableReply(text)) latestSpoken = row;
+				if (text.trim() && (input.deliverable ?? isDeliverableReply)(text)) latestSpoken = row;
 			}
 			if (page.complete === true) {
 				const chosen = (input.preferSpoken ? latestSpoken : undefined) ?? latest;

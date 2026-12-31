@@ -4,7 +4,6 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
 	type ChatMessagePayload,
-	isSilentOutput,
 	isWorkRefusalCause,
 	type MonitorChannelTarget,
 	type MonitorPublication,
@@ -5437,6 +5436,10 @@ export class WorkLaneManager {
 				notBeforeMs,
 				preferSpoken: true,
 				strictLowerBound: true,
+				// Align transcript selection with this lane's visible-output projection:
+				// a leading-silent MEDIA row is dropped here, so keep looking for an
+				// earlier row whose projected output is actually deliverable.
+				deliverable: (text) => visibleWorkOutput(text) !== undefined,
 				...(observer.tail ? { relay: observer.tail } : {}),
 			});
 			const text = found?.text;
@@ -6921,14 +6924,10 @@ export class WorkLaneManager {
 				const requestIds = [...new Set(input.requestIds as string[])].sort();
 				let deliveryId = input.deliveryId;
 				if (input.text !== undefined) {
-					if (
-						deliveryId !== undefined ||
-						typeof input.text !== "string" ||
-						!input.text.trim() ||
-						input.text.length > 16000 ||
-						isSilentOutput(input.text)
-					)
-						invalid("text");
+					if (deliveryId !== undefined || typeof input.text !== "string" || !input.text.trim()) invalid("text");
+					// Keep speakable [BREAK] parts and drop silent ones before validating or hashing.
+					const answerText = visibleWorkOutput(input.text);
+					if (answerText === undefined || answerText.length > 16000) invalid("text");
 					const first = this.#db.answers.get(requestIds[0]);
 					if (!first || first.originKey !== owner)
 						throw new ProtocolError("unauthorized", "request is not owned by caller");
@@ -6940,7 +6939,7 @@ export class WorkLaneManager {
 						this.#db.core.metaSet(keyName, key);
 					}
 					const answerId = `requester-answer-${createHmac("sha256", key)
-						.update(JSON.stringify([owner, requestIds, input.text]))
+						.update(JSON.stringify([owner, requestIds, answerText]))
 						.digest("hex")}`;
 					deliveryId = answerId;
 					// A retry only reconciles its durable receipt, including after receipt retention.
@@ -6954,7 +6953,7 @@ export class WorkLaneManager {
 						const payload = buildDeliveryPayload(
 							answerId,
 							answerOrigin,
-							input.text,
+							answerText,
 							answerId,
 							answerOrigin.platform === "slack" && answerOrigin.kind === "thread"
 								? answerOrigin.conversationId

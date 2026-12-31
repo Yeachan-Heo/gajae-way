@@ -292,6 +292,17 @@ export class MemoryGroup {
 			) as MemoryIntentDbRow[];
 	}
 
+	/**
+	 * Capture intents whose corpus entries must not enter prompts: quarantined
+	 * intents are revoked even while the asynchronous corpus purge is pending.
+	 */
+	quarantinedCaptureIntentIds(): ReadonlySet<string> {
+		const rows = this.#db.prepare("SELECT id FROM memory_intents WHERE state = 'quarantined'").all() as Array<{
+			readonly id: string;
+		}>;
+		return new Set(rows.map((row) => row.id));
+	}
+
 	/** Mark a revoked capture's corpus cleanup complete while keeping it permanently quarantined. */
 	markSuppressedDeliveryRevoked(tx: WriteTx, id: string): void {
 		this.#db

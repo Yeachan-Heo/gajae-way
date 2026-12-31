@@ -5513,6 +5513,7 @@ async function createInboundTurnLifecycle(
 				epoch: input.epoch,
 				engagement,
 				config: runtime.config,
+				excludedCaptureIntentIds: options.database.memory.quarantinedCaptureIntentIds(),
 			})
 		: undefined;
 	// Stable per origin: the persona actor sends it only when the session's
@@ -7229,6 +7230,7 @@ async function createInboundTurnLifecycle(
 								epoch: input.epoch,
 								engagement,
 								config: runtime.config,
+								excludedCaptureIntentIds: options.database.memory.quarantinedCaptureIntentIds(),
 							})
 						).text,
 				}),

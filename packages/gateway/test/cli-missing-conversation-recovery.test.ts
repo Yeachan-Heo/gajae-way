@@ -545,6 +545,15 @@ test("codex fetchAssistantSince preferSpoken treats a silent reply with MEDIA as
 		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe(
 			"[SILENT] routine note\nMEDIA:/absolute/report.txt",
 		);
+		expect(
+			(
+				await port.fetchAssistantSince({
+					...target,
+					preferSpoken: true,
+					deliverable: (text) => !text.startsWith("[SILENT]"),
+				})
+			)?.text,
+		).toBe("interim");
 		store.core.metaSet(
 			`codex_op:${sessionId}:op-silent-media`,
 			JSON.stringify({

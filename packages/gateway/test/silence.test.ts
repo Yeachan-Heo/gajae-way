@@ -16,6 +16,7 @@ import {
 	memoryRoot,
 } from "../src/memory/doctrine";
 import { searchMemory } from "../src/memory/retrieve";
+import { buildSessionBootstrap } from "../src/persona/bootstrap";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import type { WriteTx } from "../src/store/tx";
@@ -67,7 +68,8 @@ async function openChannelGateway(
 		kind: "channel",
 		conversationId: "chan-1",
 	},
-): Promise<{ frames: any[]; database: Store }> {
+	prepare?: (database: Store, config: GatewayConfig) => Promise<void> | void,
+): Promise<{ frames: any[]; database: Store; sessionPort: ReturnType<typeof sessionPortFromResponder> }> {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -85,6 +87,7 @@ async function openChannelGateway(
 		respond: async () => reply,
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	if (prepare) await prepare(database, config);
 	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 	const client = await connect(config.socketPath);
 	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
@@ -127,7 +130,7 @@ async function openChannelGateway(
 		(frames) => frames.some((frame) => frame.type === "response" && frame.id === "sync"),
 		"frame drain",
 	);
-	return { frames: client.frames, database };
+	return { frames: client.frames, database, sessionPort };
 }
 
 test("silence tokens are matched exactly, after trimming and case folding", () => {
@@ -1569,5 +1572,176 @@ test.each([
 		expect(await searchMemory(root, "revocationretryprivatepostmarker", 10)).toEqual([]);
 	} finally {
 		database.close();
+	}
+});
+
+test("bootstrap excludes a quarantined capture while its suppressed-capture purge is pending", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-bootstrap-quarantine-"));
+	const origin = { platform: "discord", kind: "channel", conversationId: "bootstrap-quarantine" } as const;
+	const originKey = "discord/channel/bootstrap-quarantine";
+	const deliveryId = "gw-po-bootstrap-quarantine";
+	const secret = "pendingpurgeprivatepostmarker";
+	const text = `[SILENT] ${secret} prose`;
+	const intentId = deterministicPostMemoryIntentId(deliveryId);
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "bootstrap-quarantine": { engagement: "open" } },
+	};
+	const now = new Date();
+	const root = await initializeMemory(directory);
+	await appendDaily(root, JSON.stringify(origin), "(posted here from elsewhere)", text, intentId, now);
+	await appendDaily(
+		root,
+		JSON.stringify(origin),
+		"owner",
+		"keepbootstrapmarker visible",
+		"visible-bootstrap-capture",
+		now,
+	);
+	const database = await Store.open(config.dbPath);
+	try {
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "bootstrap-quarantine-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "bootstrap-quarantine-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here from elsewhere)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+					deliveryId,
+				}),
+			});
+		});
+		expect(new DeliveryService(database).sweep(Date.now(), false, true).payloads).toHaveLength(0);
+		expect(database.memory.get(intentId)?.state).toBe("quarantined");
+		// The revocation purge has not run yet: the raw daily file still carries the capture.
+		const dailyPath = join(root, await captureRoot(root), `${now.toISOString().slice(0, 10)}.md`);
+		expect(await readFile(dailyPath, "utf8")).toContain(secret);
+		expect((await buildSessionBootstrap({ home: directory, origin, epoch: 1, config, now })).text).toContain(secret);
+		const excluded = database.memory.quarantinedCaptureIntentIds();
+		expect(excluded.has(intentId)).toBe(true);
+		const bootstrap = await buildSessionBootstrap({
+			home: directory,
+			origin,
+			epoch: 2,
+			config,
+			now,
+			excludedCaptureIntentIds: excluded,
+		});
+		expect(bootstrap.text).not.toContain(secret);
+		expect(bootstrap.text).toContain("keepbootstrapmarker");
+	} finally {
+		database.close();
+	}
+});
+
+test("server prompt bootstrap excludes a quarantined capture while startup purge is pending", async () => {
+	const origin = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
+	const originKey = "discord/channel/chan-1";
+	const deliveryId = "gw-po-pending-startup-bootstrap";
+	const intentId = deterministicPostMemoryIntentId(deliveryId);
+	const secret = "pendingstartuppurgeprivate";
+	const text = `[SILENT] ${secret} prose`;
+	const originalInitialize = MemoryClosureQueue.prototype.initialize;
+	const originalRevoke = MemoryClosureQueue.prototype.revokeSuppressedDeliveries;
+	let calls = 0;
+	let releasePending: (() => void) | undefined;
+	const pending = new Promise<never>((resolve) => {
+		releasePending = () => resolve(undefined as never);
+	});
+	MemoryClosureQueue.prototype.initialize = function () {
+		calls++;
+		if (calls === 1) return pending;
+		return originalInitialize.call(this);
+	};
+	MemoryClosureQueue.prototype.revokeSuppressedDeliveries = function () {
+		return pending;
+	};
+	try {
+		let memoryDailyPath = "";
+		const { sessionPort } = await openChannelGateway("[SILENT]", origin, async (database) => {
+			const root = await initializeMemory(directory);
+			const now = Date.now();
+			await appendDaily(root, JSON.stringify(origin), "(posted here from elsewhere)", text, intentId, new Date(now));
+			await appendDaily(
+				root,
+				JSON.stringify(origin),
+				"owner",
+				"keepserverbootstrapmarker visible",
+				"visible-server-bootstrap",
+				new Date(now),
+			);
+			database.transaction((tx) => {
+				database.outbox.create(tx, {
+					deliveryId,
+					turnId: "pending-startup-bootstrap-turn",
+					originKey,
+					payloadJson: JSON.stringify({
+						deliveryId,
+						turnId: "pending-startup-bootstrap-turn",
+						origin,
+						role: "assistant",
+						text,
+						final: false,
+					}),
+				});
+				database.inbox.contextRecord(tx, {
+					messageId: `post/${deliveryId}`,
+					originKey,
+					authorName: "you (posted here from elsewhere)",
+					body: text,
+				});
+				database.memory.createIntent(tx, {
+					id: intentId,
+					kind: "daily_capture",
+					payloadJson: JSON.stringify({
+						kind: "daily_capture",
+						originRefJson: JSON.stringify(origin),
+						userText: "(posted here from elsewhere)",
+						replyText: text,
+						deliveryId,
+					}),
+				});
+			});
+			expect(new DeliveryService(database).sweep(Date.now(), false, true).payloads).toHaveLength(0);
+			expect(database.memory.get(intentId)?.state).toBe("quarantined");
+			memoryDailyPath = join(root, await captureRoot(root), `${new Date(now).toISOString().slice(0, 10)}.md`);
+			expect(await readFile(memoryDailyPath, "utf8")).toContain(secret);
+		});
+		const preamble = sessionPort.sends[0]?.systemPreamble ?? "";
+		expect(calls).toBe(1);
+		expect(preamble).not.toContain(secret);
+		expect(preamble).toContain("keepserverbootstrapmarker");
+		expect(await readFile(memoryDailyPath, "utf8")).toContain(secret);
+	} finally {
+		MemoryClosureQueue.prototype.initialize = originalInitialize;
+		MemoryClosureQueue.prototype.revokeSuppressedDeliveries = originalRevoke;
+		releasePending?.();
 	}
 });
