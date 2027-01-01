@@ -784,6 +784,8 @@ export class WorkLaneManager {
 	readonly #observerDisposals = new Set<Promise<void>>();
 	/** Consecutive reconciliation failures per open attempt; cleared by a successful tick or settlement. */
 	readonly #failures = new Map<string, { failures: number; reason: string }>();
+	/** Folded directive-recovery diagnostics per open attempt; they outlive observer re-adoption. */
+	readonly #directiveRecoveryLogs = new Map<string, DirectiveRecoveryLogState>();
 	readonly #waiters = new Map<string, Set<Waiter>>();
 	/** Exact output belongs to an interested invocation, not its observer or later waiter. */
 	readonly #runCalls = new Map<string, RunCall>();
@@ -4017,21 +4019,63 @@ export class WorkLaneManager {
 		}
 		return reason ? ({ steered: false, reason } as const) : last;
 	}
+	#emitDirectiveRecoveryFold(state: DirectiveRecoveryLogState): void {
+		console.error(
+			`${state.message} x${state.count - 1} (identical, first=${new Date(state.firstAt).toISOString()} last=${new Date(state.lastAt).toISOString()})`,
+		);
+	}
+	#noteDirectiveRecoveryUnconfirmed(opRef: string, message: string): void {
+		const now = this.#now();
+		const state = this.#directiveRecoveryLogs.get(opRef);
+		if (!state) {
+			console.error(message);
+			this.#directiveRecoveryLogs.set(opRef, {
+				message,
+				count: 1,
+				emitted: 1,
+				firstAt: now,
+				lastAt: now,
+				lastEmitAt: now,
+			});
+			return;
+		}
+		state.count += 1;
+		state.lastAt = now;
+		if (now - state.lastEmitAt < DIRECTIVE_RECOVERY_LOG_INTERVAL_MS) return;
+		this.#emitDirectiveRecoveryFold(state);
+		state.emitted = state.count;
+		state.lastEmitAt = now;
+	}
+	#flushDirectiveRecoveryLog(opRef: string): void {
+		const state = this.#directiveRecoveryLogs.get(opRef);
+		if (!state) return;
+		this.#directiveRecoveryLogs.delete(opRef);
+		if (state.count > state.emitted) this.#emitDirectiveRecoveryFold(state);
+	}
 	async #reconcileDirectivesForAttempt(
 		runtime: WorkAttemptRuntime,
 		accepted = hasAcceptanceEvidence(runtime),
 	): Promise<void> {
 		const active = this.#activeDirectives(runtime);
-		if (!active.length) return;
+		if (!active.length) {
+			this.#flushDirectiveRecoveryLog(runtime.opRef);
+			return;
+		}
 		const name = runtime.sessionKey.slice(WORK_SESSION_PREFIX.length);
 		// Public steer waits on this recovery. Target only the attempt we adopted.
 		try {
 			const result = await this.#deliverDirectives(name, runtime.opRef, active, "recovery_reconciliation", accepted);
-			if (result.steered) return;
+			if (result.steered) {
+				this.#flushDirectiveRecoveryLog(runtime.opRef);
+				return;
+			}
 		} catch {
 			// Uncertain delivery must not prevent observation of the live attempt.
 		}
-		console.error(`work_directive_recovery_unconfirmed opRef=${runtime.opRef} lane=${name}`);
+		this.#noteDirectiveRecoveryUnconfirmed(
+			runtime.opRef,
+			`work_directive_recovery_unconfirmed opRef=${runtime.opRef} lane=${name}`,
+		);
 	}
 	async steer(params: unknown): Promise<WorkSteerResult> {
 		const name = parseName(params);
@@ -4174,6 +4218,7 @@ export class WorkLaneManager {
 					if (this.#db.work.workAttemptGet(opRef)?.settledAt !== null) {
 						this.#observers.delete(opRef);
 						this.#failures.delete(opRef);
+						this.#flushDirectiveRecoveryLog(opRef);
 						return;
 					}
 					// The lane was rebound under this observer: it can never write again,
@@ -4207,6 +4252,7 @@ export class WorkLaneManager {
 		void this.#disposeObserver(observer);
 		if (this.#observers.get(opRef) === observer) this.#observers.delete(opRef);
 		this.#failures.delete(opRef);
+		this.#flushDirectiveRecoveryLog(opRef);
 	}
 	/** Revoke callbacks immediately; dispose relays without waiting on our own tick. */
 	#disposeObserver(observer: Observer): Promise<void> {
@@ -5517,6 +5563,7 @@ export class WorkLaneManager {
 		await this.#disposeObserver(observer);
 		if (this.#observers.get(opRef) === observer) this.#observers.delete(opRef);
 		this.#failures.delete(opRef);
+		this.#flushDirectiveRecoveryLog(opRef);
 	}
 	/**
 	 * Reads the attempt's last spoken assistant row when its operation-owned result
@@ -7607,6 +7654,7 @@ export class WorkLaneManager {
 			await this.#queueDrain;
 			await this.#detachObservers();
 			await this.#recovery;
+			for (const opRef of [...this.#directiveRecoveryLogs.keys()]) this.#flushDirectiveRecoveryLog(opRef);
 			await lanesStopped;
 			owners.delete(this.#db);
 		})();
@@ -7677,6 +7725,16 @@ const OWNER_DIRECTIVE_SCOPE = "owner";
 const DIRECTIVE_KEY_PREFIX = "work_directive:";
 const DELIVERY_KEY_PREFIX = "work_delivery:";
 const DIRECTIVE_RETRY_MS = 250;
+/** How often an ongoing directive-recovery failure re-emits a cumulative folded count. */
+export const DIRECTIVE_RECOVERY_LOG_INTERVAL_MS = 5 * 60_000;
+interface DirectiveRecoveryLogState {
+	readonly message: string;
+	count: number;
+	emitted: number;
+	readonly firstAt: number;
+	lastAt: number;
+	lastEmitAt: number;
+}
 // New IDs stay 8-hex for rollback compatibility with the base removal validator;
 // 32-hex remains accepted so intermediate persisted IDs can still be removed.
 const DIRECTIVE_ID = /^wd-(?:[0-9a-f]{8}|[0-9a-f]{32})$/;

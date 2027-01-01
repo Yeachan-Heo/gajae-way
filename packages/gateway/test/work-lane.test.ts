@@ -68,6 +68,7 @@ import {
 	assertOutsideServiceDirectory,
 	type CheckStatusClient,
 	type CheckStatusSnapshot,
+	DIRECTIVE_RECOVERY_LOG_INTERVAL_MS,
 	fitRelayPreamble,
 	getServiceDirectory,
 	laneLastCommits,
@@ -20158,6 +20159,141 @@ test("#712 Finding 3: new directives have unique rollback-compatible 8-hex IDs a
 	expect(directives.map(({ text }) => text).sort()).toEqual(["first", "second", "third"]);
 	await f.restart();
 	expect((await f.manager.directive({ action: "list" })).directives).toEqual(directives);
+});
+
+test("#1145 repeated directive recovery failures fold per lane into one initial line and a counted summary", async () => {
+	let now = Date.parse("2027-01-01T00:00:00.000Z");
+	const f = await fixture({ pollMs: 1, now: () => now });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const lanes = [
+		{ name: "alpha", result: await started(f, "alpha") },
+		{ name: "beta", result: await started(f, "beta") },
+	];
+	const steer = f.port.steer.bind(f.port);
+	const remaining = new Map<string, number>();
+	const failedRecoverySteers = new Map<string, number>();
+	for (const lane of lanes) {
+		remaining.set(lane.result.sessionId, 3);
+		failedRecoverySteers.set(lane.result.sessionId, 0);
+	}
+	f.port.steer = async (input) => {
+		if (input.text.startsWith("[New standing directive from your operator."))
+			throw new Error("directive transport unavailable");
+		if (input.text.startsWith("[Standing directives from your operator (re-delivered after gateway restart).")) {
+			const left = remaining.get(input.sessionId) ?? 0;
+			if (left > 0) {
+				remaining.set(input.sessionId, left - 1);
+				failedRecoverySteers.set(input.sessionId, (failedRecoverySteers.get(input.sessionId) ?? 0) + 1);
+				throw new Error("directive transport unavailable");
+			}
+		}
+		return await steer(input);
+	};
+	const added = await f.manager.directive({ action: "add", text: "Pending during recovery." });
+	const propagated = added.propagated ?? [];
+	expect(propagated).toHaveLength(2);
+	for (const entry of propagated) expect(entry).toMatchObject({ steered: false, reason: "steer_acceptance_uncertain" });
+	const missed = added.directives[0]!;
+	await until(() => {
+		const confirmed = lanes.every(({ result }) => {
+			const raw = f.db.core.metaGet(`work_delivery:${result.opRef}:${missed.id}`);
+			return raw !== undefined && JSON.parse(raw).state === "confirmed";
+		});
+		if (!confirmed) now += 1_000;
+		return confirmed;
+	});
+	await Bun.sleep(20);
+	const lines = errors.mock.calls
+		.map((call) => String(call[0]))
+		.filter((line) => line.startsWith("work_directive_recovery_unconfirmed"));
+	expect(lines).toHaveLength(4);
+	for (const { name, result } of lanes) {
+		const laneLines = lines.filter((line) => line.includes(`opRef=${result.opRef} `));
+		expect(laneLines).toHaveLength(2);
+		expect(laneLines[0]).toBe(`work_directive_recovery_unconfirmed opRef=${result.opRef} lane=${name}`);
+		const failed = failedRecoverySteers.get(result.sessionId) ?? 0;
+		expect(failed).toBe(3);
+		expect(laneLines[1]).toMatch(
+			new RegExp(
+				`^work_directive_recovery_unconfirmed opRef=${result.opRef} lane=${name} x${failed - 1} \\(identical, first=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z last=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\)$`,
+			),
+		);
+	}
+});
+
+test("#1145 directive recovery log flushes a cumulative folded summary when the interval passes", async () => {
+	let now = Date.parse("2027-01-01T00:00:00.000Z");
+	const f = await fixture({ pollMs: 1, now: () => now });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const result = await started(f, "active");
+	const steer = f.port.steer.bind(f.port);
+	let allowedRecoveryFailures = 4;
+	let failedRecoverySteers = 0;
+	f.port.steer = async (input) => {
+		if (input.text.startsWith("[New standing directive from your operator."))
+			throw new Error("directive transport unavailable");
+		if (input.text.startsWith("[Standing directives from your operator (re-delivered after gateway restart)."))
+			if (allowedRecoveryFailures > 0) {
+				allowedRecoveryFailures--;
+				failedRecoverySteers++;
+				throw new Error("directive transport unavailable");
+			}
+		return await steer(input);
+	};
+	const added = await f.manager.directive({ action: "add", text: "Interval flush directive." });
+	const missed = added.directives[0]!;
+	const advanceUntil = (predicate: () => boolean) =>
+		until(() => {
+			const done = predicate();
+			if (!done) now += 1_000;
+			return done;
+		});
+	await advanceUntil(() => failedRecoverySteers >= 3);
+	now += DIRECTIVE_RECOVERY_LOG_INTERVAL_MS;
+	await advanceUntil(() => failedRecoverySteers >= 4);
+	now += 1_000;
+	await advanceUntil(() => {
+		const raw = f.db.core.metaGet(`work_delivery:${result.opRef}:${missed.id}`);
+		return raw !== undefined && JSON.parse(raw).state === "confirmed";
+	});
+	await Bun.sleep(20);
+	const lines = errors.mock.calls
+		.map((call) => String(call[0]))
+		.filter((line) => line.startsWith("work_directive_recovery_unconfirmed"));
+	expect(lines).toHaveLength(2);
+	expect(lines[0]).toBe(`work_directive_recovery_unconfirmed opRef=${result.opRef} lane=active`);
+	expect(lines[1]).toMatch(
+		new RegExp(
+			`^work_directive_recovery_unconfirmed opRef=${result.opRef} lane=active x3 \\(identical, first=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z last=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\)$`,
+		),
+	);
+});
+
+test("#1145 re-adopting an attempt keeps folding its directive recovery failures", async () => {
+	const now = Date.parse("2027-01-01T00:00:00.000Z");
+	const f = await fixture({ pollMs: 60_000, now: () => now });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const result = await started(f, "active");
+	let failedRecoverySteers = 0;
+	f.port.steer = async (input) => {
+		if (input.text.startsWith("[Standing directives from your operator (re-delivered after gateway restart)."))
+			failedRecoverySteers++;
+		throw new Error("directive transport unavailable");
+	};
+	await f.manager.directive({ action: "add", text: "Pending across re-adoption." });
+	for (let generation = 0; generation < 3; generation++) await f.manager.onBrokerGeneration();
+	expect(failedRecoverySteers).toBeGreaterThanOrEqual(3);
+	const lines = () =>
+		errors.mock.calls
+			.map((call) => String(call[0]))
+			.filter((line) => line.startsWith("work_directive_recovery_unconfirmed"));
+	expect(lines()).toEqual([`work_directive_recovery_unconfirmed opRef=${result.opRef} lane=active`]);
+	await f.manager.stop();
+	expect(lines()).toHaveLength(2);
+	expect(lines()[1]).toContain(` lane=active x${failedRecoverySteers - 1} (identical, `);
 });
 
 test("work.progress keeps an unconfirmed ended attempt's pending tool call unknown", async () => {
