@@ -23,6 +23,8 @@ function instance(name: string): string {
 
 /** Local runtime: each gajae is a Lima VM cloned from a stopped, already provisioned base VM. */
 export class LimaRuntime implements GajaeRuntime {
+	#preparing: Promise<void> | undefined;
+
 	constructor(
 		readonly baseInstance: string,
 		readonly run: CommandRunner = runCommand,
@@ -45,8 +47,16 @@ export class LimaRuntime implements GajaeRuntime {
 	/**
 	 * Builds the base VM when it does not exist yet. It is built under another name
 	 * and renamed last, so an interrupted build is never mistaken for a usable base.
+	 * Concurrent callers share one in-flight build instead of discarding each other.
 	 */
-	async prepare(): Promise<void> {
+	prepare(): Promise<void> {
+		this.#preparing ??= this.#buildBase().finally(() => {
+			this.#preparing = undefined;
+		});
+		return this.#preparing;
+	}
+
+	async #buildBase(): Promise<void> {
 		const output = await mustRun(this.run, [this.limactl, "list", "--format", "{{.Name}}"]);
 		if (output.split("\n").includes(this.baseInstance)) return;
 		const building = `${this.baseInstance}-building`;

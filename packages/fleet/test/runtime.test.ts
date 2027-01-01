@@ -44,6 +44,53 @@ test("a name that could become a flag or another object is refused before any co
 	expect(calls).toEqual([]);
 });
 
+test("two local gajaes created at once share one base build", async () => {
+	const instances = new Set<string>();
+	const calls: (readonly string[])[] = [];
+	let builds = 0;
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let started!: () => void;
+	const building = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	const run: CommandRunner = async (command) => {
+		calls.push(command);
+		const verb = command[1];
+		if (verb === "list") return { exitCode: 0, stdout: [...instances].join("\n"), stderr: "" };
+		const named = command.find((argument) => argument.startsWith("--name="))?.slice("--name=".length);
+		if (verb === "start") {
+			const name = named ?? command.at(-1) ?? "";
+			instances.add(name);
+			if (named !== undefined) {
+				builds += 1;
+				started();
+				await gate;
+			}
+			return { exitCode: 0, stdout: "", stderr: "" };
+		}
+		if (verb === "rename") {
+			instances.delete(command.at(-2) ?? "");
+			instances.add(command.at(-1) ?? "");
+		}
+		if (verb === "clone") instances.add(command.at(-1) ?? "");
+		if (verb === "delete") instances.delete(command.at(-1) ?? "");
+		return { exitCode: 0, stdout: "", stderr: "" };
+	};
+	const lima = new LimaRuntime("gajaebase", run);
+	const first = lima.create("red", SIZE);
+	await building;
+	const second = lima.create("blue", SIZE);
+	await Bun.sleep(10);
+	release();
+	await Promise.all([first, second]);
+	expect(builds).toBe(1);
+	expect([...instances].filter((name) => name.startsWith("gajae-")).sort()).toEqual(["gajae-blue", "gajae-red"]);
+	expect(calls.some((call) => call[1] === "delete" && call.includes("gajaebase-building"))).toBe(false);
+});
+
 test("secrets reach a gajae through stdin only", async () => {
 	const { calls, run } = recorder();
 	await new LimaRuntime("gajaebase", run).exec("red", ["cat"], "s3cret");

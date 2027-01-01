@@ -24,13 +24,26 @@ fi
 # nothing has started yet, so any lock found here is stale.
 rm -rf "$GAJAEWAY_HOME/broker/agent/sdk/broker.lock" "$GAJAEWAY_HOME/broker/agent/sdk/broker.startup.lock"
 
+configured() {
+	[ -f "$GAJAEWAY_HOME/$1" ]
+}
+
+# The same choice `gajaeway services install` makes: gjc needs its provisioned broker,
+# and agy needs the shared server it attaches to unless that server is not ours to run.
+broker_configured() {
+	configured broker/provision/manifest.json || jq -e \
+		'.engine == "agy" and .agy.serverMode != "embedded" and .agy.attachExternalServer != true' \
+		"$GAJAEWAY_HOME/config.json" > /dev/null 2>&1
+}
+
+# Usage: supervise CONDITION COMMAND... CONDITION is split into words.
 supervise() {
-	config="$GAJAEWAY_HOME/$1"
+	ready="$1"
 	shift
 	child=
 	trap 'trap "" TERM; [ -z "$child" ] || { kill -TERM "$child"; wait "$child"; }; exit 0' TERM
 	while :; do
-		if [ -f "$config" ]; then
+		if $ready; then
 			"$@" &
 			child=$!
 			wait "$child"
@@ -44,13 +57,12 @@ supervise() {
 
 BIN="$(dirname "$(command -v gajaeway)")"
 # Collected explicitly: dash reports no jobs from inside a command substitution.
-# Only the gjc engine provisions a broker, so for the others this one never starts.
-supervise broker/provision/manifest.json "$BIN/gajaeway-gateway" broker &
+supervise broker_configured "$BIN/gajaeway-gateway" broker &
 pids=$!
-supervise config.json "$BIN/gajaeway-gateway" daemon &
+supervise "configured config.json" "$BIN/gajaeway-gateway" daemon &
 pids="$pids $!"
 for platform in slack discord telegram; do
-	supervise "adapter-$platform.json" "$BIN/gajaeway-$platform" &
+	supervise "configured adapter-$platform.json" "$BIN/gajaeway-$platform" &
 	pids="$pids $!"
 done
 trap 'trap "" TERM INT; kill -TERM $pids; wait; exit 0' TERM INT

@@ -70,6 +70,7 @@ async function preparePlace(spec: PlaceSpec, run: CommandRunner): Promise<void> 
 export class Places {
 	readonly #fleets = new Map<string, Fleet>();
 	readonly #pending = new Map<string, { readonly spec: PlaceSpec; readonly error?: string }>();
+	#queue: Promise<unknown> = Promise.resolve();
 
 	constructor(
 		readonly path: string,
@@ -110,19 +111,24 @@ export class Places {
 	async add(spec: PlaceSpec): Promise<void> {
 		if (spec.kind === "server") assertSshTarget(spec.target);
 		const same = (place: PlaceSpec) => place.kind === spec.kind && place.target === spec.target;
-		if ((await this.#stored()).some(same)) throw new Error(`${spec.target} is already added`);
-		for (const [id, pending] of this.#pending) {
-			if (!same(pending.spec)) continue;
-			if (pending.error === undefined) throw new Error(`${spec.target} is already being prepared`);
-			this.#pending.delete(id);
-		}
-		const id = randomUUID();
-		this.#pending.set(id, { spec });
+		const id = await this.#exclusive(async () => {
+			if ((await this.#stored()).some(same)) throw new Error(`${spec.target} is already added`);
+			for (const [pendingId, pending] of this.#pending) {
+				if (!same(pending.spec)) continue;
+				if (pending.error === undefined) throw new Error(`${spec.target} is already being prepared`);
+				this.#pending.delete(pendingId);
+			}
+			const id = randomUUID();
+			this.#pending.set(id, { spec });
+			return id;
+		});
 		void (async () => {
 			try {
 				await preparePlace(spec, this.run);
-				await writeJson(this.path, [...(await this.#stored()), { id, ...spec }]);
-				this.#pending.delete(id);
+				await this.#exclusive(async () => {
+					await writeJson(this.path, [...(await this.#stored()), { id, ...spec }]);
+					this.#pending.delete(id);
+				});
 			} catch (error) {
 				this.#pending.set(id, { spec, error: (error as Error).message });
 			}
@@ -130,20 +136,22 @@ export class Places {
 	}
 
 	/** Forgets a place. Its gajaes keep running and reappear when it is added again. */
-	async remove(id: string): Promise<void> {
-		const pending = this.#pending.get(id);
-		if (pending) {
-			if (pending.error === undefined) throw new Error(`${pending.spec.target} is being prepared`);
-			this.#pending.delete(id);
-			return;
-		}
-		const stored = await this.#stored();
-		if (!stored.some((place) => place.id === id)) throw new Error(`no such place: ${id}`);
-		await writeJson(
-			this.path,
-			stored.filter((place) => place.id !== id),
-		);
-		this.#fleets.delete(id);
+	remove(id: string): Promise<void> {
+		return this.#exclusive(async () => {
+			const pending = this.#pending.get(id);
+			if (pending) {
+				if (pending.error === undefined) throw new Error(`${pending.spec.target} is being prepared`);
+				this.#pending.delete(id);
+				return;
+			}
+			const stored = await this.#stored();
+			if (!stored.some((place) => place.id === id)) throw new Error(`no such place: ${id}`);
+			await writeJson(
+				this.path,
+				stored.filter((place) => place.id !== id),
+			);
+			this.#fleets.delete(id);
+		});
 	}
 
 	/** Clusters the user's kubeconfig knows; empty when kubectl is not installed. */
@@ -156,5 +164,12 @@ export class Places {
 		const parsed = (await readJson(this.path)) ?? [];
 		if (!Array.isArray(parsed) || !parsed.every(isStored)) throw new Error(`invalid places file: ${this.path}`);
 		return parsed;
+	}
+
+	/** Serializes read-modify-write cycles on the places file within this process. */
+	#exclusive<T>(operation: () => Promise<T>): Promise<T> {
+		const run = this.#queue.then(operation);
+		this.#queue = run.catch(() => undefined);
+		return run;
 	}
 }

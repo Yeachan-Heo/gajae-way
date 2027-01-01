@@ -11,13 +11,15 @@ afterEach(() => {
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture(respond: (command: readonly string[]) => { exitCode: number; stdout?: string; stderr?: string }) {
+type FixtureResponse = { exitCode: number; stdout?: string; stderr?: string };
+
+function fixture(respond: (command: readonly string[]) => FixtureResponse | Promise<FixtureResponse>) {
 	const dir = mkdtempSync(join(tmpdir(), "fleet-places-"));
 	dirs.push(dir);
 	const calls: (readonly string[])[] = [];
 	const run: CommandRunner = async (command) => {
 		calls.push(command);
-		return { stdout: "", stderr: "", ...respond(command) };
+		return { stdout: "", stderr: "", ...(await respond(command)) };
 	};
 	const path = join(dir, "places.json");
 	return { calls, path, run, places: new Places(path, undefined, run) };
@@ -66,4 +68,29 @@ test("a cluster gets its namespace only when it is missing", async () => {
 	await Bun.sleep(20);
 	expect(calls.at(-1)).toEqual(["kubectl", "--context=prod", "create", "namespace", "gajaes"]);
 	expect((await places.list())[0]?.state).toBe("ready");
+});
+
+test("places added at the same time are all kept", async () => {
+	let creating = 0;
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const { path, places, run } = fixture(async (command) => {
+		if (command.includes("get")) return { exitCode: 1 };
+		if (command.includes("create")) {
+			creating += 1;
+			if (creating === 2) release();
+			await gate;
+		}
+		return { exitCode: 0 };
+	});
+	await Promise.all([places.add({ kind: "kube", target: "alpha" }), places.add({ kind: "kube", target: "beta" })]);
+	for (let attempt = 0; attempt < 100; attempt += 1) {
+		if ((await places.list()).every((place) => place.state !== "preparing")) break;
+		await Bun.sleep(10);
+	}
+	const listed = await new Places(path, undefined, run).list();
+	expect(listed.map((place) => place.target).sort()).toEqual(["alpha", "beta"]);
+	expect(listed.every((place) => place.state === "ready")).toBe(true);
 });
