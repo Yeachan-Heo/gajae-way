@@ -1,5 +1,7 @@
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
+import { deterministicPostMemoryIntentId, isPostDeliveryId } from "../delivery/delivery";
 import { withMainThreadOperation } from "../main-thread-activity";
+import { reclassifyLegacyWorkReportText } from "../work-output";
 import { StoreCore, type StoreOpenOptions } from "./core";
 import { AnswersGroup } from "./groups/answers";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
@@ -11,7 +13,7 @@ import {
 	RETENTION_BATCH_ROWS,
 } from "./groups/inbox";
 import { JournalGroup } from "./groups/journal";
-import { MemoryGroup } from "./groups/memory";
+import { MemoryGroup, type PostCaptureReconciliation } from "./groups/memory";
 import { MonitorsGroup } from "./groups/monitors";
 import { OutboxGroup } from "./groups/outbox";
 import { WorkAttemptStateError, WorkGroup } from "./groups/work";
@@ -24,6 +26,17 @@ export const CONFIRMED_DELIVERY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 // Non-latest attempt_updated rows are never read by replay (only latest snapshot per key is used).
 // Superseded rows can be deleted aggressively without affecting recovery.
 export const ATTEMPT_UPDATE_RETENTION_MS = 60 * 60 * 1000; // 1 hour
+
+/** Rendered text carried by a delivery payload, or undefined when unreadable. */
+function deliveryPayloadText(row: { readonly payloadJson: string } | undefined): string | undefined {
+	if (!row) return undefined;
+	try {
+		const payload = JSON.parse(row.payloadJson) as { text?: unknown };
+		return typeof payload?.text === "string" ? payload.text : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 export interface RetentionSweepResult {
 	readonly deleted: Readonly<Record<string, number>>;
@@ -42,6 +55,12 @@ export interface BrokerAuthorityCensus {
 	readonly openInbound: number;
 	readonly openWork: number;
 	readonly openMonitors: number;
+}
+
+/** A cross-post context and capture check against the sanitized payload. */
+export interface PostProjectionInput extends Omit<PostCaptureReconciliation, "primaryIntentId"> {
+	/** Redacted sanitized text that replaces a stale context body. */
+	readonly contextBody: string;
 }
 
 /** Owner groups sharing one transaction boundary and one SQLite connection. */
@@ -142,11 +161,14 @@ export class Store {
 	} {
 		const reconcile = (writeTx: WriteTx) => {
 			const result = { linked: 0, cancelled: 0, quarantined: 0 };
-			const candidates = this.inbox.pendingUnsubmittedLaneReportIds().filter((id) => this.work.isWorkLaneReportId(id));
+			const candidates = this.inbox
+				.pendingUnsubmittedLaneReports()
+				.filter((row) => this.work.isWorkLaneReportId(row.messageId));
 			if (candidates.length === 0) return result;
 			let known: ReadonlyMap<string, string> | undefined;
 			const cancelled: string[] = [];
-			for (const reportId of candidates) {
+			const revalidated: { readonly messageId: string; readonly body: string }[] = [];
+			for (const { messageId: reportId, body, receivedAt } of candidates) {
 				let jobId = this.work.laneReportSourceJobId(reportId);
 				if (jobId === undefined) {
 					known ??= this.work.knownLaneReportSources();
@@ -166,9 +188,35 @@ export class Store {
 				else if (sourceState === "missing") {
 					this.bindings.quarantineUnprovenLaneReport(writeTx, reportId);
 					result.quarantined++;
+				} else {
+					const runtime = this.work.workAttemptForReportId(reportId, jobId, receivedAt);
+					if (runtime === null) {
+						// Fail closed when the settled runtime record is corrupt.
+						cancelled.push(reportId);
+						continue;
+					}
+					if (runtime === undefined) {
+						const next = reclassifyLegacyWorkReportText(body, {
+							disposition: "pending",
+							excerpt: null,
+							proof: null,
+						});
+						if (next === undefined) cancelled.push(reportId);
+						else if (next !== body) revalidated.push({ messageId: reportId, body: next });
+						continue;
+					}
+					const next = reclassifyLegacyWorkReportText(
+						body,
+						runtime.output,
+						runtime.reportId === reportId,
+						runtime.terminal?.reasonCode,
+					);
+					if (next === undefined) cancelled.push(reportId);
+					else if (next !== body) revalidated.push({ messageId: reportId, body: next });
 				}
 			}
 			if (cancelled.length > 0) result.cancelled = this.inbox.cancelPendingLaneReports(writeTx, cancelled);
+			for (const row of revalidated) this.inbox.updatePendingLaneReportBody(writeTx, row.messageId, row.body);
 			return result;
 		};
 		return tx ? reconcile(tx) : this.transaction(reconcile);
@@ -199,8 +247,124 @@ export class Store {
 				this.bindings.quarantineUnprovenLaneReport(tx, trigger.message_id);
 				return false;
 			}
+			if (!this.#revalidateLaneReportInbound(tx, trigger.message_id, trigger.body, jobId, trigger.received_at))
+				return false;
 		}
 		return this.inbox.markSendAttempted(tx, opRef, contextMessageIds);
+	}
+
+	/**
+	 * Atomically suppress a silent replay delivery and detach only a linked open
+	 * requester-answer obligation the ledger proves was never handed to an adapter.
+	 */
+	suppressSilentDelivery(
+		tx: WriteTx,
+		deliveryId: string,
+	): {
+		readonly transitioned: boolean;
+		readonly projectionsRevoked: boolean;
+	} {
+		const row = this.outbox.get(deliveryId);
+		const neverHandedOff = this.outbox.neverHandedOff(deliveryId);
+		const outcome = this.outbox.suppressSilent(tx, deliveryId);
+		const transitioned = outcome === "transitioned";
+		const terminalExpired = outcome === "already_terminal" && row?.state === "expired";
+		if ((transitioned || terminalExpired) && neverHandedOff) this.answers.releaseSilentDelivery(tx, deliveryId);
+		// Stop retries for every silent row, but revoke cross-post projections only
+		// when durable state proves the post was never handed to an adapter. An
+		// inflight or ambiguous legacy post may already be visible in the channel,
+		// so its context and memory captures stay as the uncertain record.
+		let projectionsRevoked = false;
+		if ((transitioned || terminalExpired) && neverHandedOff && row && isPostDeliveryId(deliveryId)) {
+			this.inbox.suppressPostContext(tx, row.originKey, deliveryId);
+			this.memory.suppressDeliveryCaptures(tx, {
+				deliveryId,
+				primaryIntentId: deterministicPostMemoryIntentId(deliveryId),
+				originKey: row.originKey,
+				text: deliveryPayloadText(row),
+			});
+			projectionsRevoked = true;
+		}
+		return { transitioned, projectionsRevoked };
+	}
+
+	/** Read-only check used to skip write transactions for already-clean projections. */
+	postProjectionNeedsRepair(input: PostProjectionInput): boolean {
+		if (!isPostDeliveryId(input.deliveryId)) return false;
+		const existing = this.inbox.contextRowByMessage(input.originKey, `post/${input.deliveryId}`);
+		if (existing !== undefined && input.isStale(existing.body)) return true;
+		return this.memory.deliveryCapturesNeedReconciliation({
+			...input,
+			primaryIntentId: deterministicPostMemoryIntentId(input.deliveryId),
+		});
+	}
+
+	/**
+	 * Remove suppressed prose from a cross-post's context row and daily captures,
+	 * including rows whose payload was already rewritten before upgrade. Context
+	 * without suppressed prose is kept: adapters may have refined it on confirm.
+	 * Returns true when a capture needs memory-corpus revocation.
+	 */
+	reconcilePostProjection(tx: WriteTx, input: PostProjectionInput): boolean {
+		if (!isPostDeliveryId(input.deliveryId)) return false;
+		const messageId = `post/${input.deliveryId}`;
+		const existing = this.inbox.contextRowByMessage(input.originKey, messageId);
+		if (existing !== undefined && input.isStale(existing.body)) {
+			if (input.contextBody.length === 0) this.inbox.suppressPostContext(tx, input.originKey, input.deliveryId);
+			else this.inbox.updateContextBody(tx, input.originKey, messageId, input.contextBody);
+		}
+		return this.memory.reconcileDeliveryCaptures(tx, {
+			...input,
+			primaryIntentId: deterministicPostMemoryIntentId(input.deliveryId),
+		});
+	}
+
+	/** Revalidate a persisted lane-report trigger body against its raw output before send. */
+	#revalidateLaneReportInbound(
+		tx: WriteTx,
+		messageId: string,
+		body: string,
+		jobId: string,
+		receivedAt: string,
+	): boolean {
+		const runtime = this.work.workAttemptForReportId(messageId, jobId, receivedAt);
+		if (runtime === null) {
+			this.inbox.cancelPendingLaneReports(tx, [messageId]);
+			return false;
+		}
+		if (runtime === undefined) {
+			const next = reclassifyLegacyWorkReportText(body, {
+				disposition: "pending",
+				excerpt: null,
+				proof: null,
+			});
+			if (next === undefined) {
+				this.inbox.cancelPendingLaneReports(tx, [messageId]);
+				return false;
+			}
+			if (next !== body) {
+				if (!this.inbox.updatePendingLaneReportBody(tx, messageId, next)) return false;
+				return false;
+			}
+			return true;
+		}
+		const next = reclassifyLegacyWorkReportText(
+			body,
+			runtime.output,
+			runtime.reportId === messageId,
+			runtime.terminal?.reasonCode,
+		);
+		if (next === undefined) {
+			this.inbox.cancelPendingLaneReports(tx, [messageId]);
+			return false;
+		}
+		if (next !== body) {
+			if (!this.inbox.updatePendingLaneReportBody(tx, messageId, next)) return false;
+			// The rendered frame carries the old body; reject it so the retry reads
+			// the revalidated row rather than sending stale text after the fence.
+			return false;
+		}
+		return true;
 	}
 
 	/**
@@ -241,6 +405,7 @@ export class Store {
 				this.bindings.quarantineUnprovenLaneReport(tx, row.message_id);
 				return false;
 			}
+			if (!this.#revalidateLaneReportInbound(tx, row.message_id, row.body, jobId, row.received_at)) return false;
 		}
 		return this.inbox.markSteerSendAttempted(tx, input);
 	}

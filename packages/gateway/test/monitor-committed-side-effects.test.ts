@@ -364,7 +364,7 @@ async function cleanProtocolFailureFixture(label: string, sideEffects: "none" | 
 				}
 				return "the final envelope is not parseable JSON";
 			}
-			return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "re-authored" })));
+			return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "re-authored", deliver: true })));
 		},
 	});
 	const pipeline = new MonitorPropagator({
@@ -589,6 +589,7 @@ async function malformedChangeOnlyMetadataFixture(
 				events.map(({ eventId }) => ({
 					eventId,
 					note: "updated fact",
+					deliver: true,
 					...metadata,
 				})),
 			);
@@ -705,7 +706,7 @@ async function interruptedProtocolFailureFixture(stage: "dispatched" | "failed",
 		respond: async (_sessionId, text) => {
 			prompts++;
 			const events = JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
-			return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "re-authored" })));
+			return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "re-authored", deliver: true })));
 		},
 	});
 	const pipeline = new MonitorPropagator({

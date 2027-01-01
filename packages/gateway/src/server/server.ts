@@ -35,6 +35,7 @@ import {
 	type MonitorEventSettlementPublic,
 	type MonitorRecord,
 	type MonitorScheduleProjection,
+	markdownCodeRanges,
 	negotiate,
 	OPS_CYCLE_DEFAULT_LIMIT,
 	OPS_CYCLE_MAX_LIMIT,
@@ -45,6 +46,7 @@ import {
 	type OriginRef,
 	OUTBOUND_FILE_MAX_BYTES,
 	OUTBOUND_FILES_PER_TURN_CAP,
+	OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP,
 	originKey,
 	type PendingLegacyThreadRoot,
 	PROFILE_VERSION,
@@ -67,6 +69,7 @@ import {
 	SESSION_LIST_MAX_BOOTSTRAP_ITEMS,
 	SESSION_LIST_MAX_LIMIT,
 	SESSION_LIST_MAX_RESPONSE_BYTES,
+	splitBreakParts,
 	validateOriginRef,
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
@@ -83,6 +86,7 @@ import {
 } from "../config";
 import { ACK_TIMEOUT_MS, buildDeliveryPayload, DeliveryService, isPostDeliveryId } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
+import { deterministicModelRefusalDeliveryId } from "../delivery-identity";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
 	BotAudienceTurnGuard,
@@ -169,7 +173,7 @@ import {
 	getServiceDirectory,
 	laneLastCommits,
 	monitorHasRepositoryDisposalAuthority,
-	utf8Prefix,
+	type WorkDisposeConnection,
 	WorkLaneManager,
 } from "../orchestrator/work-lane";
 import { buildSessionBootstrap } from "../persona/bootstrap";
@@ -192,6 +196,7 @@ import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import type { WriteTx } from "../store/tx";
+import { utf8Prefix, visibleWorkOutput } from "../work-output";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import { conversationLanguageInstruction, routedLanguageInstruction } from "./conversation-language";
@@ -1289,15 +1294,21 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			...secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home),
 			dynamicValues: () => activeSessionPrincipalTokens(options.database),
 		});
-	const delivery = new DeliveryService(options.database, (text) =>
-		redactContextText(secretGuard, text, "delivery_context"),
+	const memory = new MemoryClosureQueue(options.database, options.config.home);
+	const delivery = new DeliveryService(
+		options.database,
+		(text) => redactContextText(secretGuard, text, "delivery_context"),
+		() => {
+			void memory.revokeSuppressedDeliveries().catch((error: unknown) => {
+				console.error(`memory suppressed-delivery revocation failed: ${diagnostic(error)}`);
+			});
+		},
 	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	options.database.inbox.markLegacyContextFloor();
 	const engine = options.config.engine ?? "gjc";
 	if (isCliEngine(engine)) reconcileCliMonitorOverrides(engine, options.database, options.config.gjc.agentDir);
 	const registry = new MonitorRegistry(options.database, { engine, agentDir: options.config.gjc.agentDir });
-	const memory = new MemoryClosureQueue(options.database, options.config.home);
 	const readiness = new FunctionalReadiness();
 	const broker = options.broker;
 	const listProviderModels = options.listProviderModels ?? (broker ? () => broker.listAvailableModels() : undefined);
@@ -2079,14 +2090,10 @@ async function handleFrame(
 				);
 				runtime.personaSessions.noteLegacyDiscordRootAdapterCapability(hasCapableDiscordAdapter);
 				// An older Discord adapter cannot reconcile a parent-origin root into
-				// its existing thread; release any startup hold instead of waiting
-				// for a recovery-completion signal it will never send.
-				if (
-					reportedAdapter.platform === "discord" &&
-					!connection.adapterThreadRootReconciliation &&
-					!hasCapableDiscordAdapter
-				)
-					void runtime.personaSessions.releaseLegacyDiscordRootAdmissions();
+				// its existing thread yet, but its hello must not release the startup
+				// hold: a reconciliation-capable adapter may still connect later. The
+				// manager's legacy-only watchdog releases held roots if no capable
+				// adapter arrives.
 			}
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
@@ -2282,6 +2289,15 @@ function monitorOperatorAuthority(connection: Connection, database: Store, runti
 	// identity: a hosted session process can open a token-less connection.
 	if (connection.adapterDeclared === true) return false;
 	return connection.operatorAuthenticated === true;
+}
+
+function workDisposeConnection(connection: Connection): WorkDisposeConnection {
+	return {
+		...(connection.sessionPrincipal === undefined ? {} : { principal: connection.sessionPrincipal }),
+		sessionTokenDeclared: connection.sessionTokenDeclared === true,
+		adapterDeclared: connection.adapterDeclared === true,
+		operatorAuthenticated: connection.operatorAuthenticated === true,
+	};
 }
 
 function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean {
@@ -2877,7 +2893,7 @@ async function handleRequest(
 			return;
 		}
 		case "work.dispose": {
-			const result = await runtime.work.dispose(request.params);
+			const result = await runtime.work.dispose(request.params, workDisposeConnection(connection));
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -3429,6 +3445,7 @@ async function handleRequest(
 				};
 			});
 			const catchUp = runtime.registry.cronState(monitorId);
+			const preAuthor = operatorAuthority ? options.database.monitors.preAuthorDiagnostic(monitorId) : undefined;
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -3439,6 +3456,7 @@ async function handleRequest(
 					recentEvents,
 					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
 					...(catchUp ? { catchUp: { skippedTotal: catchUp.skippedTotal, lastSkip: catchUp.lastSkip } } : {}),
+					...(preAuthor ? { preAuthor } : {}),
 				},
 			});
 			return;
@@ -3475,6 +3493,16 @@ async function handleRequest(
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.test for a repository-disposal monitor requires the owner operator",
+				);
+			if (
+				typeof params.payload === "object" &&
+				params.payload !== null &&
+				!Array.isArray(params.payload) &&
+				Object.hasOwn(params.payload, "preAuthorCheck")
+			)
+				throw new ProtocolError(
+					"invalid_params",
+					'monitor.test payload must not include reserved "preAuthorCheck" field',
 				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,
@@ -5300,6 +5328,73 @@ async function editChat(
 	await runtime.personaSessions.notifyInbound(key);
 }
 
+/** First [REPLY:<id>] outside Markdown code. */
+function firstReplyTarget(text: string): string | undefined {
+	const code = markdownCodeRanges(text);
+	for (const match of text.matchAll(/\[REPLY:([^\]\s]+)\]/g)) {
+		const target = match[1];
+		if (target !== undefined && !code.some(([start, end]) => match.index >= start && match.index < end)) return target;
+	}
+	return undefined;
+}
+
+/** Strip [REPLY:] and [BREAK] control tokens outside Markdown code; quoted code keeps them verbatim. */
+function stripReplyControlTokens(text: string): string {
+	const code = markdownCodeRanges(text);
+	const outsideCode = (at: number) => !code.some(([start, end]) => at >= start && at < end);
+	let out = "";
+	let cursor = 0;
+	for (const match of text.matchAll(/\s*\[(?:REPLY:[^\]\s]+|BREAK)\]\s*/g)) {
+		const tokenOffset = match.index + match[0].search(/\[/);
+		if (!outsideCode(tokenOffset)) continue;
+		if (match.index > cursor) out += text.slice(cursor, match.index);
+		out += " ";
+		cursor = match.index + match[0].length;
+	}
+	return out + text.slice(cursor);
+}
+
+/** A reply is wholly silent when every [BREAK] part is empty or a silence directive. */
+function isWhollySilentText(text: string): boolean {
+	const parts = splitBreakParts(text)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+	return parts.length > 0 && parts.every((part) => isSilentOutput(part));
+}
+
+/**
+ * Loopback terminal output: drop silent prose parts, but keep valid MEDIA
+ * text-fallback directives from a silent part because loopback has no adapter
+ * upload and renders MEDIA lines as text. Returns undefined when nothing
+ * remains to emit.
+ */
+function loopbackTerminalText(text: string): string | undefined {
+	const parts = splitBreakParts(text)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+	if (parts.length === 0) return undefined;
+	const kept: string[] = [];
+	const visibleMedia = new Set<string>();
+	const silentMedia: string[] = [];
+	let dropped = false;
+	for (const part of parts) {
+		const parsed = parseFileReply(part);
+		const silent = isSilentOutput(part) || (parsed !== undefined && isSilentOutput(parsed.body));
+		if (silent) {
+			dropped = true;
+			for (const path of parsed?.paths ?? []) silentMedia.push(path);
+			continue;
+		}
+		kept.push(part);
+		for (const path of parsed?.paths ?? []) visibleMedia.add(path);
+	}
+	const retainedMedia = [...new Set(silentMedia.filter((path) => !visibleMedia.has(path)))];
+	if (kept.length === 0 && retainedMedia.length === 0) return undefined;
+	if (!dropped && retainedMedia.length === 0) return text;
+	if (retainedMedia.length > 0) kept.push(retainedMedia.map((path) => `MEDIA:${path}`).join("\n"));
+	return kept.join("\n[BREAK]\n");
+}
+
 /** Rendered text carried by a delivery ledger row, if readable. */
 function deliveryPayloadText(row: { readonly payloadJson: string } | undefined): string | undefined {
 	if (!row) return undefined;
@@ -5393,6 +5488,10 @@ function ensureLegacySummonMirrorInTx(
 		const text = deliveryPayloadText(row);
 		if (typeof text !== "string" || text.length === 0) continue;
 		if (isLegacyTerminalFallbackNotice(text) || isLanguageWithheldNotice(text)) continue;
+		if (isSilentOutput(text)) {
+			console.info(`gateway mirror suppressed opRef=${opRef} reason=silent`);
+			continue;
+		}
 		localTexts.push(text);
 	}
 	if (explicitPost) return undefined;
@@ -5422,7 +5521,7 @@ function ensureLegacySummonMirrorInTx(
 		authorName: `you (posted here from ${place})`,
 		body: redactContextText(runtime.secretGuard, mirrorBody, "delivery_context"),
 	});
-	const memoryIntentId = crypto.randomUUID();
+	const memoryIntentId = deterministicPostMemoryIntentId(mirrorId);
 	database.memory.createIntent(tx, {
 		id: memoryIntentId,
 		kind: "daily_capture",
@@ -5431,6 +5530,7 @@ function ensureLegacySummonMirrorInTx(
 			originRefJson: JSON.stringify(mirror.target),
 			userText: `(posted here from ${place})`,
 			replyText: mirrorBody,
+			deliveryId: mirrorId,
 		}),
 	});
 	console.error(
@@ -5791,6 +5891,7 @@ async function createInboundTurnLifecycle(
 				epoch: input.epoch,
 				engagement,
 				config: runtime.config,
+				excludedCaptureIntentIds: options.database.memory.suppressedCaptureIntentIds(),
 			})
 		: undefined;
 	// Stable per origin: the persona actor sends it only when the session's
@@ -6024,8 +6125,69 @@ async function createInboundTurnLifecycle(
 		return resolved.ok ? resolved.originKey : `unresolved:${target}`;
 	};
 	const handOffAll = async (handoffs: readonly HandoffReply[], heldRecords: readonly HandoffReply[] = []) => {
-		const merged = new Map<string, HandoffReply>();
+		const heldSignatures = new Set(heldRecords.map((record) => JSON.stringify([record.target, record.note])));
+		// Old persisted records may have same-target blocks joined with a blank line
+		// before per-block silence filtering existed. Revalidate blocks independently
+		// so a hidden block neither leaks nor drops a visible one.
+		const projectLegacyBlocks = (
+			blocks: readonly string[],
+		): { readonly filtered: boolean; readonly text: string | undefined } => {
+			const kept: string[] = [];
+			let filtered = false;
+			for (const block of blocks) {
+				const visible = visibleWorkOutput(block);
+				if (visible === undefined) filtered = true;
+				else {
+					if (visible !== block) filtered = true;
+					kept.push(visible);
+				}
+			}
+			if (!filtered) return { filtered: false, text: blocks.join("\n\n") };
+			return { filtered: true, text: kept.length === 0 ? undefined : kept.join("\n\n") };
+		};
+		const visibleHandoff = (handoff: HandoffReply, legacyHeld: boolean): HandoffReply | undefined => {
+			if (handoff.note.trim().length === 0) return handoff;
+			const blocks = legacyHeld ? handoff.note.split(/\n{2,}/) : undefined;
+			const whole = visibleWorkOutput(handoff.note);
+			if (whole !== undefined) {
+				let note = whole;
+				if (blocks && blocks.length > 1) {
+					const projection = projectLegacyBlocks(blocks);
+					if (projection.filtered) {
+						if (projection.text === undefined) return undefined;
+						note = projection.text;
+					}
+				}
+				return note === handoff.note ? handoff : { ...handoff, note };
+			}
+			// The whole note is silent. In a legacy record merged across blank lines, a
+			// silent leading block must not discard separately authored visible blocks.
+			// A closing silence marker with a visible leading block (for example
+			// "Nothing to add.\n\n[SILENT]") still suppresses entirely; a silent
+			// leading block instead opens the merged blocks for per-block salvage.
+			if (!blocks || blocks.length <= 1) return undefined;
+			if (visibleWorkOutput(blocks[0] ?? "") !== undefined) return undefined;
+			const projection = projectLegacyBlocks(blocks);
+			if (projection.text === undefined) return undefined;
+			const projected = visibleWorkOutput(projection.text);
+			if (projected === undefined) return undefined;
+			return projected === handoff.note ? handoff : { ...handoff, note: projected };
+		};
+		const visible: HandoffReply[] = [];
+		const silent: HandoffReply[] = [];
 		for (const handoff of handoffs) {
+			const projected = visibleHandoff(handoff, heldSignatures.has(JSON.stringify([handoff.target, handoff.note])));
+			if (projected) visible.push(projected);
+			else silent.push(handoff);
+		}
+		if (silent.length > 0 && heldRecords.length > 0) {
+			const droppedHeld = heldRecords.filter((record) =>
+				silent.some((candidate) => candidate.target === record.target && candidate.note === record.note),
+			);
+			if (droppedHeld.length > 0) releaseHeldHandoffs(droppedHeld);
+		}
+		const merged = new Map<string, HandoffReply>();
+		for (const handoff of visible) {
 			const id = handOffGroupKey(handoff.target);
 			const prior = merged.get(id);
 			if (!prior) {
@@ -6390,9 +6552,28 @@ async function createInboundTurnLifecycle(
 			const already = new Set(parsed?.paths ?? []);
 			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
 			const body = parsed?.body ?? message;
-			const allPaths = [...new Set([...already, ...missing])];
-			if (isSilentOutput(body) || isShutupToken(body)) message = allPaths.map((path) => `MEDIA:${path}`).join("\n");
-			else if (missing.length > 0) message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
+			if (missing.length > 0) {
+				// Silent and SHUTUP parts are judged one by one below, where each keeps its
+				// own files and [POST:]/[REPLY:] target. Files held earlier belong here, so
+				// they get their own part. So do files on speech-gated traffic, where the gate
+				// judges prose alone, and files that would push a message past the adapter's
+				// attachment limit.
+				const silentPart = isWhollySilentText(body) || isShutupToken(body);
+				const blocks: string[] = [];
+				for (let offset = 0; offset < missing.length; offset += OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP) {
+					blocks.push(
+						missing
+							.slice(offset, offset + OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP)
+							.map((path) => `MEDIA:${path}`)
+							.join("\n"),
+					);
+				}
+				const separated =
+					silentPart ||
+					engagement?.speechGated === true ||
+					already.size + missing.length > OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP;
+				message = `${message}${separated ? "\n[BREAK]\n" : "\n"}${blocks.join("\n[BREAK]\n")}`.trim();
+			}
 		}
 		if (!message) {
 			await flushHeldFilesAtTurnEnd();
@@ -6487,37 +6668,204 @@ async function createInboundTurnLifecycle(
 		// MEDIA:<path> lines become their own deliveries after the text parts, on
 		// platforms whose upload goes through the ledger. Elsewhere the lines stay in
 		// the text for an adapter that attaches them natively.
-		const fileReply = platformSupportsFiles(origin.platform) ? parseFileReply(message) : undefined;
-		if (fileReply) message = fileReply.body;
-		if (source === "held") {
-			for (const path of fileReply?.paths ?? []) heldFiles.add(path);
-			if (heldFiles.size > 0) writeMetaList(heldFilesMetaKey, heldFiles);
-			if (!platformSupportsFiles(origin.platform)) {
-				for (const path of parseFileReply(message)?.paths ?? []) heldNativeMedia.add(path);
-				if (heldNativeMedia.size > 0) writeMetaList(heldMediaMetaKey, heldNativeMedia);
+		const filesSupported = platformSupportsFiles(origin.platform);
+		const fileReply = filesSupported ? parseFileReply(message) : undefined;
+		// Remember which part produced each extracted MEDIA path so a file from a
+		// separately routed or suppressed part keeps its own reply target instead
+		// of inheriting the last surviving planned part's target.
+		const fileSourcePart = new Map<string, string>();
+		const rawParts = splitBreakParts(message)
+			.map((part) => part.trim())
+			.filter((part) => part.length > 0);
+		if (fileReply) {
+			for (const rawPart of rawParts) {
+				for (const path of parseFileReply(rawPart)?.paths ?? [])
+					if (!fileSourcePart.has(path)) fileSourcePart.set(path, rawPart);
 			}
 		}
+		if (fileReply) message = fileReply.body;
+		const heldNativeMediaBeforeFrame = source === "held" ? new Set(heldNativeMedia) : undefined;
+		const speechGated = engagement?.speechGated === true;
+		const holdFiles = (paths: readonly string[]) => {
+			const target = filesSupported ? heldFiles : heldNativeMedia;
+			for (const path of paths) target.add(path);
+			if (target.size > 0) writeMetaList(filesSupported ? heldFilesMetaKey : heldMediaMetaKey, target);
+		};
+		// Speech-gated frames hold their files only after the gate has judged them below.
+		if (source === "held" && !speechGated)
+			holdFiles(fileReply?.paths ?? (filesSupported ? [] : (parseFileReply(message)?.paths ?? [])));
 		// Control tokens are internal protocol, never user-visible. Models routinely
 		// wrap them in a "reasoning" preamble ("...nothing to add.\n\n[SILENT]"), so a
-		// part is judged by whether it CLOSES with the token, not whether it equals
-		// it: a part whose last line ends in a silence token is dropped whole. A
-		// token merely mentioned (mid-sentence, in code, or followed by more prose)
-		// is prose: a persona explaining its own rules lost a whole answer when any
-		// occurrence counted (live, 2026-10-12). [REPLY:id] is honoured wherever it
-		// appears and always stripped from the delivered text.
-		const spokenParts = message
-			.split(/\n\s*\[BREAK\]\s*\n?/)
+		// part is dropped whole when it begins or ends with a silence token (or is
+		// only control tokens). A token merely mentioned (mid-sentence, glued to
+		// following text, in code, or explained by prose before it) is prose: a
+		// persona explaining its own rules lost a whole answer when any occurrence
+		// counted (live, 2026-10-12). Each part is judged separately, so a leading
+		// marker in one part never discards another part or a routed block.
+		// [REPLY:id] is honoured wherever it appears and always stripped from the
+		// delivered text.
+		const spokenParts: string[] = [];
+		// Platforms without ledger uploads (Discord) attach MEDIA lines from the
+		// message text natively, so a suppressed part keeps its files even though
+		// its prose is dropped. The leading [POST:]/[REPLY:] routing tokens stay on
+		// the synthetic part so the ordinary planner still chooses its destination.
+		const silentMediaParts: {
+			readonly route: string;
+			readonly routeKey: string;
+			readonly paths: readonly string[];
+		}[] = [];
+		const heldLocalNativeMedia = new Set<string>();
+		const partRouteKey = (rawPart: string): string => {
+			const postMatch = rawPart.match(POST_TOKEN);
+			if (postMatch) {
+				const resolved = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config);
+				if (resolved.ok) return resolved.key;
+			}
+			const part = postMatch ? rawPart.slice(postMatch[0].length) : rawPart;
+			const replyTarget = firstReplyTarget(part);
+			if (replyTarget) {
+				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
+				if (
+					origin.platform === "discord" &&
+					origin.kind === "thread" &&
+					(replyTarget === origin.parentId ||
+						(conversation?.ok && conversation.target.conversationId === origin.parentId))
+				)
+					return key;
+				if (conversation?.ok) return conversation.key;
+			}
+			return key;
+		};
+		const suppressedPartRoute = (rawPart: string): string => {
+			const postMatch = rawPart.match(POST_TOKEN);
+			const rest = postMatch ? rawPart.slice(postMatch[0].length) : rawPart;
+			const replyTarget = firstReplyTarget(rest);
+			const replyToken = replyTarget ? `[REPLY:${replyTarget}]` : "";
+			return [postMatch?.[0].trim() ?? "", replyToken].filter(Boolean).join(" ");
+		};
+		const filePartReplyTo = (rawPart: string): string | undefined => {
+			let part = rawPart;
+			let post = false;
+			const postMatch = rawPart.match(POST_TOKEN);
+			if (postMatch) {
+				part = rawPart.slice(postMatch[0].length);
+				post = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config).ok;
+			}
+			let replyTarget = firstReplyTarget(part);
+			if (!post && replyTarget) {
+				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
+				if (
+					origin.platform === "discord" &&
+					origin.kind === "thread" &&
+					(replyTarget === origin.parentId ||
+						(conversation?.ok && conversation.target.conversationId === origin.parentId))
+				)
+					replyTarget = undefined;
+				else if (conversation) replyTarget = undefined;
+			}
+			if (post) return inboundThreadRoot;
+			if (replyTarget && origin.platform === "discord" && !isDiscordSnowflake(replyTarget)) replyTarget = undefined;
+			return replyTarget || inboundThreadRoot;
+		};
+		const preserveNativeMedia = (part: string) => {
+			if (platformSupportsFiles(origin.platform)) return;
+			const paths = parseFileReply(part)?.paths ?? [];
+			if (paths.length === 0) return;
+			const route = suppressedPartRoute(part);
+			const routeKey = partRouteKey(part);
+			// A held (speech-gated) part keeps its route only when it addresses another
+			// conversation; local files are already in heldNativeMedia for the terminal.
+			if (source === "held" && routeKey === key) {
+				for (const path of paths) heldLocalNativeMedia.add(path);
+				return;
+			}
+			silentMediaParts.push({ route, routeKey, paths });
+		};
+		/** False for a part that holds only files and routing tokens. */
+		const hasProse = (part: string): boolean => {
+			const postMatch = part.match(POST_TOKEN);
+			const body = stripReplyControlTokens(postMatch ? part.slice(postMatch[0].length) : part).trim();
+			return (parseFileReply(body)?.body ?? body).trim().length > 0;
+		};
+		for (const part of splitBreakParts(message)
 			.map((part) => part.trim())
-			.filter((part) => part.length > 0 && !isSilentOutput(part) && !isShutupToken(part))
-			.slice(0, 5);
+			.filter((part) => part.length > 0)) {
+			const mediaBody = parseFileReply(part)?.body;
+			if (isSilentOutput(part) || (mediaBody !== undefined && isSilentOutput(mediaBody))) {
+				console.info(`gateway delivery suppressed (${turnId}, ${source}, silent).`);
+				preserveNativeMedia(part);
+				continue;
+			}
+			if (isShutupToken(part) || (mediaBody !== undefined && isShutupToken(mediaBody))) {
+				console.info(`gateway delivery suppressed (${turnId}, ${source}, shutup).`);
+				preserveNativeMedia(part);
+				continue;
+			}
+			// A part holding only files is not speech and never costs a spoken part its place.
+			if (spokenParts.filter(hasProse).length < 5 || !hasProse(part)) spokenParts.push(part);
+		}
 		// A persona that decided not to speak often says so instead of emitting
 		// the token (#260). On gated traffic, such a part is dropped like one.
-		const parts =
-			engagement?.speechGated === true
-				? (await Promise.all(spokenParts.map(async (part) => ((await isNarration(part)) ? undefined : part)))).filter(
-						(part): part is string => part !== undefined,
-					)
-				: spokenParts;
+		let parts = spokenParts;
+		let deliverableFilePaths: readonly string[] = fileReply?.paths ?? [];
+		let looseFilesAllowed = true;
+		if (speechGated) {
+			// The files of a silent or narration part go with its prose. A part holding
+			// only files follows the reply's other prose; with none, it is judged itself
+			// and never stands in for a part that was dropped.
+			const dropped = await Promise.all(
+				rawParts.map(async (part) => {
+					const body = parseFileReply(part)?.body ?? part;
+					if ([part, body].some((text) => isSilentOutput(text) || isShutupToken(text))) return true;
+					return hasProse(part) && (await isNarration(filesSupported ? body.trim() : part));
+				}),
+			);
+			const kept = rawParts.filter((_, index) => !dropped[index]);
+			looseFilesAllowed =
+				kept.some(hasProse) ||
+				(!dropped.includes(true) && !(await Promise.all(kept.map((part) => isNarration(part)))).includes(true));
+			const allowed = kept.filter((part) => hasProse(part) || looseFilesAllowed);
+			if (filesSupported) {
+				parts = (
+					await Promise.all(spokenParts.map(async (part) => ((await isNarration(part)) ? undefined : part)))
+				).filter((part): part is string => part !== undefined);
+			} else parts = spokenParts.filter((part) => allowed.includes(part));
+			if (fileReply) {
+				fileSourcePart.clear();
+				for (const part of allowed)
+					for (const path of parseFileReply(part)?.paths ?? [])
+						if (!fileSourcePart.has(path)) fileSourcePart.set(path, part);
+				deliverableFilePaths = [...fileSourcePart.keys()];
+			}
+			if (source === "held")
+				holdFiles(
+					filesSupported
+						? deliverableFilePaths
+						: parts.filter((part) => partRouteKey(part) === key).flatMap((part) => parseFileReply(part)?.paths ?? []),
+				);
+		}
+		const seenMediaByRoute = new Map<string, Set<string>>();
+		const noteRouteMedia = (routeKey: string, paths: readonly string[]): readonly string[] => {
+			let seen = seenMediaByRoute.get(routeKey);
+			if (!seen) {
+				seen = new Set<string>();
+				seenMediaByRoute.set(routeKey, seen);
+			}
+			const kept = paths.filter((path) => !seen.has(path));
+			for (const path of kept) seen.add(path);
+			return kept;
+		};
+		for (const part of parts) noteRouteMedia(partRouteKey(part), parseFileReply(part)?.paths ?? []);
+		// Files of a silent part are sent without its prose, in batches the adapter
+		// accepts. On speech-gated traffic they stay unsent, like the prose.
+		const permittedSilentMedia = speechGated ? [] : silentMediaParts;
+		for (const { route, routeKey, paths } of permittedSilentMedia) {
+			const kept = noteRouteMedia(routeKey, paths);
+			for (let offset = 0; offset < kept.length; offset += OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP) {
+				const batch = kept.slice(offset, offset + OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP);
+				parts.push([route, ...batch.map((path) => `MEDIA:${path}`)].filter(Boolean).join("\n"));
+			}
+		}
 		// Explicit [REPLY:…] always wins over the trigger's default thread.
 		const planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
@@ -6549,12 +6897,10 @@ async function createInboundTurnLifecycle(
 			// Reply-threading: a part may open with [REPLY:<platform message id>] to
 			// answer a specific message; mentions are plain <@author id> in the text.
 			// A reply target belongs to this conversation, so a post ignores it.
-			const replyMatch = part.match(/\[REPLY:([^\]\s]+)\]/);
-			const body = (replyMatch ? part.replace(/\s*\[REPLY:[^\]\s]+\]\s*/g, " ") : part)
-				.replace(/\s*\[BREAK\]\s*/g, " ")
-				.trim();
+			const replyTargetMatch = firstReplyTarget(part);
+			const body = stripReplyControlTokens(part).trim();
 			if (!body) continue;
-			let replyTarget = replyMatch?.[1];
+			let replyTarget = replyTargetMatch;
 			if (!post && replyTarget) {
 				// [REPLY:<channel>] is a post; as a message id it would land here while
 				// the persona believes it spoke in that channel.
@@ -6587,6 +6933,22 @@ async function createInboundTurnLifecycle(
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
 			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
+		}
+		if (heldNativeMediaBeforeFrame && !platformSupportsFiles(origin.platform)) {
+			// A routed held part carries its files to its own destination, not to this
+			// conversation's terminal reply: drop them from the local held-media set.
+			const localMedia = new Set<string>();
+			const routedMedia = new Set<string>();
+			for (const step of planned) {
+				const target = step.post ? routedMedia : localMedia;
+				for (const path of parseFileReply(step.body)?.paths ?? []) target.add(path);
+			}
+			let changed = false;
+			for (const path of routedMedia) {
+				if (localMedia.has(path) || heldLocalNativeMedia.has(path) || heldNativeMediaBeforeFrame.has(path)) continue;
+				if (heldNativeMedia.delete(path)) changed = true;
+			}
+			if (changed) writeMetaList(heldMediaMetaKey, heldNativeMedia);
 		}
 		const explicitPostKeys = new Set(planned.flatMap((step) => (step.post ? [step.post.key] : [])));
 		const local = planned.filter((step) => step.post === undefined);
@@ -6740,15 +7102,24 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply && source !== "held")
-			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (fileReply && source !== "held") {
+			for (const path of deliverableFilePaths) {
+				const rawPart = fileSourcePart.get(path);
+				// A part holding only files names no target, so they follow the last text part.
+				const ownTarget = rawPart !== undefined && parseFileReply(rawPart)?.body !== "";
+				await deliverFiles(
+					[path],
+					ownTarget ? filePartReplyTo(rawPart) : (planned.at(-1)?.replyTo ?? inboundThreadRoot),
+				);
+			}
+		}
 		if (source === "terminal") {
-			await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
+			if (looseFilesAllowed) await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
 			heldFiles.clear();
 			writeMetaList(heldFilesMetaKey, []);
 		}
 		await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
-		if (source === "held") return local.length > 0 || (fileReply?.paths.length ?? 0) > 0 ? "held" : false;
+		if (source === "held") return local.length > 0 || deliverableFilePaths.length > 0 ? "held" : false;
 		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
 	};
 	/**
@@ -6909,8 +7280,7 @@ async function createInboundTurnLifecycle(
 	const localReplyText = (raw: string): string => {
 		const withoutWake = extractWakeLines(raw).text;
 		const withoutWatch = extractWatchLines(withoutWake).text;
-		return extractRoutingBlocks(withoutWatch)
-			.text.split(/\n\s*\[BREAK\]\s*\n?/)
+		return splitBreakParts(extractRoutingBlocks(withoutWatch).text)
 			.map((part) => part.trim())
 			.filter((part) => part.length > 0 && !/^\[POST:[^\]]*\]\s*/.test(part))
 			.join("\n");
@@ -6939,7 +7309,7 @@ async function createInboundTurnLifecycle(
 						await deliverAssistantText(frame.assistantText, "interim");
 					} finally {
 						// Reactions, held posts and duplicate frames aren't replies.
-						// A closing SILENT marker after prose also declines the steer.
+						// A leading or closing SILENT marker also declines the steer.
 						if (deliveredParts.length === before && !isSilentOutput(localText)) interimSpeech.restoreAdmission();
 					}
 				} else {
@@ -7004,7 +7374,9 @@ async function createInboundTurnLifecycle(
 	/** Issue #625: an answer of [SHUTUP] mutes the thread it answered, however that answer reached the gateway. */
 	const applyShutup = (answer: string) => {
 		const muteKey = nonLoopback ? threadMuteKey(origin, key, muteEngagement) : undefined;
-		if (muteKey !== undefined && isShutupToken(answer))
+		if (muteKey === undefined) return;
+		const mediaBody = parseFileReply(answer)?.body;
+		if (isShutupToken(answer) || (mediaBody !== undefined && isShutupToken(mediaBody)))
 			options.database.transaction((tx) => options.database.inbox.muteThread(tx, muteKey));
 	};
 	const onSteerAccepted = ({ row: steered }: PersonaSteerInput) => {
@@ -7070,6 +7442,7 @@ async function createInboundTurnLifecycle(
 				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
 			}
 			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
+			const loopbackOutput = nonLoopback ? undefined : loopbackTerminalText(text);
 			applyShutup(text);
 			if (
 				deliveredParts.length === 0 &&
@@ -7078,8 +7451,11 @@ async function createInboundTurnLifecycle(
 				heldLocal.size === 0 &&
 				heldNativeMedia.size === 0 &&
 				heldHandoffs.length === 0 &&
-				isSilentOutput(text)
+				!nonLoopback &&
+				loopbackOutput === undefined &&
+				isWhollySilentText(text)
 			) {
+				console.info(`gateway delivery suppressed (${turnId}, terminal, silent).`);
 				commitFinishedTurn(replyText);
 				return true;
 			}
@@ -7090,20 +7466,26 @@ async function createInboundTurnLifecycle(
 				return true;
 			}
 			if (!nonLoopback) {
-				commitFinishedTurn(replyText);
+				if (loopbackOutput === undefined && isWhollySilentText(text)) {
+					console.info(`gateway delivery suppressed (${turnId}, terminal, silent).`);
+					commitFinishedTurn(replyText);
+					return true;
+				}
+				const outputText = loopbackOutput ?? text;
+				commitFinishedTurn(outputText);
 				if (connection)
 					connection.write({
 						v: PROFILE_VERSION,
 						type: "event",
 						event: "chat.message",
 						...(context ? { id: context.requestId } : {}),
-						payload: { turnId, origin, role: "assistant", text, final: true },
+						payload: { turnId, origin, role: "assistant", text: outputText, final: true },
 					});
 				runtime.memory.enqueue({
 					kind: "daily_capture",
 					originRefJson: JSON.stringify(origin),
 					userText,
-					replyText: text,
+					replyText: outputText,
 				});
 				return true;
 			}
@@ -7162,12 +7544,14 @@ async function createInboundTurnLifecycle(
 		if (nonLoopback) {
 			// A refused prompt is still pending. Its diagnostic must not occupy
 			// the eventual answer's delivery identity or terminal reply slot.
-			const deliveryId = `gw-m-${createHash("sha256")
-				.update(JSON.stringify([key, input.turn.triggerMessageId, "model_not_selected"]))
-				.digest("hex")
-				.slice(0, 32)}`;
-			const payload = runtime.delivery.prepare(turnId, origin, notice, undefined, deliveryId);
-			if (payload) {
+			const deliveryId = deterministicModelRefusalDeliveryId(key, input.turn.triggerMessageId);
+			const repeated = runtime.delivery.repeatsFailureNotice(origin, notice);
+			const payload = repeated ? undefined : runtime.delivery.prepareFailureNotice(turnId, origin, notice, deliveryId);
+			if (repeated)
+				console.warn(
+					`model_refusal_notice_coalesced origin=${key} message=${input.turn.triggerMessageId} deliveryId=${deliveryId}`,
+				);
+			else if (payload) {
 				runtime.delivery.markInflight(deliveryId);
 				broadcastDelivery(runtime, payload);
 			}
@@ -7216,15 +7600,18 @@ async function createInboundTurnLifecycle(
 				// terminal delivery identity instead of emitting another failure. A
 				// hard stall cutoff also sends this notice after interim speech: that
 				// speech did not answer the trigger.
-				const notice = runtime.delivery.prepare(
-					turnId,
-					origin,
-					formatFailureChatNotice(error),
-					undefined,
-					deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0),
-				);
-				if (notice) {
-					runtime.delivery.markInflight(notice.deliveryId as string);
+				const failureDeliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
+				const failureText = formatFailureChatNotice(error);
+				const repeated = runtime.delivery.repeatsFailureNotice(origin, failureText);
+				const notice = repeated
+					? undefined
+					: runtime.delivery.prepareFailureNotice(turnId, origin, failureText, failureDeliveryId);
+				if (repeated)
+					console.warn(
+						`turn_failure_notice_coalesced origin=${key} opRef=${input.turn.opRef} deliveryId=${failureDeliveryId}`,
+					);
+				else if (notice) {
+					runtime.delivery.markInflight(failureDeliveryId);
 					broadcastDelivery(runtime, notice);
 				}
 			}
@@ -7282,6 +7669,7 @@ async function createInboundTurnLifecycle(
 								epoch: input.epoch,
 								engagement,
 								config: runtime.config,
+								excludedCaptureIntentIds: options.database.memory.suppressedCaptureIntentIds(),
 							})
 						).text,
 				}),
@@ -7444,13 +7832,14 @@ function stripControlCharacters(value: string): string {
  * than one voice message per `[BREAK]`, which would talk over itself and bill
  * per part.
  *
- * `[REPLY:...]` prefixes are stripped: the token is routing metadata, and
- * reading a platform message id aloud is noise the listener cannot use.
+ * `[REPLY:...]` prefixes and standalone `MEDIA:<path>` directives are
+ * stripped: they are routing metadata, and reading an id or host path aloud
+ * is noise the listener cannot use.
  */
 export function spokenReply(parts: readonly string[], voiceTurn: boolean): string {
 	if (!voiceTurn) return "";
 	return parts
-		.map((part) => part.replace(/^\[REPLY:[^\]\s]+\]\s*/, "").trim())
+		.map((part) => (parseFileReply(part)?.body ?? part).replace(/^\[REPLY:[^\]\s]+\]\s*/, "").trim())
 		.filter((body) => body.length > 0)
 		.join("\n\n");
 }
@@ -8009,7 +8398,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// persona's judgement from the conversation; the runtime only names the tool.
 		...(origin.kind !== "dm" && origin.kind !== "loopback"
 			? [
-					"To stay quiet on a message that is not for you, reply with exactly [SILENT] and nothing else — that suppresses delivery while the message stays recorded.",
+					"To stay quiet on a message that is not for you, reply with exactly [SILENT] and nothing else — delivery is also suppressed when a reply begins with [SILENT] — while the message stays recorded.",
 				]
 			: []),
 		...(origin.kind === "thread"

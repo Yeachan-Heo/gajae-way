@@ -240,7 +240,17 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 					}),
 					database,
 				);
-			const ledger = new DeliveryService(database);
+			const secretGuard = new SecretGuard({
+				// SecretGuard's GJC database source stays tied to the configured GJC agent
+				// directory independently of broker authority (a CLI engine's agentDir is
+				// its stateDir, not the GJC agentDir holding credentials).
+				...secretSourcesFromEnv(process.env, config.gjc.agentDir, config.home),
+				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
+			});
+			const ledger = new DeliveryService(database, (text) => secretGuard.redactProgress(text).text);
+			// Repair settled cross-post projections before the first prune can drop
+			// their ledger rows; the quarantined captures purge on memory startup.
+			ledger.repairSettledPostProjections();
 			// Holds escalated by an older gateway have no retention link yet; link
 			// them before the first prune, or a confirmed notice near the cutoff is
 			// lost before persona recovery gets to it.
@@ -257,13 +267,6 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			const supervisor = broker;
 			const maxLiveHosts = config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS;
 			const maxWorkLanes = config.work?.maxLanes ?? DEFAULT_WORK_MAX_LANES;
-			const secretGuard = new SecretGuard({
-				// SecretGuard's GJC database source stays tied to the configured GJC agent
-				// directory independently of broker authority (a CLI engine's agentDir is
-				// its stateDir, not the GJC agentDir holding credentials).
-				...secretSourcesFromEnv(process.env, config.gjc.agentDir, config.home),
-				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
-			});
 			let sessionPort: SessionPort;
 			if (isCliEngine(engine) && cliClient) {
 				sessionPort = createCliSessionPort(engine, config, {

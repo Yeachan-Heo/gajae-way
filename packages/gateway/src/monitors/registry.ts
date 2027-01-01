@@ -35,8 +35,22 @@ import {
 import type { Store, WriteTx } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
+import {
+	clearPreAuthorEventProofs,
+	evaluateScriptPreAuthorCheck,
+	invalidatePreAuthorState,
+	PRE_AUTHOR_META_PREFIX,
+	PRE_AUTHOR_PROOF_META_PREFIX,
+	type PreAuthorEvaluation,
+	preAuthorStateKey,
+	readPreAuthorEventProof,
+	readPreAuthorState,
+	recordPreAuthorSettlement,
+	savePreAuthorState,
+} from "./pre-author-check";
 import { validateProcedureFiles } from "./procedure";
 import { cronMatches, cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
+import type { ScriptRunDetail } from "./triggers/script";
 import * as watcherPath from "./triggers/watcher-path";
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
@@ -658,6 +672,7 @@ export class MonitorRegistry {
 					watcherStatesChanged = true;
 				}
 			}
+			const beforeFingerprint = this.#database.monitors.preAuthorConfigFingerprint(current.monitorId);
 			const persisted = this.#database.monitors.update(tx, {
 				id: current.monitorId,
 				name: updated.name,
@@ -696,6 +711,16 @@ export class MonitorRegistry {
 				);
 			if (watcherStatesChanged)
 				this.#database.core.metaSet(monitorWatcherMetaKey(current.monitorId), JSON.stringify(nextWatcherStates));
+			const afterFingerprint = this.#database.monitors.preAuthorConfigFingerprint(current.monitorId);
+			if (!afterFingerprint) {
+				this.#database.core.metaDelete(preAuthorStateKey(current.monitorId));
+				clearPreAuthorEventProofs(this.#database.core, current.monitorId);
+			} else if (
+				beforeFingerprint !== afterFingerprint &&
+				this.#database.core.metaGet(preAuthorStateKey(current.monitorId)) !== undefined
+			) {
+				invalidatePreAuthorState(this.#database.core, current.monitorId, afterFingerprint);
+			}
 			if (options.pendingSessionReset)
 				this.#database.core.metaSet(monitorPendingSessionResetKey(current.monitorId), "true");
 			options.beforeCommit?.(updated);
@@ -722,6 +747,8 @@ export class MonitorRegistry {
 			this.#database.core.metaDelete(monitorReportToProvenanceMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorCanonicalRepositoryProvenanceMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
+			this.#database.core.metaDelete(preAuthorStateKey(monitorId));
+			clearPreAuthorEventProofs(this.#database.core, monitorId);
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
 			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:", "monitor_terminal_rebind_arm:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -790,6 +817,155 @@ export class MonitorRegistry {
 	cronState(monitorId: string): MonitorCronState | undefined {
 		const raw = this.#database.core.metaGet(monitorCronMetaKey(monitorId));
 		return raw === undefined ? undefined : (JSON.parse(raw) as MonitorCronState);
+	}
+
+	reconcilePreAuthorStates(): void {
+		this.#database.transaction(() => {
+			for (const key of this.#database.core.metaKeysInRange(
+				PRE_AUTHOR_META_PREFIX,
+				`${PRE_AUTHOR_META_PREFIX}\uffff`,
+			)) {
+				const monitorId = key.slice(PRE_AUTHOR_META_PREFIX.length);
+				const binding = this.#database.monitors.preAuthorMonitorBinding(monitorId);
+				if (!binding) {
+					this.#database.core.metaDelete(key);
+					clearPreAuthorEventProofs(this.#database.core, monitorId);
+					continue;
+				}
+				const currentFingerprint = binding.configFingerprint;
+				const state = readPreAuthorState(this.#database.core, monitorId);
+				if (state.configFingerprint !== currentFingerprint) {
+					if (
+						state.processedRevision !== undefined ||
+						state.lastAdmittedSequence > 0 ||
+						state.configFingerprint !== undefined
+					) {
+						invalidatePreAuthorState(this.#database.core, monitorId, currentFingerprint);
+					} else {
+						savePreAuthorState(this.#database.core, monitorId, { ...state, configFingerprint: currentFingerprint });
+					}
+				}
+			}
+			const settledProofs: Array<{
+				readonly monitorId: string;
+				readonly eventId: string;
+				readonly eventType: string;
+				readonly currentEventType: string;
+				readonly configFingerprint: string;
+				readonly sequence: number;
+				readonly settledAt: string;
+			}> = [];
+			const nowIso = new Date().toISOString();
+			for (const key of this.#database.core.metaKeysInRange(
+				PRE_AUTHOR_PROOF_META_PREFIX,
+				`${PRE_AUTHOR_PROOF_META_PREFIX}\uffff`,
+			)) {
+				const rest = key.slice(PRE_AUTHOR_PROOF_META_PREFIX.length);
+				const sep = rest.indexOf(":");
+				if (sep <= 0) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				const monitorId = rest.slice(0, sep);
+				const eventId = rest.slice(sep + 1);
+				const binding = eventId ? this.#database.monitors.preAuthorMonitorBinding(monitorId) : undefined;
+				if (!binding) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				const parsedProof = readPreAuthorEventProof(this.#database.core, monitorId, eventId);
+				if (
+					!parsedProof ||
+					readPreAuthorState(this.#database.core, monitorId).epoch !== parsedProof.epoch ||
+					parsedProof.eventType !== binding.eventType ||
+					parsedProof.configFingerprint !== binding.configFingerprint
+				) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				const event = this.#database.monitors.eventGet(eventId);
+				if (!event || event.monitor_id !== monitorId || event.event_type !== binding.eventType) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				if (event.stage === "delivered" || event.stage === "authored_no_delivery") {
+					settledProofs.push({
+						monitorId,
+						eventId,
+						eventType: event.event_type,
+						currentEventType: binding.eventType,
+						configFingerprint: binding.configFingerprint,
+						sequence: parsedProof.sequence,
+						settledAt: event.updated_at || nowIso,
+					});
+					continue;
+				}
+				const isOpen =
+					event.stage === "admitted" ||
+					event.stage === "batched" ||
+					event.stage === "dispatched" ||
+					event.stage === "authored" ||
+					event.stage === "failed";
+				const provenanceInvalid =
+					(parsedProof.dispatchedConfigFingerprint !== undefined &&
+						parsedProof.dispatchedConfigFingerprint !== binding.configFingerprint) ||
+					(parsedProof.authoredConfigFingerprint !== undefined &&
+						parsedProof.authoredConfigFingerprint !== binding.configFingerprint) ||
+					(event.stage === "dispatched" && parsedProof.dispatchedConfigFingerprint !== binding.configFingerprint) ||
+					(event.stage === "authored" &&
+						(parsedProof.dispatchedConfigFingerprint !== binding.configFingerprint ||
+							parsedProof.authoredConfigFingerprint !== binding.configFingerprint));
+				if (!isOpen || provenanceInvalid) {
+					this.#database.core.metaDelete(key);
+				}
+			}
+			settledProofs.sort((left, right) => left.sequence - right.sequence);
+			for (const item of settledProofs) {
+				recordPreAuthorSettlement(
+					this.#database.core,
+					item.monitorId,
+					item.eventId,
+					item.eventType,
+					item.currentEventType,
+					item.configFingerprint,
+					item.settledAt,
+					{ requireAuthoredProvenance: true },
+				);
+			}
+		});
+	}
+
+	evaluateScriptPreAuthor(
+		monitorId: string,
+		stdout: string,
+		complete: boolean,
+		detail: ScriptRunDetail,
+		nowIso: string,
+		expectedEventType?: string,
+	): PreAuthorEvaluation {
+		return this.#database.transaction(() => {
+			const binding = this.#database.monitors.preAuthorMonitorBinding(monitorId);
+			if (!binding) throw new Error(`monitor ${monitorId} does not have preAuthorCheck json-v1 enabled`);
+			if (expectedEventType !== undefined && binding.eventType !== expectedEventType)
+				throw new Error(`stale pre-author eventType ${expectedEventType} for monitor ${monitorId}`);
+			const prior = readPreAuthorState(this.#database.core, monitorId);
+			const hasUnresolvedBacklog =
+				this.#database.monitors.hasOpenEvents(monitorId) || this.#database.monitors.hasUnresolvedCoverageGap(monitorId);
+			const evaluation = evaluateScriptPreAuthorCheck(
+				monitorId,
+				binding.eventType,
+				binding.configFingerprint,
+				stdout,
+				complete,
+				detail,
+				prior,
+				hasUnresolvedBacklog,
+				nowIso,
+			);
+			if (evaluation.nextState.epoch !== prior.epoch) clearPreAuthorEventProofs(this.#database.core, monitorId);
+			savePreAuthorState(this.#database.core, monitorId, evaluation.nextState);
+			return evaluation;
+		});
 	}
 
 	recordCoverageObligation(monitorId: string, obligation: MonitorCoverageObligation): string {
@@ -1023,6 +1199,8 @@ export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoi
 	if (spec.overlap !== undefined && !OVERLAP_POLICIES.has(spec.overlap))
 		throw new Error('monitor overlap must be "queue" or "skip"');
 	validateTrigger(spec.trigger);
+	if (spec.continuousCoverage && spec.trigger.kind === "script" && spec.trigger.preAuthorCheck !== undefined)
+		throw new Error("monitor trigger.preAuthorCheck cannot be combined with continuousCoverage");
 	if (options.checkCoverageCheckpoints !== false) validateCoverageCheckpoints(spec);
 	if (spec.channelTarget !== undefined && spec.channelTarget !== null) {
 		validateOriginRef(spec.channelTarget.origin);
@@ -1193,6 +1371,8 @@ function validateCoverageCheckpoints(spec: MonitorSpec): void {
 }
 function validateTrigger(trigger: TriggerSpec): void {
 	if (!trigger || typeof trigger !== "object") throw new Error("monitor trigger is required");
+	if (trigger.kind !== "script" && (trigger as { preAuthorCheck?: unknown }).preAuthorCheck !== undefined)
+		throw new Error("monitor trigger.preAuthorCheck is only supported on script triggers");
 	if (trigger.kind === "cron" && typeof trigger.schedule === "string") {
 		if (trigger.timezone !== undefined) {
 			if (typeof trigger.timezone !== "string" || !trigger.timezone.trim())
@@ -1214,8 +1394,11 @@ function validateTrigger(trigger: TriggerSpec): void {
 		trigger.command.every((arg) => typeof arg === "string") &&
 		Number.isFinite(trigger.intervalMs) &&
 		trigger.intervalMs > 0
-	)
+	) {
+		if (trigger.preAuthorCheck !== undefined && trigger.preAuthorCheck !== "json-v1")
+			throw new Error('monitor trigger.preAuthorCheck must be "json-v1"');
 		return;
+	}
 	throw new Error("invalid monitor trigger");
 }
 

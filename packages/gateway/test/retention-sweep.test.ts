@@ -102,7 +102,7 @@ test("retention drops settled monitor events with their outputs and failures, ke
 					payloadJson: "{}",
 					firedAt: OLD,
 				});
-				database.monitors.authoredOutputCreate(tx, id, "x");
+				database.monitors.authoredOutputCreate(tx, id, "x", true);
 				database.monitors.failureRecord(tx, id, "c", "d");
 			}
 		});
@@ -388,8 +388,8 @@ test("authored-note digest returns newest notes that actually have output", asyn
 		] as const)
 			seedEvent(database, id, "delivered", null, at);
 		database.transaction((tx) => {
-			database.monitors.authoredOutputCreate(tx, "n1", "first");
-			database.monitors.authoredOutputCreate(tx, "n3", "third");
+			database.monitors.authoredOutputCreate(tx, "n1", "first", true);
+			database.monitors.authoredOutputCreate(tx, "n3", "third", true);
 		});
 		expect(database.monitors.recentAuthoredNotes("m1", 5).map((r) => r.note)).toEqual(["third", "first"]);
 		expect(database.monitors.recentAuthoredNotes("m1", 1).map((r) => r.note)).toEqual(["third"]);
@@ -401,8 +401,8 @@ test("authored-note digest never returns contract_unmet echoes (#369)", async ()
 		seedEvent(database, "real", "delivered", null, "2026-10-01T00:00:01.000Z");
 		seedEvent(database, "echo", "contract_unmet", null, "2026-10-01T00:00:02.000Z");
 		database.transaction((tx) => {
-			database.monitors.authoredOutputCreate(tx, "real", "published r-1");
-			database.monitors.authoredOutputCreate(tx, "echo", "Publish the draft.");
+			database.monitors.authoredOutputCreate(tx, "real", "published r-1", true);
+			database.monitors.authoredOutputCreate(tx, "echo", "Publish the draft.", true);
 		});
 		expect(database.monitors.recentAuthoredNotes("m1", 5).map((r) => r.note)).toEqual(["published r-1"]);
 	});

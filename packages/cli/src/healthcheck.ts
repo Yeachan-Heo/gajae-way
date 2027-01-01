@@ -49,9 +49,16 @@ export type HealthcheckDecision =
 	| {
 			readonly action: "suppress_invalid_state";
 			readonly reason: string;
+	  }
+	| {
+			readonly action: "inconclusive";
+			readonly reason: string;
 	  };
 
-export type HealthcheckPolicyDecision = Exclude<HealthcheckDecision, { action: "suppress_invalid_state" }>;
+export type HealthcheckPolicyDecision = Exclude<
+	HealthcheckDecision,
+	{ action: "suppress_invalid_state" } | { action: "inconclusive" }
+>;
 
 export function defaultHealthcheckStatePath(env: NodeJS.ProcessEnv = process.env): string {
 	const stateHome = env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state");
@@ -250,9 +257,14 @@ export function decideHealthcheck(
 	};
 }
 
+export type HealthcheckProbeResult =
+	| { readonly outcome: "healthy" }
+	| { readonly outcome: "failed" }
+	| { readonly outcome: "inconclusive"; readonly reason: string };
+
 export interface RunHealthcheckOptions {
 	readonly statePath: string;
-	readonly probe: () => Promise<boolean>;
+	readonly probe: () => Promise<HealthcheckProbeResult>;
 	readonly restart: () => Promise<void> | void;
 	readonly timeoutMs?: number;
 	readonly now?: () => number;
@@ -310,12 +322,19 @@ async function runHealthcheckUnlocked(options: RunHealthcheckOptions): Promise<R
 		return { decision, restarted: false, message };
 	}
 	const previous = loaded.state;
-	let ok = false;
+	let probe: HealthcheckProbeResult;
 	try {
-		ok = await options.probe();
+		probe = await options.probe();
 	} catch {
-		ok = false;
+		probe = { outcome: "failed" };
 	}
+	if (probe.outcome === "inconclusive") {
+		const decision: HealthcheckDecision = { action: "inconclusive", reason: probe.reason };
+		const message = `${options.dryRun ? "dry-run: " : ""}healthcheck inconclusive: ${probe.reason}; leaving persisted healthcheck state unchanged`;
+		log(message);
+		return { decision, restarted: false, message };
+	}
+	const ok = probe.outcome === "healthy";
 	const nowMs = now();
 	const monotonic = (options.monotonicNow ?? (() => uptime() * 1000))();
 	const decision = decideHealthcheck(previous, ok, nowMs, Number.isFinite(monotonic) ? monotonic : null);

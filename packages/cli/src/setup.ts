@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants, readFileSync } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -16,8 +16,10 @@ import {
 	resolveGjcProfileForCliEngine,
 	verifyCliEngineExecutable,
 } from "@gajae-gateway/protocol";
+import { giveAvatars } from "./avatar";
 import { type BrowserOpener, openBrowserUrl } from "./browser";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
+import { assertTrustedProjectEnvironment } from "./project-dotenv";
 import { buildSlackAppManifest, generateSlackManifestUrl, printSlackSetupGuide } from "./slack-setup";
 
 /**
@@ -295,11 +297,13 @@ export interface ValidatedIdentity {
 	readonly ownerId?: string;
 	/** Every owner id the platform resolved for the application (#862). */
 	readonly ownerIds?: readonly string[];
+	/** Whether the bot has a profile picture; absent when the platform did not say. */
+	readonly hasPicture?: boolean;
 	/** Application ID (Discord only). */
 	readonly appId?: string;
 }
 
-async function requestJson(
+export async function requestJson(
 	fetcher: FetchLike,
 	platform: string,
 	url: string,
@@ -378,6 +382,7 @@ export async function validateDiscord(
 		platform: "discord",
 		summary: `bot named ${String(me.body.username ?? "?")} (${String(me.body.id ?? "?")}) of application ${appId}`,
 		appId,
+		...(me.body.avatar === undefined ? {} : { hasPicture: me.body.avatar !== null }),
 		...(ownerId ? { ownerId } : {}),
 		...(ownerIds.length > 0 ? { ownerIds } : {}),
 	};
@@ -459,7 +464,7 @@ export async function validateAll(tokens: SetupTokens, fetcher: FetchLike): Prom
 }
 
 /** Atomic 0600 write: a temp file created 0600, then renamed over the target. */
-export async function writePrivateFile(path: string, contents: string): Promise<void> {
+export async function writePrivateFile(path: string, contents: string | Uint8Array): Promise<void> {
 	const temporary = `${path}.${randomUUID()}.tmp`;
 	try {
 		await writeFile(temporary, contents, { flag: "wx", mode: 0o600 });
@@ -504,46 +509,6 @@ async function cliExecutableFile(path: string): Promise<string | undefined> {
 		return path;
 	} catch {
 		return undefined;
-	}
-}
-
-const SETUP_PROJECT_ENV_FILES = [
-	".env",
-	".env.local",
-	".env.development",
-	".env.production",
-	".env.test",
-	".env.development.local",
-	".env.production.local",
-	".env.test.local",
-];
-/**
- * Fail closed when a project dotenv could feed the executable selector, before
- * setup consults the engine's executable variable or PATH or probes any candidate. Mirrors the
- * runtime resolution guard so setup never executes a project-selected binary.
- */
-function assertTrustedCliSetupEnvironment(executableEnv: string, env: NodeJS.ProcessEnv): void {
-	const selectorEnv = new Set([executableEnv, "HOME", "USERPROFILE", "PATH"]);
-	const roots = new Set<string>([process.cwd()]);
-	if (env.PWD) roots.add(env.PWD);
-	for (const root of roots) {
-		for (const file of SETUP_PROJECT_ENV_FILES) {
-			let text: string;
-			try {
-				text = readFileSync(join(root, file), "utf8");
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-				throw error;
-			}
-			for (const match of text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)) {
-				const name = match[1];
-				if (name === undefined) continue;
-				const key = process.platform === "win32" ? name.toUpperCase() : name;
-				if (selectorEnv.has(key) && env[key] !== undefined) {
-					throw new Error(`Cannot trust project-declared ${key}; launch from a clean service directory`);
-				}
-			}
-		}
 	}
 }
 
@@ -662,7 +627,7 @@ async function resolveCliSetupExecutable(
 ): Promise<CliSetupExecutableResolution> {
 	const { binary, executableEnv, productName, minVersion } = CLI_ENGINE_SPECS[engine];
 	try {
-		assertTrustedCliSetupEnvironment(executableEnv, env);
+		assertTrustedProjectEnvironment([executableEnv, "HOME", "USERPROFILE", "PATH"], env);
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
 		return { error: `cannot configure engine "${engine}": ${detail}` };
@@ -1073,7 +1038,10 @@ async function defaultBrokerAgentRunner(command: readonly string[]): Promise<Bro
 async function setupBinDir(options: RunSetupOptions): Promise<string> {
 	if (options.binDir !== undefined) return options.binDir;
 	const env = options.env ?? process.env;
-	if (env.GAJAEWAY_BIN_DIR) return env.GAJAEWAY_BIN_DIR;
+	if (env.GAJAEWAY_BIN_DIR) {
+		assertTrustedProjectEnvironment(["GAJAEWAY_BIN_DIR"], env);
+		return env.GAJAEWAY_BIN_DIR;
+	}
 	const executable = await realpath(process.execPath).catch(() => undefined);
 	if (executable !== undefined && basename(executable).startsWith("gajaeway")) return dirname(executable);
 	throw new SetupError("setup --broker-agent requires the installed gajaeway binary or an explicit bin directory");
@@ -1177,6 +1145,13 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			log(
 				"warning: no owner id configured; the gateway declines every DM until config.json mentionAllowlist names you (rerun setup with --owner ID)",
 			);
+		await giveAvatars({
+			home: options.home,
+			tokens,
+			identities,
+			fetch: options.fetch ?? ((input, init) => fetch(input, init)),
+			log,
+		});
 		log(`enabled adapters: ${(await enabledAdapters(options.home)).join(",")}`);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);

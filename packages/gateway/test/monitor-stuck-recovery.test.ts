@@ -70,7 +70,7 @@ async function harness(
 		respond:
 			options.respond ??
 			(async (_sessionId, prompt) =>
-				JSON.stringify(eventIdsFromPrompt(prompt).map((eventId) => ({ eventId, note: "recovered" })))),
+				JSON.stringify(eventIdsFromPrompt(prompt).map((eventId) => ({ eventId, note: "recovered", deliver: true })))),
 	});
 	const emitted: Array<{ eventId: string; stage: string }> = [];
 	const propagator = new MonitorPropagator({
@@ -178,7 +178,7 @@ test("overlap skip does not supersede a failed predecessor with a live dispatch 
 test("overlap skip preserves a failed predecessor that already has authored output", async () => {
 	const { db, monitor } = await harness();
 	const predecessor = seedEvent(db, monitor.monitorId, "failed");
-	db.transaction((tx) => db.monitors.authoredOutputCreate(tx, predecessor, "recoverable note"));
+	db.transaction((tx) => db.monitors.authoredOutputCreate(tx, predecessor, "recoverable note", true));
 	let skippedBy: string | undefined;
 	db.transaction((tx) => {
 		skippedBy = db.monitors.eventCreate(tx, {
@@ -211,7 +211,7 @@ test("stale reaping measures updated_at and skips saved turns, live leases, and 
 	db.core.metaSet(`monitor_authoring_turn:${pointerBearing}`, pointer);
 	db.transaction((tx) => {
 		db.monitors.eventAcquireLease(tx, leased, "test", "live-lease", 60 * 60_000, now);
-		db.monitors.authoredOutputCreate(tx, authored, "already authored");
+		db.monitors.authoredOutputCreate(tx, authored, "already authored", true);
 	});
 	const oldUpdatedAt = new Date(now - MONITOR_EVENT_MAX_OPEN_AGE_MS - 1).toISOString();
 	const raw = new Database(databasePath);
@@ -244,7 +244,7 @@ test("a reentrant reconcile still reaps stale rows before the guard", async () =
 		respond: async (_sessionId, prompt) => {
 			markStarted();
 			await parked;
-			return JSON.stringify(eventIdsFromPrompt(prompt).map((eventId) => ({ eventId, note: "done" })));
+			return JSON.stringify(eventIdsFromPrompt(prompt).map((eventId) => ({ eventId, note: "done", deliver: true })));
 		},
 	});
 	seedEvent(db, monitor.monitorId, "admitted");
@@ -293,7 +293,7 @@ test("settle and retry preserve authoring pointers, and settle refuses a live le
 	expect(db.core.metaGet(`monitor_authoring_turn:${retryable}`)).toBe(retryPointer);
 
 	const authored = seedEvent(db, monitor.monitorId, "failed");
-	db.transaction((tx) => db.monitors.authoredOutputCreate(tx, authored, "already authored"));
+	db.transaction((tx) => db.monitors.authoredOutputCreate(tx, authored, "already authored", true));
 	expect(propagator.settle(authored)).toEqual({ eventId: authored, done: false, reason: "already_authored" });
 	expect(stageOf(db, authored)).toBe("failed");
 });

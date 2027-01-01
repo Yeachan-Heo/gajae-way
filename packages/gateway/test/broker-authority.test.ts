@@ -340,7 +340,7 @@ describe("durable single broker authority", () => {
 			"quarantined",
 		);
 		expect(() =>
-			database.transaction((tx) => database.monitors.authorFenced(tx, "monitor-old", "", "new text")),
+			database.transaction((tx) => database.monitors.authorFenced(tx, "monitor-old", "", "new text", true)),
 		).toThrow("quarantined");
 		expect(database.transaction((tx) => database.monitors.eventSettle(tx, "monitor-old", "delivered"))).toBe(false);
 		expect(

@@ -13,9 +13,17 @@
  * bounded payload rendering. The server owns the durable enqueue and delivery.
  */
 import { createHash } from "node:crypto";
-import { isChatPlatform, type OriginRef, OriginRefError, originKey, parseOriginKey } from "@gajae-gateway/protocol";
+import {
+	isChatPlatform,
+	markdownCodeRanges,
+	type OriginRef,
+	OriginRefError,
+	originKey,
+	parseOriginKey,
+} from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
 import { MONITOR_DIGEST_MAX_LENGTH } from "../monitors/compaction";
+import { visibleWorkOutput } from "../work-output";
 import type { LocalizationResolver } from "./localization";
 
 /** Hops a handoff chain may take: A -> B -> C, never a third hop. */
@@ -152,7 +160,10 @@ interface ParsedRoutingReply {
 function parseRoutingReply(text: string): ParsedRoutingReply | undefined {
 	const tokens = routeTokens(text);
 	if (tokens.length === 0) return undefined;
-	const breaks = [...text.matchAll(PART_BREAK)].map((match) => match.index);
+	const code = markdownCodeRanges(text);
+	const breaks = [...text.matchAll(PART_BREAK)]
+		.map((match) => match.index + match[0].indexOf("[BREAK]"))
+		.filter((at) => !code.some(([start, end]) => at >= start && at < end));
 	const notes = new Map<string, string[]>();
 	const parts: Array<{ local: string } | { post: string }> = [];
 	// Text on both sides of a removed block joins as it would read without it:
@@ -189,9 +200,18 @@ function parseRoutingReply(text: string): ParsedRoutingReply | undefined {
 		const body = text.slice(token.end, end).trim();
 		const target = token.target as string;
 		if (token.kind === "handoff") {
-			const existing = notes.get(target);
-			if (!existing) notes.set(target, body ? [body] : []);
-			else if (body) existing.push(body);
+			if (body.length === 0) {
+				if (!notes.has(target)) notes.set(target, []);
+			} else {
+				// Filter each block before same-target notes merge so one silent block
+				// never hides or leaks into another block's visible note.
+				const visible = visibleWorkOutput(body);
+				if (visible !== undefined) {
+					const existing = notes.get(target);
+					if (!existing) notes.set(target, [visible]);
+					else existing.push(visible);
+				}
+			}
 		} else if (body) parts.push({ post: `[POST:${target}] ${body}` });
 		if (closed) {
 			cursor = (next as RouteToken).end;

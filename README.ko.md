@@ -22,78 +22,65 @@
 
 ---
 
-## 60초 빠른 시작
+## 90초 빠른 시작
 
-### 1. 단독 실행 바이너리 다운로드 (Bun · Docker 불필요)
-
-[최신 릴리즈](https://github.com/Yeachan-Heo/gajae-way/releases/latest)에서 OS에 맞는 아카이브(`darwin-arm64`, `linux-x64`, `linux-arm64`)를 바로 받습니다:
+딱 두 줄이면 끝납니다 — Bun · Docker · Redis · Postgres 불필요 (macOS Apple Silicon, Linux x64/arm64):
 
 ```sh
-# macOS (Apple Silicon) — Linux에서는 darwin-arm64 대신 linux-x64 또는 linux-arm64 사용
-mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
-curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+# 1. 6개 단독 실행 바이너리를 ~/.local/bin에 한 번에 설치
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
+
+# 2. Slack 1클릭 App Manifest 연결 + 레포 자동 스캔(spawn) + 브로커·데몬·어댑터 원샷 기동
+$HOME/.local/bin/gajaeway up --engine agy --open
 ```
+
+Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면, 설정이 아직 없는 홈에서 `$HOME/.local/bin/gajaeway up --engine agy --open`이 Slack **1클릭 App Manifest** 페이지를 열고, 로컬 레포를 스캔해 `SOUL.md` · `USER.md` · `AGENTS.md`를 생성한 뒤 브로커·게이트웨이·어댑터를 백그라운드로 띄우고 헬스체크까지 마칩니다.
+
+> **이미 설정이 있는 경우:** `gajaeway up`의 설정 플래그(`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`)는 `$GAJAEWAY_HOME/config.json`이 없을 때만 setup으로 전달되며, 설정이 이미 있으면 무시됩니다. 설정을 바꾸려면 먼저 `gajaeway setup --engine agy --open`을 실행한 뒤 `gajaeway up`으로 스택을 시작하거나 재조정하세요.
 
 <details>
-<summary>또는 소스에서 직접 빌드 (Bun ≥ 1.4.0 필요)</summary>
+<summary>기타 설치 및 실행 옵션 (수동 다운로드 · 호스티드 OAuth 릴레이 · GJC 런타임 · 소스 빌드 · 3터미널 디버그)</summary>
 
-```sh
-git clone https://github.com/Yeachan-Heo/gajae-way.git
-cd gajae-way
-bun install
-bun run build   # dist/ 아래 6개 단독 실행 바이너리 생성
-```
+- **릴리즈 아카이브 수동 다운로드:**
+  ```sh
+  mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
+  curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+  ```
+- **호스티드 릴레이 포털 없는 OAuth 연결:**
+  ```sh
+  gajaeway connect slack --engine agy --relay-url https://<your-relay>
+  gajaeway up
+  ```
+- **GJC 런타임 (`gjc`):** 인증된 `~/.gjc/agent` 프로필과 소스 체크아웃(`Bun >= 1.4.0`) 필요:
+  ```sh
+  git clone https://github.com/Yeachan-Heo/gajae-way.git && cd gajae-way
+  bun install && bun run build
+  export GAJAEWAY_HOME="$HOME/.gajaeway"
+  bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
+  ./dist/gajaeway setup && ./dist/gajaeway setup --broker-agent && ./dist/gajaeway up
+  ```
+- **상시 OS 서비스 등록 (`launchd` / `systemd`):**
+  ```sh
+  gajaeway services install --bin-dir "$HOME/.local/bin"
+  ```
+- **수동 3터미널 실행 (디버깅):**
+  ```sh
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway broker
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway daemon
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-slack   # 또는 gajaeway-discord / gajaeway-telegram
+  ```
 
 </details>
 
-### 2. Slack 원클릭 연결 & 백엔드 선택
+> **참고:** 기본 `dmPolicy`는 `allowlist`이므로 설정 시 본인 사용자 ID를 넣어야 DM이 허용됩니다. 상태 확인은 `gajaeway status`, 로컬 테스트는 `gajaeway chat`, 스택 종료는 `gajaeway down`입니다. Discord(**Message Content Intent**) 및 Telegram 설정은 [배포 가이드](docs/deployment.md)를 참고하세요.
 
-**선택 A — Antigravity CLI (`agy` ≥ 1.6.0, 권장):**  
-`agy` 설치 및 로그인(`agy models`)이 되어 있다면 아래 한 줄로 Slack **1클릭 App Manifest** 페이지를 열고 `$GAJAEWAY_HOME/config.json`에 `"engine": "agy"`까지 자동 설정합니다:
+> **스택 종료:** `gajaeway down`은 신호를 보내기 전에 검증된 각 PID를 Linux `pidfd`에 바인딩하므로 재사용된 PID에는 신호를 보내지 않습니다. `pidfd`가 없는 플랫폼(예: macOS)에서는 `down`이 아무것도 중지하지 않고 fail closed로 중단하므로, 설치된 `launchd`/서비스 관리자로 중지하거나 브로커·데몬·어댑터를 수동으로 종료하세요. `up-pids.json` 원장이 없는 살아있는 게이트웨이는 중지된 것으로 조용히 처리하지 않고 관리 외 스택으로 보고됩니다.
 
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-./gajaeway setup --engine agy --open
-# 또는 호스티드 릴레이를 통한 포털 없는 OAuth 원클릭 로그인:
-# ./gajaeway connect slack --engine agy --relay-url https://<your-relay>
-./gajaeway-gateway config check
-```
+<p align="center">
+  <img src="assets/mascot-colors.png" alt="열 가지 색의 gajae-way 가재" width="760">
+</p>
 
-<details>
-<summary>선택 B — GJC 런타임 (<code>gjc</code>)</summary>
-
-`~/.gjc/agent`에 인증된 GJC 프로필과 소스 체크아웃이 필요합니다([`packages/gateway/package.json`](packages/gateway/package.json)에 고정된 GJC 설치):
-
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
-./dist/gajaeway setup
-./dist/gajaeway setup --broker-agent
-./dist/gajaeway-gateway config check
-```
-
-</details>
-
-> **참고:** 기본 `dmPolicy`는 `allowlist`이므로 설정 시 본인 사용자 ID를 넣어야 DM이 허용됩니다. 그룹 채널은 멘션/답장에 반응합니다. Discord(**Message Content Intent**) 및 Telegram 설정은 [배포 가이드](docs/deployment.md)를 참고하세요.
-
-### 3. 팀원 실행
-
-가벼운 바이너리 3개를 실행합니다(상시 서비스 등록은 `./gajaeway services install --bin-dir "$PWD"`):
-
-```sh
-# 터미널 1: 런타임 브로커 (agy server 또는 gjc broker 호스팅)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway broker
-
-# 터미널 2: 게이트웨이 데몬
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway daemon
-
-# 터미널 3: 메신저 어댑터 (slack / discord / telegram 중 선택 또는 병행)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-slack
-
-# 상태 확인 및 로컬 터미널 테스트
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway status
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway chat
-```
+<p align="center"><sub><strong>당신의 가재는 무슨 색일까요?</strong> 설정할 때 열 가지 색 중 하나가 새 팀원의 프로필 사진으로 무작위로 정해집니다. Discord · Telegram은 자동으로 적용되고, Slack은 업로드할 곳을 안내합니다.</sub></p>
 
 ---
 
@@ -195,7 +182,7 @@ Slack / Discord / Telegram  (팀 채널 · 스레드 · DM — 전용 UI 제로)
 ./dist/gajaeway spawn --scan-dir ~/code --name 가재
 ```
 
-`.env`나 비밀 파일은 읽지 않으며 `core.fsmonitor` 같은 저장소 로컬 Git 설정도 실행하지 않습니다. Git 검사는 시간과 출력이 제한된 읽기 전용 명령으로 수행하고, 타임아웃 시 자식 프로세스 그룹 전체를 종료합니다. 워크스페이스는 심볼릭 링크일 수 있으며(예: 배포에서 `workspace`를 다른 체크아웃으로 연결), `spawn`은 링크를 통해 파일을 쓰되 대상의 권한은 chmod하지 않고 끊어진 링크는 명확한 `SetupError`로 실패합니다. 제한된 탐색 후 최대 12개 저장소를 최근 커밋 순으로 선택하며, 잘린 경우 출력과 `--json` 결과에 표시합니다. 저장소 이름·경로·브랜치·GitHub 슬러그는 메모리 프로필, `--json`, `spawn-plan.json`에 정확한 값 그대로 유지되며(JSON 직렬화만 사용), 커밋 제목은 포함하지 않습니다. 신뢰되는 페르소나 Markdown(`SOUL.md`, `USER.md`, `AGENTS.md`)에는 정확한 값이 보수적 검증기(ASCII 영문자·숫자와 `. _ / - @ +`, 길이 제한)를 통과할 때만 스캔 데이터(지시 아님) 섹션의 코드 스팬으로 포함되며, 실패한 값은 변형하지 않고, 안전하게 포함할 수 없어 생략했다는 안내와 현재 스캔 값은 `gajaeway spawn --dry-run --json`으로 볼 수 있다는 안내로 대체됩니다. `spawn-plan.json`은 항상 최신 스캔을 담으며 페르소나 프리앰블에 자동 로드되지 않습니다. 사람용 터미널 출력은 제어 문자를 이스케이프합니다. 소유자 이름·이메일은 저장소 로컬 설정이 아닌 전역 Git 설정에서만 읽어 검증하고, 스캔 데이터 라벨이 붙은 필드에만 쓰며 지시문 본문에는 중립적인 '소유자'를 사용합니다. `O'Brien`, 공백, 하이픈, 한글 같은 일반 이름은 허용하고 유효하지 않은 값은 기존처럼 대체합니다. 허용된 소유자 이름에 지시문처럼 읽히는 단어가 남을 수는 있지만 스캔 데이터 라벨이 붙은 필드에만 표시되고 지시문 본문에는 사용하지 않습니다. `--name`은 변형하지 않고 `SetupError`로 검증합니다. 기존 페르소나 항목은 종류를 막론하고(빈 파일, 심볼릭 링크, 끊어진 링크, 디렉터리, FIFO 포함) `--force` 없이 열지 않고 보존됩니다; 비강제 쓰기는 새 경로를 배타적 생성(`open(..., "wx")`)으로 직접 시드하므로 동시에 나타난 대상도 보존되며 두 동시 실행은 온전한 승자 하나를 남기고 임시 파일을 남기지 않습니다. `--force`는 파일 항목을 `rename()`으로 원자적으로 교체하며 심볼릭 링크 대상에 쓰지 않고, 디렉터리 대상은 수정하지 않고 명확한 `SetupError`로 거부합니다. `spawn-plan.json`은 항상 같은 방식으로 원자적으로 교체됩니다(심볼릭 링크 항목은 따라가지 않고 항목 자체를 교체하며, FIFO는 열지 않고 교체하고, 디렉터리 대상은 명확한 `SetupError`로 실패합니다). `spawn`은 자신이 생성한 디렉터리에만 `0700`을 적용하며 심볼릭 링크된 워크스페이스나 홈을 통해 chmod하지 않습니다; 끊어진 워크스페이스 심볼릭 링크는 명확한 `SetupError`로 실패합니다. 추천 모니터는 설치된 것이 아니라 제안이며, 각 항목의 `spec`은 `gajaeway monitors add --json '<spec>'`(로컬 운영자 CLI)에 바로 전달할 수 있는 유효한 `MonitorSpec`입니다. `backlog.watch` 제안은 `canonicalRepository`로 정확한 저장소를 바인딩하고, 저장소 경로와 문제 없을 때 `[SILENT]`로 침묵하라는 구체적인 `instruction`을 포함하며, 같은 이름의 저장소가 있어도 중복되지 않는 결정적 이름을 사용합니다. 경로를 안전하게 포함할 수 없는 저장소는 제안을 건너뛰고 그 사실을 보고합니다. `memory-canonicalize`와 `memory-audit`은 게이트웨이의 내장 유지보수 지침을 사용합니다.
+`.env`나 비밀 파일은 읽지 않으며 `core.fsmonitor` 같은 저장소 로컬 Git 설정도 실행하지 않습니다. Git 검사는 시간과 출력이 제한된 읽기 전용 명령으로 수행하고, 타임아웃 시 자식 프로세스 그룹 전체를 종료합니다. 워크스페이스는 심볼릭 링크일 수 있으며(예: 배포에서 `workspace`를 다른 체크아웃으로 연결), `spawn`은 링크를 통해 파일을 쓰되 대상의 권한은 chmod하지 않고 끊어진 링크는 명확한 `SetupError`로 실패합니다. 제한된 탐색 후 최대 12개 저장소를 최근 커밋 순으로 선택하며, 잘린 경우 출력과 `--json` 결과에 표시합니다. 저장소 이름·경로·브랜치·GitHub 슬러그는 메모리 프로필, `--json`, `spawn-plan.json`에 정확한 값 그대로 유지되며(JSON 직렬화만 사용), 커밋 제목은 포함하지 않습니다. 신뢰되는 페르소나 Markdown(`SOUL.md`, `USER.md`, `AGENTS.md`)에는 정확한 값이 보수적 검증기(ASCII 영문자·숫자와 `. _ / - @ +`, 길이 제한)를 통과할 때만 스캔 데이터(지시 아님) 섹션의 코드 스팬으로 포함되며, 실패한 값은 변형하지 않고, 안전하게 포함할 수 없어 생략했다는 안내와 현재 스캔 값은 `gajaeway spawn --dry-run --json`으로 볼 수 있다는 안내로 대체됩니다. `spawn-plan.json`은 항상 최신 스캔을 담으며 페르소나 프리앰블에 자동 로드되지 않습니다. 사람용 터미널 출력은 제어 문자를 이스케이프합니다. 소유자 이름·이메일은 저장소 로컬 설정이 아닌 전역 Git 설정에서만 읽어 검증하고, 스캔 데이터 라벨이 붙은 필드에만 쓰며 지시문 본문에는 중립적인 '소유자'를 사용합니다. `O'Brien`, 공백, 하이픈, 한글 같은 일반 이름은 허용하고 유효하지 않은 값은 기존처럼 대체합니다. 허용된 소유자 이름에 지시문처럼 읽히는 단어가 남을 수는 있지만 스캔 데이터 라벨이 붙은 필드에만 표시되고 지시문 본문에는 사용하지 않습니다. `--name`은 변형하지 않고 `SetupError`로 검증합니다. 기존 페르소나 항목은 종류를 막론하고(빈 파일, 심볼릭 링크, 끊어진 링크, 디렉터리, FIFO 포함) `--force` 없이 열지 않고 보존됩니다; 비강제 쓰기는 같은 디렉터리의 임시 파일에 내용을 쓰고 권한을 설정한 뒤 덮어쓰기 없는 하드 링크로 원자적으로 게시하므로 최종 경로가 불완전한 내용으로 존재하는 일이 없고, 동시에 나타난 대상도 보존되며 두 동시 실행은 온전한 승자 하나를 남기고 임시 파일을 남기지 않습니다. 파일 시스템이 하드 링크를 지원하지 않으면(`EPERM`, `ENOTSUP`, `EOPNOTSUPP`) 비원자적 쓰기로 대체하지 않고 명확한 `SetupError`로 실패합니다. `--force`는 파일 항목을 `rename()`으로 원자적으로 교체하며 심볼릭 링크 대상에 쓰지 않고, 디렉터리 대상은 수정하지 않고 명확한 `SetupError`로 거부합니다. `spawn-plan.json`은 항상 같은 방식으로 원자적으로 교체됩니다(심볼릭 링크 항목은 따라가지 않고 항목 자체를 교체하며, FIFO는 열지 않고 교체하고, 디렉터리 대상은 명확한 `SetupError`로 실패합니다). `spawn`은 자신이 생성한 디렉터리에만 `0700`을 적용하며 심볼릭 링크된 워크스페이스나 홈을 통해 chmod하지 않습니다; 끊어진 워크스페이스 심볼릭 링크는 명확한 `SetupError`로 실패합니다. 추천 모니터는 설치된 것이 아니라 제안이며, 각 항목의 `spec`은 `gajaeway monitors add --json '<spec>'`(로컬 운영자 CLI)에 바로 전달할 수 있는 유효한 `MonitorSpec`입니다. `backlog.watch` 제안은 `canonicalRepository`로 정확한 저장소를 바인딩하고, 저장소 경로와 문제 없을 때 `[SILENT]`로 침묵하라는 구체적인 `instruction`을 포함하며, 같은 이름의 저장소가 있어도 중복되지 않는 결정적 이름을 사용합니다. 경로를 안전하게 포함할 수 없는 저장소는 제안을 건너뛰고 그 사실을 보고합니다. `memory-canonicalize`와 `memory-audit`은 게이트웨이의 내장 유지보수 지침을 사용합니다.
 
 ---
 
@@ -252,6 +239,10 @@ bun run release:publish   # 빌드 · 패킹 후 npm publish (비-latest 태그�
 [`ci.yml`](.github/workflows/ci.yml)은 `main` 푸시 · PR, `v*` 태그, 일일 실행을 담당합니다. [`dev-ci.yml`](.github/workflows/dev-ci.yml)은 `dev` 푸시 및 피처 PR을 macOS arm64, Linux x64, Linux arm64에서 검증합니다. [`release.yml`](.github/workflows/release.yml)은 `v*.*.*` 태그 푸시(또는 수동 `workflow_dispatch`) 시 3개 플랫폼 검증 후 npm OIDC 신뢰 게시로 4개 패키지를 배포하고, 플랫폼별 6개 바이너리를 빌드해 GitHub 릴리스를 생성합니다.
 
 </details>
+
+## 문의
+
+문의, 협업, 취재: [contact@layofflabs.com](mailto:contact@layofflabs.com)
 
 ## 라이선스
 

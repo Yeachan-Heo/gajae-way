@@ -4,6 +4,8 @@ import { RelayStreamUnwrittenError, type SessionRelayStream } from "./broker";
 import { isSessionGoneCode } from "./gjc-contract";
 import { runtimeErrorOfLine, sanitizeDiagnostic } from "./rebind";
 
+export { deterministicPostMemoryIntentId } from "../delivery/delivery";
+
 /**
  * Relay-owned session transport.
  *
@@ -1503,13 +1505,11 @@ export function deterministicInterimDeliveryId(
 }
 
 /**
- * Identity of the turn's ONE terminal reply slot per part: the inbound trigger
- * and the part index, never the text. A regenerated or reconciled second answer
- * for the same trigger hashes to the same row and is dropped by the ledger.
+ * Re-exported for callers that already import delivery identities from the
+ * tail runner; the pure identity helper lives in delivery-identity.ts so the
+ * outbox can recognize legacy failure rows without importing the orchestrator.
  */
-export function deterministicTerminalDeliveryId(originKey: string, triggerMessageId: string, part: number): string {
-	return `gw-t-${createHash("sha256").update(`${originKey}|${triggerMessageId}|${part}`).digest("hex").slice(0, 32)}`;
-}
+export { deterministicTerminalDeliveryId } from "../delivery-identity";
 
 /**
  * Identity of a terminal part posted to ANOTHER conversation ([POST:]): the
@@ -1564,13 +1564,4 @@ export function deterministicHeldLocalDeliveryId(originKey: string, triggerMessa
  */
 export function deterministicSummonMirrorDeliveryId(originKey: string, targetOriginKey: string): string {
 	return `gw-sm-${createHash("sha256").update(`${originKey}|${targetOriginKey}|summon-mirror`).digest("hex").slice(0, 32)}`;
-}
-
-/**
- * Identity of a cross-post delivery's daily-capture memory intent, committed
- * atomically alongside its outbox row and context. A retry of the same delivery
- * id resolves this same intent and schedules it instead of duplicating it.
- */
-export function deterministicPostMemoryIntentId(deliveryId: string): string {
-	return `post-daily-capture:${deliveryId}`;
 }

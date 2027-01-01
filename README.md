@@ -22,78 +22,65 @@ You hired an intern — you wouldn't build a custom Kanban dashboard just to tal
 
 ---
 
-## 60-Second Quick Start
+## 90-Second Quick Start
 
-### 1. Download the standalone binaries (no Bun or Docker required)
-
-Pick your platform from the [latest release](https://github.com/Yeachan-Heo/gajae-way/releases/latest) (`darwin-arm64`, `linux-x64`, or `linux-arm64`):
+Two commands — no Bun, Docker, Redis, or Postgres required (macOS Apple Silicon, Linux x64/arm64):
 
 ```sh
-# macOS (Apple Silicon) — replace darwin-arm64 with linux-x64 or linux-arm64 on Linux
-mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
-curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+# 1. Install all 6 standalone binaries into ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
+
+# 2. 1-click Slack App Manifest setup + repo auto-scan (`spawn`) + start broker/daemon/adapter
+$HOME/.local/bin/gajaeway up --engine agy --open
 ```
+
+Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). On a fresh home, `$HOME/.local/bin/gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
+
+> **Existing configuration:** `gajaeway up` forwards setup flags (`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`) to setup only when `$GAJAEWAY_HOME/config.json` is missing; with an existing configuration those flags are ignored. To change the configuration, run `gajaeway setup --engine agy --open` first, then `gajaeway up` to start or reconcile the stack.
 
 <details>
-<summary>Or build from source (requires Bun ≥ 1.4.0)</summary>
+<summary>Other install &amp; setup paths (manual tarball, zero-portal OAuth relay, GJC runtime, source build, 3-terminal debug)</summary>
 
-```sh
-git clone https://github.com/Yeachan-Heo/gajae-way.git
-cd gajae-way
-bun install
-bun run build   # emits all 6 standalone binaries into dist/
-```
+- **Manual release tarball:**
+  ```sh
+  mkdir -p ~/gajaeway-bin && cd ~/gajaeway-bin
+  curl -fsSL https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/gajaeway-darwin-arm64.tar.gz | tar -xz
+  ```
+- **Zero-portal OAuth against a hosted relay:**
+  ```sh
+  gajaeway connect slack --engine agy --relay-url https://<your-relay>
+  gajaeway up
+  ```
+- **GJC Runtime (`gjc`):** Requires an authenticated `~/.gjc/agent` profile and source checkout (`Bun >= 1.4.0`):
+  ```sh
+  git clone https://github.com/Yeachan-Heo/gajae-way.git && cd gajae-way
+  bun install && bun run build
+  export GAJAEWAY_HOME="$HOME/.gajaeway"
+  bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
+  ./dist/gajaeway setup && ./dist/gajaeway setup --broker-agent && ./dist/gajaeway up
+  ```
+- **Install persistent OS services (`launchd` / `systemd`):**
+  ```sh
+  gajaeway services install --bin-dir "$HOME/.local/bin"
+  ```
+- **Manual 3-terminal run (debugging):**
+  ```sh
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway broker
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-gateway daemon
+  GAJAEWAY_HOME="$HOME/.gajaeway" gajaeway-slack   # or gajaeway-discord / gajaeway-telegram
+  ```
 
 </details>
 
-### 2. Connect Slack (1-click) and choose your backend
+> **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. Verify anytime with `gajaeway status`, test locally with `gajaeway chat`, or stop the stack with `gajaeway down`. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
 
-**Option A — Antigravity CLI (`agy` ≥ 1.6.0, recommended):**  
-Make sure `agy` is installed and signed in (`agy models`), then run `setup --engine agy --open`. It opens Slack's **1-click App Manifest** page and writes `$GAJAEWAY_HOME/config.json` with `"engine": "agy"` automatically:
+> **Stopping the stack:** `gajaeway down` binds each verified PID to a Linux `pidfd` before sending signals so a reused PID can never be signaled. On platforms without `pidfd` (including macOS), `down` fails closed before stopping anything; use the installed `launchd`/service manager or stop the broker, daemon, and adapters manually there. A live gateway without an `up-pids.json` ledger is reported as unmanaged rather than silently treated as stopped.
 
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-./gajaeway setup --engine agy --open
-# Or zero-portal OAuth login against a hosted gajae-way relay:
-# ./gajaeway connect slack --engine agy --relay-url https://<your-relay>
-./gajaeway-gateway config check
-```
+<p align="center">
+  <img src="assets/mascot-colors.png" alt="The gajae-way mascot in ten colours" width="760">
+</p>
 
-<details>
-<summary>Option B — GJC Runtime (<code>gjc</code>)</summary>
-
-Requires an authenticated GJC profile at `~/.gjc/agent` and a source checkout to install the pinned GJC package declared in [`packages/gateway/package.json`](packages/gateway/package.json):
-
-```sh
-export GAJAEWAY_HOME="$HOME/.gajaeway"
-bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; const { gjc } = await Bun.file("packages/gateway/package.json").json(); await installPinnedGjc({ home: process.env.GAJAEWAY_HOME!, version: gjc.version });'
-./dist/gajaeway setup
-./dist/gajaeway setup --broker-agent
-./dist/gajaeway-gateway config check
-```
-
-</details>
-
-> **Heads up:** Default `dmPolicy` is `allowlist` (pass your user ID during setup so DMs work). Group channels answer mentions/replies by default. See the [Deployment Guide](docs/deployment.md) for Discord (**Message Content Intent**) and Telegram steps.
-
-### 3. Start your employee
-
-Run the 3 lightweight binaries (or install `launchd` / `systemd` services with `./gajaeway services install --bin-dir "$PWD"`):
-
-```sh
-# Terminal 1: runtime broker (hosts agy server or gjc broker)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway broker
-
-# Terminal 2: durable gateway daemon
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-gateway daemon
-
-# Terminal 3: chat adapter (slack, discord, or telegram — run one or several)
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway-slack
-
-# Check status or chat directly from your terminal
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway status
-GAJAEWAY_HOME="$HOME/.gajaeway" ./gajaeway chat
-```
+<p align="center"><sub><strong>What colour is your gajae?</strong> Setup picks one of ten at random as your new employee's profile picture. Discord and Telegram get it automatically; for Slack, setup shows you where to upload it.</sub></p>
 
 ---
 
@@ -195,7 +182,7 @@ Drop `SOUL.md`, `USER.md`, and `AGENTS.md` into `$GAJAEWAY_HOME/workspace`:
 ./dist/gajaeway spawn --scan-dir ~/code --name Gajae
 ```
 
-It never reads `.env` or secret files and never runs repository-local Git config such as `core.fsmonitor`; its Git probes are read-only with bounded time and output, and timeouts terminate the whole child process group. The workspace may be a symlink (for example a deployment pointing `workspace` at another checkout); `spawn` writes through the symlink but never chmods its target, and a dangling link fails with a clear `SetupError`. At most 12 repositories are selected by most recent commit after bounded discovery, and any truncation is reported in the output and `--json` result. Repository names, paths, branches, and GitHub slugs are kept exact in the in-memory profile, `--json`, and `spawn-plan.json` (JSON escaping only); commit subjects are omitted. Trusted persona markdown (`SOUL.md`, `USER.md`, `AGENTS.md`) includes a scanned repository value only when the exact value matches a conservative validator (ASCII letters, digits and `. _ / - @ +`, with a length bound), always as a code span in a section labelled as scanned data, not instructions; failing values are omitted with a note that the value is not safe to embed and that `gajaeway spawn --dry-run --json` shows current scan values; `spawn-plan.json` always holds the latest scan and is not loaded into the persona preamble. Human terminal output neutralises control characters. The owner name and email come only from global Git config (not repository-local config), are validated, and appear only in labelled scanned-data fields while instruction prose uses the neutral word owner; ordinary names (including `O'Brien`, spaces, hyphens, and Korean) are accepted, and invalid values fall back as before. An allowed owner name can still contain readable instruction-like words; it appears only as labelled scanned data and never in instruction prose. `--name` is validated with a `SetupError` rather than rewritten. Existing persona entries of any type (including empty files, symlinks, dangling links, directories, and FIFOs) are preserved without being opened unless `--force` is passed; non-force writes seed each new path with an exclusive create (`open(..., "wx")`), so a destination that appears concurrently is preserved and two concurrent runs leave one intact winner with no temp files left behind. `--force` replaces a file entry atomically via `rename()` and never writes through a symlink target; a directory destination is refused with a clear `SetupError` and left untouched. `spawn-plan.json` is always replaced atomically in the same way (a symlink entry is replaced, not followed; a FIFO is replaced without opening; a directory destination fails with a clear `SetupError`). `spawn` applies `0700` only to directories it creates and never chmods through a symlinked workspace or home; a dangling workspace symlink fails with a clear `SetupError`. Suggested monitors are suggestions only, not installed; each entry's `spec` is a valid `MonitorSpec` ready for `gajaeway monitors add --json '<spec>'` (local operator CLI). `backlog.watch` suggestions bind the exact repository with `canonicalRepository`, carry a concrete `instruction` naming the repository path and the `[SILENT]`-when-clean rule, use deterministic names unique even for same-basename repositories, and are skipped (and reported) when the path cannot be embedded safely; `memory-canonicalize` and `memory-audit` rely on the gateway's built-in maintenance guidance.
+It never reads `.env` or secret files and never runs repository-local Git config such as `core.fsmonitor`; its Git probes are read-only with bounded time and output, and timeouts terminate the whole child process group. The workspace may be a symlink (for example a deployment pointing `workspace` at another checkout); `spawn` writes through the symlink but never chmods its target, and a dangling link fails with a clear `SetupError`. At most 12 repositories are selected by most recent commit after bounded discovery, and any truncation is reported in the output and `--json` result. Repository names, paths, branches, and GitHub slugs are kept exact in the in-memory profile, `--json`, and `spawn-plan.json` (JSON escaping only); commit subjects are omitted. Trusted persona markdown (`SOUL.md`, `USER.md`, `AGENTS.md`) includes a scanned repository value only when the exact value matches a conservative validator (ASCII letters, digits and `. _ / - @ +`, with a length bound), always as a code span in a section labelled as scanned data, not instructions; failing values are omitted with a note that the value is not safe to embed and that `gajaeway spawn --dry-run --json` shows current scan values; `spawn-plan.json` always holds the latest scan and is not loaded into the persona preamble. Human terminal output neutralises control characters. The owner name and email come only from global Git config (not repository-local config), are validated, and appear only in labelled scanned-data fields while instruction prose uses the neutral word owner; ordinary names (including `O'Brien`, spaces, hyphens, and Korean) are accepted, and invalid values fall back as before. An allowed owner name can still contain readable instruction-like words; it appears only as labelled scanned data and never in instruction prose. `--name` is validated with a `SetupError` rather than rewritten. Existing persona entries of any type (including empty files, symlinks, dangling links, directories, and FIFOs) are preserved without being opened unless `--force` is passed; non-force writes write and chmod a sibling temporary file and publish it atomically with a no-clobber hard link, so the final path never exists with incomplete content, a destination that appears concurrently is preserved, and two concurrent runs leave one intact winner with no temp files left behind. If the filesystem does not support hard links (`EPERM`, `ENOTSUP`, `EOPNOTSUPP`), spawn fails with a clear `SetupError` instead of falling back to a non-atomic write. `--force` replaces a file entry atomically via `rename()` and never writes through a symlink target; a directory destination is refused with a clear `SetupError` and left untouched. `spawn-plan.json` is always replaced atomically in the same way (a symlink entry is replaced, not followed; a FIFO is replaced without opening; a directory destination fails with a clear `SetupError`). `spawn` applies `0700` only to directories it creates and never chmods through a symlinked workspace or home; a dangling workspace symlink fails with a clear `SetupError`. Suggested monitors are suggestions only, not installed; each entry's `spec` is a valid `MonitorSpec` ready for `gajaeway monitors add --json '<spec>'` (local operator CLI). `backlog.watch` suggestions bind the exact repository with `canonicalRepository`, carry a concrete `instruction` naming the repository path and the `[SILENT]`-when-clean rule, use deterministic names unique even for same-basename repositories, and are skipped (and reported) when the path cannot be embedded safely; `memory-canonicalize` and `memory-audit` rely on the gateway's built-in maintenance guidance.
 
 ---
 
@@ -250,9 +237,9 @@ It is not a ready-to-chat deployment: it has no broker service, private pinned-G
 
 ### Publishing packages
 
-`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli` are npm-publishable under the `@gajae-gateway` scope. Each has a `build` step that bundles `src/` into ESM `dist/*.js` with Bun, emits `.d.ts` declarations with `tsc` (`emitDeclarationOnly`), and a `prepublishOnly` script that builds before publishing. Protocol, images, and SDK target Node; the CLI targets Bun and requires Bun at runtime. Packing must go through Bun (`bun pm pack`) so `workspace:*` dependencies are rewritten to exact published versions — see [`artifacts/ultragoal-npm-clean-install-verification.txt`](artifacts/ultragoal-npm-clean-install-verification.txt).
+`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli` are npm-publishable under the `@gajae-gateway` scope. Each has a `build` step that bundles `src/` into ESM `dist/*.js` with Bun, emits `.d.ts` declarations with `tsc` (`emitDeclarationOnly`), and a `prepublishOnly` script that builds before publishing. Protocol, images, and SDK target Node; the CLI targets Bun and requires Bun at runtime. The published tarball includes `dist/` (resolved by `main` and the default export condition) and `src/` (resolved by the `bun` and `types` conditions; the `types` field points to source, not the generated declarations). Protocol has zero runtime dependencies; images depends on protocol, `image-size`, and `jimp`. Packing must go through Bun, not plain npm: `npm pack --dry-run` only lists a package's contents and does **not** rewrite dependencies — plain `npm pack`/`npm publish` of a package directory leaves `workspace:*` in the packed manifest, which a real npm consumer cannot resolve. `bun pm pack` rewrites each published package's `workspace:*` dependencies on protocol, images, and SDK to the exact versions being packed, producing a registry-valid manifest — the SDK install check is recorded in [`artifacts/ultragoal-npm-clean-install-verification.txt`](artifacts/ultragoal-npm-clean-install-verification.txt).
 
-`scripts/release-packages.ts` releases packages in dependency order (`protocol` → `images` → `sdk` → `cli`):
+`scripts/release-packages.ts` releases packages in dependency order (`protocol` → `images` → `sdk` → `cli`): images and SDK depend on protocol, and CLI depends on SDK.
 
 ```sh
 bun run release:dry-run   # builds each package, then `bun pm pack`s it into dist-packed/ — never touches the registry
@@ -276,6 +263,10 @@ That run-scoped key is deliberate: manual dispatches on a branch that request no
 [`ci.yml`](.github/workflows/ci.yml) covers pushes and PRs to `main`, `v*` tags, and daily runs. [`dev-ci.yml`](.github/workflows/dev-ci.yml) covers `dev` and feature PRs across macOS arm64, Linux x64, and Linux arm64. [`release.yml`](.github/workflows/release.yml) runs on `v*.*.*` tag pushes (or `workflow_dispatch`), verifies all 3 platforms, publishes the 4 npm packages via OIDC trusted publishing, builds the 6 standalone binaries per platform, and publishes the GitHub Release.
 
 </details>
+
+## Contact
+
+Questions, partnerships or press: [contact@layofflabs.com](mailto:contact@layofflabs.com)
 
 ## License
 

@@ -39,6 +39,7 @@ if (!stress) {
 							(JSON.parse(prompt.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
 								eventId,
 								note: `receipted ${eventId}`,
+								deliver: true,
 							})),
 						);
 					},

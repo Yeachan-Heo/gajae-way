@@ -11,26 +11,65 @@ import { isSafeBrowserUrl } from "./browser";
 
 export const SLACK_MANIFEST_CREATE_URL = "https://api.slack.com/apps";
 
-/** Canonical bot token scopes required by `gajaeway-slack` (matching docs/deployment.md). */
+/**
+ * Default bot token scopes: what a human teammate can do in the workspace, such as
+ * joining and creating channels, inviting people, pinning, and editing canvases.
+ * Workspace administration, app management, and Slack Connect scopes are left out.
+ * Keep in sync with the relay's DEFAULT_SLACK_SCOPES and docs/deployment.md.
+ */
 export const SLACK_BOT_SCOPES = [
 	"app_mentions:read",
 	"assistant:write",
+	"bookmarks:read",
+	"bookmarks:write",
+	"calls:read",
+	"calls:write",
+	"canvases:read",
+	"canvases:write",
 	"channels:history",
+	"channels:join",
+	"channels:manage",
 	"channels:read",
+	"channels:write.invites",
+	"channels:write.topic",
 	"chat:write",
+	"chat:write.public",
 	"commands",
+	"dnd:read",
+	"emoji:read",
 	"files:read",
 	"files:write",
 	"groups:history",
 	"groups:read",
+	"groups:write",
+	"groups:write.invites",
+	"groups:write.topic",
 	"im:history",
 	"im:read",
 	"im:write",
+	"im:write.topic",
+	"lists:read",
+	"lists:write",
 	"mpim:history",
 	"mpim:read",
+	"mpim:write",
+	"mpim:write.topic",
+	"pins:read",
+	"pins:write",
 	"reactions:read",
 	"reactions:write",
+	"reminders:read",
+	"reminders:write",
+	"search:read.files",
+	"search:read.public",
+	"search:read.users",
+	"team:read",
+	"usergroups:read",
+	"usergroups:write",
+	"users.profile:read",
 	"users:read",
+	"users:read.email",
+	"users:write",
 ] as const;
 
 /** Canonical Event Subscriptions (bot events) delivered to `gajaeway-slack`. */

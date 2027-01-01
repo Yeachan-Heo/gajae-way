@@ -10,6 +10,7 @@ import { join, relative } from "node:path";
 
 const ROOT = join(import.meta.dir, "..", "..", "..");
 const LEASE = "packages/home/src/lease.ts";
+const SOCKET_CONNECT = "packages/home/src/socket-connect.ts";
 
 interface Rule {
 	readonly id: string;
@@ -23,9 +24,9 @@ interface Rule {
 const RULES: readonly Rule[] = [
 	{
 		id: "R1",
-		description: "flock/dlopen outside the lease helper",
+		description: "flock/dlopen outside approved kernel syscall helpers",
 		pattern: /\bflock\b|\bdlopen\(/,
-		allowed: [LEASE],
+		allowed: [LEASE, SOCKET_CONNECT],
 		positive: `const lib = dlopen("libc.so.6", { flock: {} });`,
 	},
 	{
@@ -51,7 +52,6 @@ const RULES: readonly Rule[] = [
 			"packages/gateway/src/persona/persona.ts",
 			"packages/cli/src/setup.ts",
 			"packages/adapter-slack/src/recovery.ts",
-			"packages/cli/src/spawn.ts",
 		],
 		positive: `await writeFile(lockPath, pid, { flag: "wx" });`,
 	},

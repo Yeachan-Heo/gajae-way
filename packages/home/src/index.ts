@@ -9,6 +9,8 @@ export {
 	LeaseHeldError,
 	type LeaseOwner,
 	leaseHeld,
+	openProcessOwnershipHandle,
+	type ProcessOwnershipHandle,
 	readLeaseOwner,
 	tryLockFile,
 } from "./lease";
@@ -19,6 +21,10 @@ export {
 	readGatewayServingMarker,
 	writeGatewayServingMarker,
 } from "./serving";
+export {
+	probeUnixSocketConnect,
+	type UnixSocketConnectProbe,
+} from "./socket-connect";
 export {
 	clearGatewayStoppingMarker,
 	type GatewayStoppingMarker,

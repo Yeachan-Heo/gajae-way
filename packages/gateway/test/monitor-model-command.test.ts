@@ -1013,7 +1013,10 @@ test("an interrupted model clear recovers every bound session origin before moni
 			onBind: (input) => `session-${input.originKey}-${input.epoch}`,
 			onSend: async (input, scripted) => {
 				const events = JSON.parse(input.text.match(/\[.*\]$/s)?.[0] ?? "[]") as Array<{ eventId: string }>;
-				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded" }))));
+				scripted.complete(
+					input.opRef,
+					JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: true }))),
+				);
 			},
 		});
 		attachTestBrokerOwnership(database, port, agentDir);

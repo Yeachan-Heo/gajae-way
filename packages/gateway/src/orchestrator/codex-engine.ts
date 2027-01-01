@@ -169,6 +169,9 @@ export function codexTurnAdapter(config: CodexEngineConfig): CliTurnAdapter {
 			// The persona workspace is not a git repository, which Codex otherwise refuses.
 			const args = ["exec", "--json", "--skip-git-repo-check"];
 			// Turns run unattended: no approvals and no sandbox, so `launch.addDirs` needs no flag.
+			// Project `.codex/` config, hooks, and MCP servers are skipped unless the operator
+			// explicitly trusted the worktree in their own Codex config, and non-managed hooks
+			// still require explicit hook trust (we never pass --dangerously-bypass-hook-trust).
 			args.push("--dangerously-bypass-approvals-and-sandbox");
 			if (launch.model) args.push("--model", launch.model);
 			if (launch.effort) args.push("--config", `model_reasoning_effort="${launch.effort}"`);
