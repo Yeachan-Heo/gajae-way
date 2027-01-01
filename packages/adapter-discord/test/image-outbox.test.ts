@@ -945,18 +945,34 @@ describe("ImageOutbox", () => {
 			declined: true,
 			contextOnly: true,
 		}));
-		await writeFile(path, JSON.stringify([...fences, ...contextOnly]));
+		const legacyId = recentSnowflake(29_999, at);
+		await writeFile(
+			path,
+			JSON.stringify([
+				...fences,
+				...contextOnly,
+				{ messageId: legacyId, channelId: "noisy", request: { image: "prepared" } },
+			]),
+		);
 		const outbox = new ImageOutbox(path);
-		const id = recentSnowflake(30_000, at);
+		const freshId = recentSnowflake(30_000, at);
+		// With both ordinary and context-only declined budgets exhausted, new authorized
+		// admission and pending-to-authorized promotion are both refused fail-closed.
 		await expect(
-			outbox.put({ messageId: id, channelId: "noisy", request: { image: "prepared" } }, { authorized: true }),
-		).resolves.toBeUndefined();
+			outbox.put({ messageId: freshId, channelId: "noisy", request: { image: "prepared" } }, { authorized: true }),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		await expect(outbox.put({ messageId: freshId, channelId: "noisy", preflight: "pending" })).resolves.toBeUndefined();
 		await expect(
-			outbox.put({ messageId: id, channelId: "noisy", completed: true, completedAt: Date.now(), declined: true }),
+			outbox.put({ messageId: freshId, channelId: "noisy", preflight: "authorized" }, { authorized: true }),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		expect(await outbox.get(freshId)).toEqual({ messageId: freshId, channelId: "noisy", preflight: "pending" });
+		// A pre-existing over-budget row still cannot push either declined pool past its hard cap.
+		await expect(
+			outbox.put({ messageId: legacyId, channelId: "noisy", completed: true, completedAt: Date.now(), declined: true }),
 		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
 		await expect(
 			outbox.put({
-				messageId: id,
+				messageId: legacyId,
 				channelId: "noisy",
 				completed: true,
 				completedAt: Date.now(),
@@ -967,7 +983,101 @@ describe("ImageOutbox", () => {
 		const loaded = await outbox.load();
 		expect(loaded.filter((entry) => entry.contextOnly === true)).toHaveLength(2_000);
 		expect(loaded.find((entry) => entry.messageId === fences[0]!.messageId)).toEqual(fences[0]);
-		expect(loaded.find((entry) => entry.messageId === id)).toMatchObject({ request: { image: "prepared" } });
+		expect(loaded.find((entry) => entry.messageId === legacyId)).toMatchObject({ request: { image: "prepared" } });
+	});
+
+	test("pending-to-authorized promotion reserves declined capacity and holds it until disposition", async () => {
+		const at = Date.now() - 60_000;
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		const contextOnly = Array.from({ length: 1_999 }, (_, index) => ({
+			messageId: recentSnowflake(10_000 + index, at),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			contextOnly: true,
+		}));
+		await writeFile(path, JSON.stringify([...fences, ...contextOnly]));
+		const outbox = new ImageOutbox(path);
+		const firstId = recentSnowflake(30_001, at);
+		const secondId = recentSnowflake(30_002, at);
+		const unengagedId = recentSnowflake(30_003, at);
+		await outbox.put({ messageId: firstId, channelId: "noisy", preflight: "pending" });
+		await outbox.put({ messageId: secondId, channelId: "noisy", preflight: "pending" });
+
+		// Promoting the first pending row secures the single remaining context-only spillover slot.
+		await expect(
+			outbox.put({ messageId: firstId, channelId: "noisy", preflight: "authorized" }),
+		).resolves.toBeUndefined();
+		// A second promotion cannot exceed the remaining reserved capacity.
+		await expect(
+			outbox.put({ messageId: secondId, channelId: "noisy", preflight: "authorized" }),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		expect(await outbox.get(secondId)).toEqual({ messageId: secondId, channelId: "noisy", preflight: "pending" });
+		// A concurrent unengaged context-only decline cannot steal the in-flight authorized reservation.
+		await expect(
+			outbox.put({
+				messageId: unengagedId,
+				channelId: "noisy",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+				contextOnly: true,
+			}),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		// When the authorized row itself declines, it consumes its reserved context-only slot.
+		await expect(
+			outbox.put({
+				messageId: firstId,
+				channelId: "noisy",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+				contextOnly: true,
+			}),
+		).resolves.toBeUndefined();
+		const loaded = await outbox.load();
+		expect(loaded.filter((entry) => entry.contextOnly === true)).toHaveLength(2_000);
+		expect(loaded.find((entry) => entry.messageId === firstId)).toMatchObject({
+			completed: true,
+			declined: true,
+			contextOnly: true,
+		});
+	});
+
+	test("pending-to-authorized promotions enforce the bounded per-channel preflight reserve", async () => {
+		const at = Date.now() - 60_000;
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "channel",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		await writeFile(path, JSON.stringify(fences));
+		const outbox = new ImageOutbox(path);
+		let promoted = 0;
+		for (let index = 0; index < 60; index++) {
+			const id = recentSnowflake(20_000 + index, at);
+			await outbox.put({ messageId: id, channelId: "channel", preflight: "pending" });
+			try {
+				await outbox.put(
+					{ messageId: id, channelId: "channel", preflight: "authorized", request: { image: "prepared" } },
+					{ authorized: true },
+				);
+				promoted++;
+			} catch (error) {
+				expect(error).toBeInstanceOf(ImageOutboxCapacityError);
+				break;
+			}
+		}
+		expect(promoted).toBe(50);
 	});
 
 	test("declined fences do not consume the completed evidence cap", async () => {

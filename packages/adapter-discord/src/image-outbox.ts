@@ -290,6 +290,158 @@ function contextOnlyUsage(
 	};
 }
 
+function holdsDeclinedReservation(entry: PendingImage | undefined): boolean {
+	return (
+		entry !== undefined &&
+		entry.completed !== true &&
+		entry.terminal !== true &&
+		entry.preflight !== "pending" &&
+		entry.preflight !== "retryable" &&
+		entry.preflight !== "declined"
+	);
+}
+
+function projectedDeclinedBytes(entry: PendingImage, now: number): number {
+	const origin = entry.dm ? undefined : reachableGuildOrigin(entry);
+	const projected: PendingImage = {
+		messageId: entry.messageId,
+		channelId: entry.channelId,
+		completed: true,
+		completedAt: now,
+		declined: true,
+		...(entry.dm
+			? { ...imageReplayEvidence({ ...entry, origin: undefined }), dm: true }
+			: origin !== undefined
+				? { origin }
+				: {}),
+	};
+	return Buffer.byteLength(JSON.stringify(projected), "utf8");
+}
+
+function projectedCompactContextOnlyBytes(entry: PendingImage, now: number): number {
+	const projected: PendingImage = {
+		messageId: entry.messageId,
+		channelId: entry.channelId,
+		completed: true,
+		completedAt: now,
+		declined: true,
+		adapterDeclined: true,
+		contextOnly: true,
+		...(entry.dm ? { dm: true } : {}),
+	};
+	return Buffer.byteLength(JSON.stringify(projected), "utf8");
+}
+
+function spillForBudget(
+	dCount: number,
+	dBytes: number,
+	maxDCount: number,
+	maxDBytes: number,
+	uCount: number,
+	uProjectedBytes: number,
+	uMaxProjectedBytes: number,
+	uMaxCompactBytes: number,
+): { readonly count: number; readonly bytes: number } {
+	if (uCount === 0) return { count: 0, bytes: 0 };
+	if (dCount + uCount <= maxDCount && dBytes + uProjectedBytes <= maxDBytes) return { count: 0, bytes: 0 };
+	const freeCount = Math.max(0, maxDCount - dCount);
+	const freeBytes = freeCount === 0 ? 0 : Math.max(0, maxDBytes - dBytes);
+	const fit =
+		uMaxProjectedBytes === 0
+			? Math.min(uCount, freeCount)
+			: Math.min(uCount, freeCount, Math.floor(freeBytes / uMaxProjectedBytes));
+	const spillCount = Math.max(0, uCount - fit);
+	return { count: spillCount, bytes: spillCount * uMaxCompactBytes };
+}
+
+/**
+ * Context-only capacity reserved by in-flight authorized intents whose declined
+ * completion cannot fit inside the ordinary declined-fence budget. Keeping this
+ * spillover reserved guarantees that neither concurrent unengaged declines nor
+ * other authorized promotions can steal the fallback slot before the intent
+ * records a durable disposition.
+ */
+function reservedContextOnlySpill(
+	entries: readonly PendingImage[],
+	channelId: string,
+	now = Date.now(),
+): {
+	readonly total: { readonly count: number; readonly bytes: number };
+	readonly channel: { readonly count: number; readonly bytes: number };
+} {
+	let dTotalCount = 0;
+	let dTotalBytes = 0;
+	let dChanCount = 0;
+	let dChanBytes = 0;
+	let uTotalCount = 0;
+	let uTotalProjectedBytes = 0;
+	let uTotalMaxProjectedBytes = 0;
+	let uTotalMaxCompactBytes = 0;
+	let uChanCount = 0;
+	let uChanProjectedBytes = 0;
+	let uChanMaxProjectedBytes = 0;
+	let uChanMaxCompactBytes = 0;
+	for (const entry of entries) {
+		if (entry.contextOnly === true) continue;
+		if (entry.completed) {
+			if (!entry.declined) continue;
+			const bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+			dTotalCount++;
+			dTotalBytes += bytes;
+			if (entry.channelId === channelId) {
+				dChanCount++;
+				dChanBytes += bytes;
+			}
+		} else if (holdsDeclinedReservation(entry)) {
+			const projected = projectedDeclinedBytes(entry, now);
+			const compact = projectedCompactContextOnlyBytes(entry, now);
+			uTotalCount++;
+			uTotalProjectedBytes += projected;
+			if (projected > uTotalMaxProjectedBytes) uTotalMaxProjectedBytes = projected;
+			if (compact > uTotalMaxCompactBytes) uTotalMaxCompactBytes = compact;
+			if (entry.channelId === channelId) {
+				uChanCount++;
+				uChanProjectedBytes += projected;
+				if (projected > uChanMaxProjectedBytes) uChanMaxProjectedBytes = projected;
+				if (compact > uChanMaxCompactBytes) uChanMaxCompactBytes = compact;
+			}
+		}
+	}
+	const total = spillForBudget(
+		dTotalCount,
+		dTotalBytes,
+		MAX_DECLINED_IMAGES,
+		MAX_DECLINED_BYTES,
+		uTotalCount,
+		uTotalProjectedBytes,
+		uTotalMaxProjectedBytes,
+		uTotalMaxCompactBytes,
+	);
+	// A row in `channelId` can only land in the ordinary declined budget when both
+	// its channel share and the global budget (after other channels' in-flight
+	// reservations) have room; otherwise it must spill into `channelId`'s context-only pool.
+	const globalRemainingCountForChan = Math.max(0, MAX_DECLINED_IMAGES - dTotalCount - (uTotalCount - uChanCount));
+	const globalRemainingBytesForChan = Math.max(
+		0,
+		MAX_DECLINED_BYTES - dTotalBytes - (uTotalProjectedBytes - uChanProjectedBytes),
+	);
+	const chanEffectiveMaxCount =
+		dChanCount + Math.min(Math.max(0, MAX_DECLINED_IMAGES_PER_CHANNEL - dChanCount), globalRemainingCountForChan);
+	const chanEffectiveMaxBytes =
+		dChanBytes + Math.min(Math.max(0, MAX_DECLINED_BYTES_PER_CHANNEL - dChanBytes), globalRemainingBytesForChan);
+	const channel = spillForBudget(
+		dChanCount,
+		dChanBytes,
+		chanEffectiveMaxCount,
+		chanEffectiveMaxBytes,
+		uChanCount,
+		uChanProjectedBytes,
+		uChanMaxProjectedBytes,
+		uChanMaxCompactBytes,
+	);
+	return { total, channel };
+}
+
 function declinedFenceUsage(
 	entries: readonly PendingImage[],
 	channelId: string,
@@ -307,31 +459,19 @@ function declinedFenceUsage(
 		// evidence budget rather than the declined-fence budget, so a full fence quota
 		// can still persist them without evicting an existing live fence.
 		if (entry.contextOnly === true) continue;
-		// A preflight-pending or probe-retryable row has not been authorized yet: if
-		// the probe declines it settles through the ordinary fence or the separate
-		// context-only budget, so it must not consume the authorized per-channel
-		// fence reservation that live preflight-approved work relies on.
-		if (entry.preflight === "pending" || entry.preflight === "retryable") continue;
+		// A preflight-pending, probe-retryable, or preflight-declined row has not
+		// been authorized for image dispatch: if it declines it settles through the
+		// ordinary fence or the separate context-only budget, so it must not consume
+		// the authorized per-channel fence reservation that live preflight-approved
+		// work relies on.
+		if (entry.preflight === "pending" || entry.preflight === "retryable" || entry.preflight === "declined") continue;
 		let bytes: number;
 		if (entry.completed) {
 			if (!entry.declined) continue;
 			bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
 		} else {
 			if (entry.terminal) continue;
-			const origin = entry.dm ? undefined : reachableGuildOrigin(entry);
-			const projected: PendingImage = {
-				messageId: entry.messageId,
-				channelId: entry.channelId,
-				completed: true,
-				completedAt: now,
-				declined: true,
-				...(entry.dm
-					? { ...imageReplayEvidence({ ...entry, origin: undefined }), dm: true }
-					: origin !== undefined
-						? { origin }
-						: {}),
-			};
-			bytes = Buffer.byteLength(JSON.stringify(projected), "utf8");
+			bytes = projectedDeclinedBytes(entry, now);
 		}
 		totalCount++;
 		totalBytes += bytes;
@@ -642,45 +782,55 @@ export class ImageOutbox {
 				// evicted; otherwise a bounded parked backlog would decay into terminal rows.
 				if (index === -1) {
 					const terminal = pruned.filter((pending) => pending.terminal);
-					// Declined tombstones keep their own bounded fence budget instead of
-					// consuming delivery evidence: one declined image must not block a later
-					// authorized one, and the fences must not be evicted while a restore can
-					// still rediscover them. New admission reserves against both the per-channel
-					// and global row and byte budgets so one channel cannot exhaust another's
-					// admission share or grow the journal without bound.
 					const completed = pruned.filter((pending) => pending.completed && pending.declined !== true);
-					const declined = declinedFenceUsage(pruned, entry.channelId);
-					// Preflight-authorized intents still reserve bounded declined-tombstone
-					// capacity even though unengaged traffic cannot be allowed to fill the
-					// admission budget authorized images need. Completion enforces the
-					// ordinary fence bound or transfers the row to the context-only budget.
-					const declinedLimits =
-						admission.authorized === true
-							? {
-									perChannelCount: MAX_DECLINED_IMAGES_PER_CHANNEL + MAX_PREFLIGHT_DECLINED_RESERVE_PER_CHANNEL,
-									totalCount: MAX_DECLINED_IMAGES + MAX_PREFLIGHT_DECLINED_RESERVE,
-									perChannelBytes: MAX_DECLINED_BYTES_PER_CHANNEL + MAX_PREFLIGHT_DECLINED_RESERVE_BYTES_PER_CHANNEL,
-									totalBytes: MAX_DECLINED_BYTES + MAX_PREFLIGHT_DECLINED_RESERVE_BYTES,
-								}
-							: {
-									perChannelCount: MAX_DECLINED_IMAGES_PER_CHANNEL,
-									totalCount: MAX_DECLINED_IMAGES,
-									perChannelBytes: MAX_DECLINED_BYTES_PER_CHANNEL,
-									totalBytes: MAX_DECLINED_BYTES,
-								};
-					const declinedAdmissionBlocked =
-						declined.channel.count > declinedLimits.perChannelCount ||
-						declined.total.count > declinedLimits.totalCount ||
-						declined.channel.bytes > declinedLimits.perChannelBytes ||
-						declined.total.bytes > declinedLimits.totalBytes;
 					if (
 						terminal.filter((pending) => pending.channelId === entry.channelId).length >=
 							MAX_TERMINAL_IMAGES_PER_CHANNEL ||
 						terminal.length >= MAX_TERMINAL_IMAGES ||
 						completed.length >= MAX_COMPLETED_IMAGES ||
 						completed.filter((pending) => pending.channelId === entry.channelId).length >=
-							MAX_COMPLETED_IMAGES_PER_CHANNEL ||
-						declinedAdmissionBlocked
+							MAX_COMPLETED_IMAGES_PER_CHANNEL
+					)
+						throw new ImageOutboxCapacityError();
+				}
+				// Declined-disposition capacity is reserved whenever an intent first enters
+				// the dispatch-eligible set (either a brand-new non-pending intent or an
+				// existing pending/retryable row promoted to preflight=authorized). When the
+				// ordinary fence budget is already full, admission must also secure a
+				// spillover slot in the context-only budget so a later final chat.send
+				// decline is guaranteed to persist a local fence.
+				if (!holdsDeclinedReservation(existing) && holdsDeclinedReservation(entry)) {
+					const now = Date.now();
+					const declined = declinedFenceUsage(pruned, entry.channelId, now);
+					const authorizedAdmission = admission.authorized === true || entry.preflight === "authorized";
+					const declinedLimits = authorizedAdmission
+						? {
+								perChannelCount: MAX_DECLINED_IMAGES_PER_CHANNEL + MAX_PREFLIGHT_DECLINED_RESERVE_PER_CHANNEL,
+								totalCount: MAX_DECLINED_IMAGES + MAX_PREFLIGHT_DECLINED_RESERVE,
+								perChannelBytes: MAX_DECLINED_BYTES_PER_CHANNEL + MAX_PREFLIGHT_DECLINED_RESERVE_BYTES_PER_CHANNEL,
+								totalBytes: MAX_DECLINED_BYTES + MAX_PREFLIGHT_DECLINED_RESERVE_BYTES,
+							}
+						: {
+								perChannelCount: MAX_DECLINED_IMAGES_PER_CHANNEL,
+								totalCount: MAX_DECLINED_IMAGES,
+								perChannelBytes: MAX_DECLINED_BYTES_PER_CHANNEL,
+								totalBytes: MAX_DECLINED_BYTES,
+							};
+					const spill = reservedContextOnlySpill(pruned, entry.channelId, now);
+					const contextOnly = contextOnlyUsage(pruned, entry.channelId);
+					const contextOnlyOverflow =
+						(spill.channel.count > 0 &&
+							(contextOnly.channel.count + spill.channel.count > MAX_CONTEXT_ONLY_IMAGES_PER_CHANNEL ||
+								contextOnly.channel.bytes + spill.channel.bytes > MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL)) ||
+						(spill.total.count > 0 &&
+							(contextOnly.total.count + spill.total.count > MAX_CONTEXT_ONLY_IMAGES ||
+								contextOnly.total.bytes + spill.total.bytes > MAX_CONTEXT_ONLY_BYTES));
+					if (
+						declined.channel.count > declinedLimits.perChannelCount ||
+						declined.total.count > declinedLimits.totalCount ||
+						declined.channel.bytes > declinedLimits.perChannelBytes ||
+						declined.total.bytes > declinedLimits.totalBytes ||
+						contextOnlyOverflow
 					)
 						throw new ImageOutboxCapacityError();
 				}
@@ -696,19 +846,25 @@ export class ImageOutbox {
 					existing.declined === true &&
 					(existing.contextOnly === true) === (entry.contextOnly === true);
 				if (entry.contextOnly === true) {
+					const now = Date.now();
 					let usage = contextOnlyUsage(pruned, entry.channelId);
-					if (usage.channel.bytes > MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL || usage.total.bytes > MAX_CONTEXT_ONLY_BYTES) {
+					let spill = reservedContextOnlySpill(pruned, entry.channelId, now);
+					if (
+						usage.channel.bytes + spill.channel.bytes > MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL ||
+						usage.total.bytes + spill.total.bytes > MAX_CONTEXT_ONLY_BYTES
+					) {
 						const target = entries.findIndex((pending) => pending.messageId === entry.messageId);
 						if (target !== -1) entries[target] = compactDeclinedFence(entry);
-						pruned = pruneEntries(entries);
+						pruned = pruneEntries(entries, now);
 						usage = contextOnlyUsage(pruned, entry.channelId);
+						spill = reservedContextOnlySpill(pruned, entry.channelId, now);
 					}
 					if (
 						!replacesSameBudget &&
-						(usage.channel.count > MAX_CONTEXT_ONLY_IMAGES_PER_CHANNEL ||
-							usage.total.count > MAX_CONTEXT_ONLY_IMAGES ||
-							usage.channel.bytes > MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL ||
-							usage.total.bytes > MAX_CONTEXT_ONLY_BYTES)
+						(usage.channel.count + spill.channel.count > MAX_CONTEXT_ONLY_IMAGES_PER_CHANNEL ||
+							usage.total.count + spill.total.count > MAX_CONTEXT_ONLY_IMAGES ||
+							usage.channel.bytes + spill.channel.bytes > MAX_CONTEXT_ONLY_BYTES_PER_CHANNEL ||
+							usage.total.bytes + spill.total.bytes > MAX_CONTEXT_ONLY_BYTES)
 					)
 						throw new ImageOutboxCapacityError();
 				} else {

@@ -2423,6 +2423,7 @@ export class ReconnectingGateway {
 	readonly #clientReconcileWaiters: Array<() => void> = [];
 	readonly #imageUnsent = new Set<string>();
 	readonly #imageAdmissionFailures = new Map<string, number>();
+	readonly #preflightDeclinedIds = new Set<string>();
 	readonly #imageTurnOpen = new Set<string>();
 	/**
 	 * Message ids this process admitted as live image ingress and has not settled yet.
@@ -3392,11 +3393,17 @@ export class ReconnectingGateway {
 		};
 	}
 
+	#rememberPreflightDeclined(messageId: string): void {
+		this.#preflightDeclinedIds.add(messageId);
+		if (this.#preflightDeclinedIds.size > 10_000)
+			this.#preflightDeclinedIds.delete(this.#preflightDeclinedIds.values().next().value as string);
+	}
+
 	/**
 	 * Persist the preflight-declined disposition on an admitted unresolved intent
-	 * before deferring it. Without this, recovery could re-run preflight after a
-	 * policy change and promote a previously declined image. If the outbox write
-	 * itself fails, the gateway's durable context-only decline receipt is the
+	 * before awaiting or deferring it. Without this, recovery could re-run preflight
+	 * after a policy change and promote a previously declined image. If the outbox
+	 * write itself fails, the gateway's durable context-only decline receipt is the
 	 * equivalent fence and recovery re-evaluates chat.preflight as declined.
 	 */
 	private async persistDeclinedIntent(
@@ -3404,7 +3411,7 @@ export class ReconnectingGateway {
 		message: DiscordInboundMessage,
 		origin: OriginRef,
 		engagement: EngagementContext,
-	): Promise<PendingImage | undefined> {
+	): Promise<PendingImage | "accepted" | undefined> {
 		if (entry.completed === true || entry.terminal === true) return undefined;
 		if (entry.preflight === "declined") return entry;
 		const marked: PendingImage = { ...entry, preflight: "declined" };
@@ -3414,7 +3421,13 @@ export class ReconnectingGateway {
 			return marked;
 		} catch (error) {
 			if (error instanceof ImageOutboxClosedError) return undefined;
-			await this.recordDeclinedImageContext(message, origin, engagement);
+			const recorded = await this.recordDeclinedImageContext(message, origin, engagement);
+			if (recorded === "accepted") return "accepted";
+			if (recorded === "recorded") {
+				await this.ensureCursors();
+				this.markDeclined(message.id, origin);
+				await this.cursorsFlushed;
+			}
 			return undefined;
 		}
 	}
@@ -3505,8 +3518,10 @@ export class ReconnectingGateway {
 					);
 					const retryEntry = entry ?? disposition;
 					if (retryEntry && retryEntry.completed !== true && retryEntry.terminal !== true) {
-						const marked = await this.persistDeclinedIntent(retryEntry, message, sourceOrigin, engagement);
-						return await this.deferImageFailure(marked ?? retryEntry);
+						const persistedDecline = await this.persistDeclinedIntent(retryEntry, message, sourceOrigin, engagement);
+						if (persistedDecline === "accepted")
+							return await this.completeAcceptedImage(retryEntry, message, sourceOrigin, channelId);
+						return await this.deferImageFailure(persistedDecline ?? retryEntry);
 					}
 					return "unavailable";
 				}
@@ -3526,6 +3541,7 @@ export class ReconnectingGateway {
 					return "unavailable";
 				}
 				this.forgetAttempts(message.id);
+				this.#preflightDeclinedIds.delete(message.id);
 				this.#imageSourceFences.delete(message.id);
 				this.#acceptThreadRoot(message.id);
 				this.#joinedThreadHistory.delete(message.id);
@@ -3575,11 +3591,14 @@ export class ReconnectingGateway {
 			);
 			if (disposition && !disposition.completed && !disposition.terminal) {
 				const marked = await this.persistDeclinedIntent(disposition, message, sourceOrigin, engagement);
+				if (marked === "accepted")
+					return await this.completeAcceptedImage(disposition, message, sourceOrigin, channelId);
 				return this.deferImageFailure(marked ?? disposition);
 			}
 			return "unavailable";
 		}
 		this.forgetAttempts(message.id);
+		this.#preflightDeclinedIds.delete(message.id);
 		this.#imageSourceFences.delete(message.id);
 		this.#acceptThreadRoot(message.id);
 		this.#joinedThreadHistory.delete(message.id);
@@ -3619,6 +3638,7 @@ export class ReconnectingGateway {
 		// Accepted evidence wins over any delete/edit fence that raced the preflight;
 		// clear owner-scoped admission state so a restored replay starts clean.
 		this.#imageSourceFences.delete(message.id);
+		this.#preflightDeclinedIds.delete(message.id);
 		this.#imageAdmissionFailures.delete(message.id);
 		this.#imageUnsent.delete(message.id);
 		return await this.completeAcknowledgedImage(acceptedEntry);
@@ -3717,8 +3737,13 @@ export class ReconnectingGateway {
 			if (!entry) {
 				await this.ensureCursors();
 				const savedAck = this.#cursors?.acknowledged[message.id];
-				if (savedAck?.declined === true)
-					return await this.finishDeclinedImage(undefined, message, sourceOrigin, engagement, turn, false);
+				if (savedAck?.declined === true) {
+					if (savedAck.contextRepair === true)
+						return await this.finishDeclinedImage(undefined, message, sourceOrigin, engagement, turn, false);
+					this.#acceptThreadRoot(message.id);
+					this.#joinedThreadHistory.delete(message.id);
+					return "acked";
+				}
 				// An unresolved legacy ACK is neither accepted nor declined: never
 				// promote or complete it as context-only before the disposition resolves.
 				if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(message.id);
@@ -3785,17 +3810,30 @@ export class ReconnectingGateway {
 				entry.preflight !== "authorized" &&
 				entry.preflight !== "declined"
 			) {
-				// A fresh-thread image reply may arrive while its mention-open root is
-				// still awaiting durable acceptance. Preflight before that barrier settles
-				// observes no durable root engagement and would permanently decline the
-				// image, so wait for the root and re-evaluate against durable engagement.
-				const admission = await this.awaitThreadRootAdmission(sourceOrigin, message.id, true);
-				if (admission === "link-lost") return "unavailable";
-				if (admission === "deferred") return await this.deferImageFailure(entry);
-				preflight = await this.preflightImageEngagement(sourceOrigin, engagement, message.id);
+				if (this.#preflightDeclinedIds.has(message.id)) {
+					preflight = "declined";
+				} else {
+					// A fresh-thread image reply may arrive while its mention-open root is
+					// still awaiting durable acceptance. Preflight before that barrier settles
+					// observes no durable root engagement and would permanently decline the
+					// image, so wait for the root and re-evaluate against durable engagement.
+					const admission = await this.awaitThreadRootAdmission(sourceOrigin, message.id, true);
+					if (admission === "link-lost") return "unavailable";
+					if (admission === "deferred") return await this.deferImageFailure(entry);
+					preflight = await this.preflightImageEngagement(sourceOrigin, engagement, message.id);
+				}
 				if (preflight === "engaged") {
 					entry = { ...entry, preflight: "authorized" };
-					await this.#imageOutbox.put(entry);
+					await this.#imageOutbox.put(entry, { authorized: true });
+				} else if (preflight === "declined") {
+					this.#rememberPreflightDeclined(message.id);
+					// Persist the authoritative declined marker immediately after preflight
+					// returns declined, before any further await or exit, so interruption or
+					// restart recovery can never re-evaluate preflight and promote the image.
+					const marked = await this.persistDeclinedIntent(entry, message, sourceOrigin, engagement);
+					if (marked === "accepted") return await this.completeAcceptedImage(entry, message, sourceOrigin, channelId);
+					if (!marked) return "unavailable";
+					entry = marked;
 				} else if (preflight === "unavailable" && entry.preflight !== "retryable") {
 					entry = { ...entry, preflight: "retryable" };
 					await this.#imageOutbox.put(entry);
@@ -4660,6 +4698,7 @@ export class ReconnectingGateway {
 	/** Drop every per-id structure after the intent can never need another attempt. */
 	private cleanupImageState(id: string): void {
 		this.#imageAdmissionFailures.delete(id);
+		this.#preflightDeclinedIds.delete(id);
 		this.#liveImageIds.delete(id);
 		const timer = this.#imageRetries.get(id);
 		if (timer) clearTimeout(timer);

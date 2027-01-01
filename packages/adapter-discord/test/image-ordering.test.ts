@@ -13,6 +13,7 @@ import {
 	IMAGE_REPLAY_RETENTION_MS,
 	ImageOutbox,
 	ImageOutboxCapacityError,
+	ImageOutboxClosedError,
 	type PendingImage,
 } from "../src/image-outbox";
 import { decideInbound, type ImageOutcome, ReconnectingGateway, startDiscordAdapter } from "../src/main";
@@ -11091,6 +11092,278 @@ test("restarted ingress waits for an unfinished declined-image context repair", 
 		expect(rows[0]?.declinedPending).toBeUndefined();
 	} finally {
 		if (sendReleased) releaseSendResolve();
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("authorized promotion refuses dispatch when both ordinary and context-only declined budgets are full", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-authorized-reserve-exhausted-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "exhausted-declined-channel";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 30_000);
+	const message = {
+		id,
+		content: `<@${bot.id}> look`,
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: (user: unknown) => user === bot },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	try {
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: snowflakeFromTimestamp(now - 120_000 - (2_000 - index)),
+			channelId,
+			completed: true,
+			completedAt: now,
+			declined: true,
+		}));
+		const contextOnly = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: snowflakeFromTimestamp(now - 240_000 - (2_000 - index)),
+			channelId,
+			completed: true,
+			completedAt: now,
+			declined: true,
+			contextOnly: true,
+		}));
+		await writeFile(outboxPath, JSON.stringify([...fences, ...contextOnly]));
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []),
+				},
+			}),
+			requests,
+			{ [channelId]: { engagement: "mention-open" } },
+			async () => ({ engaged: false, turnId: null }),
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: true }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		const persisted = rows.find((entry) => entry.messageId === id);
+		expect(persisted).toMatchObject({ messageId: id, channelId, preflight: "pending" });
+		expect(persisted?.request).toBeUndefined();
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("preflight decline persists declined marker before awaiting decline completion and cannot be promoted after restart", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-declined-window-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "preflight-decline-window";
+	const id = snowflakeFromTimestamp(Date.now() - 30_000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	let policyEngages = false;
+	let preparations = 0;
+	let preflightCalls = 0;
+	const originalPut = ImageOutbox.prototype.put;
+	let abortOnDeclinedPending = true;
+	let persistedOnDiskBeforeCompletion: PendingImage | undefined;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+		admission?: { readonly authorized?: boolean },
+	) {
+		if (abortOnDeclinedPending && entry.messageId === id && entry.declinedPending === true) {
+			const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+			persistedOnDiskBeforeCompletion = rows.find((row) => row.messageId === id);
+			throw new ImageOutboxClosedError();
+		}
+		return originalPut.call(this, entry, admission);
+	});
+	try {
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []),
+			},
+		};
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{ [channelId]: { engagement: "mention-open" } },
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const contextOnly = (params as { engagement?: { contextOnly?: boolean } }).engagement?.contextOnly === true;
+				if (contextOnly) return { engaged: false, turnId: null };
+				return { engaged: policyEngages, turnId: policyEngages ? "promoted" : null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => {
+				preflightCalls++;
+				return { engaged: policyEngages };
+			},
+		);
+		const engagement = decideInbound(message as never, bot, { [channelId]: { engagement: "open" } });
+		expect(engagement).toBeDefined();
+		// Interruption before finishDeclinedImage writes its declinedPending fence must already
+		// have persisted preflight=declined on disk immediately after chat.preflight returned false.
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		expect(preflightCalls).toBe(1);
+		expect(preparations).toBe(0);
+		expect(persistedOnDiskBeforeCompletion).toMatchObject({ messageId: id, channelId, preflight: "declined" });
+
+		// After restart with an open engagement policy, recovery must repair context only
+		// without re-probing preflight or promoting the image into a turn.
+		abortOnDeclinedPending = false;
+		policyEngages = true;
+		const restartedRequests: Array<{ verb: string; params: any }> = [];
+		let restartedPreflights = 0;
+		const restarted = gateway(
+			cursorPath,
+			async () => channel,
+			restartedRequests,
+			{ [channelId]: { engagement: "open" } },
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const contextOnly = (params as { engagement?: { contextOnly?: boolean } }).engagement?.contextOnly === true;
+				if (contextOnly) return { engaged: false, turnId: null };
+				return { engaged: policyEngages, turnId: policyEngages ? "promoted" : null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => {
+				restartedPreflights++;
+				return { engaged: policyEngages };
+			},
+		);
+		expect(await bounded(restarted.processImage(message as never, engagement!))).toBe("acked");
+		expect(restartedPreflights).toBe(0);
+		expect(preparations).toBe(0);
+		const sends = restartedRequests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		expect(sends[0]?.params.images).toBeUndefined();
+	} finally {
+		putSpy.mockRestore();
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("preflight decline stays fail-closed on same-process retry when both local write and gateway context fail", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-declined-fail-closed-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const channelId = "preflight-decline-fail-closed";
+	const id = snowflakeFromTimestamp(Date.now() - 30_000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	let policyEngages = false;
+	let failDeclinedWrite = true;
+	let failGatewayContext = true;
+	let preparations = 0;
+	let preflightCalls = 0;
+	const originalPut = ImageOutbox.prototype.put;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+		admission?: { readonly authorized?: boolean },
+	) {
+		if (failDeclinedWrite && entry.messageId === id && entry.preflight === "declined")
+			throw Object.assign(new Error("EIO: disk full"), { code: "EIO" });
+		return originalPut.call(this, entry, admission);
+	});
+	try {
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []),
+				},
+			}),
+			requests,
+			{ [channelId]: { engagement: "open" } },
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const contextOnly = (params as { engagement?: { contextOnly?: boolean } }).engagement?.contextOnly === true;
+				if (contextOnly) {
+					if (failGatewayContext) throw new ProtocolError("verb_failed", "gateway temporarily unavailable");
+					return { engaged: false, turnId: null };
+				}
+				return { engaged: policyEngages, turnId: policyEngages ? "promoted" : null };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => {
+				preflightCalls++;
+				return { engaged: policyEngages };
+			},
+		);
+		const engagement = decideInbound(message as never, bot, { [channelId]: { engagement: "open" } });
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		expect(preflightCalls).toBe(1);
+		expect(preparations).toBe(0);
+
+		// Even after policy flips to engaged and storage recovers, retry must stay context-only.
+		policyEngages = true;
+		failDeclinedWrite = false;
+		failGatewayContext = false;
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		expect(preflightCalls).toBe(1);
+		expect(preparations).toBe(0);
+		const engagedSends = requests.filter(
+			(entry) => entry.verb === "chat.send" && entry.params.engagement?.contextOnly !== true,
+		);
+		expect(engagedSends).toHaveLength(0);
+	} finally {
+		putSpy.mockRestore();
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });
 	}
