@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, rmdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliRunner } from "@gajae-gateway/subsession";
 import {
 	parseSessionCgroupRecord,
+	SESSION_CGROUP_DIR_ENV,
 	SessionCgroupManager,
 	sessionCgroupIdentity,
 	sessionCgroupMetaKey,
@@ -683,6 +684,97 @@ test("containment discovery rejects a delegated directory that cannot support se
 		).toBeUndefined();
 	} finally {
 		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("containment discovery keeps lane hosts outside the gateway unit kill boundary", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-session-boundary-"));
+	const mountPoint = join(root, "cgroup");
+	const procSelf = join(root, "proc", "self");
+	const sliceDir = join(mountPoint, "user.slice", "user-1000.slice", "user@1000.service", "app.slice");
+	const gatewayUnit = join(sliceDir, "gajaeway-gateway.service");
+	const gatewayChild = join(gatewayUnit, "nested");
+	const brokerUnit = join(sliceDir, "gajaeway-broker.service");
+	const externalSlice = join(mountPoint, "gajaeway-sessions.slice");
+	const symlinkIntoGateway = join(mountPoint, "escape-link");
+	await mkdir(procSelf, { recursive: true });
+	await mkdir(gatewayChild, { recursive: true });
+	await mkdir(externalSlice, { recursive: true });
+	await symlink(gatewayUnit, symlinkIntoGateway);
+	const realMount = await realpath(mountPoint);
+	await writeFile(
+		join(procSelf, "cgroup"),
+		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/gajaeway-gateway.service\n",
+		"utf8",
+	);
+	await writeFile(join(procSelf, "mountinfo"), `42 1 0:30 / ${realMount} rw - cgroup2 cgroup2 rw\n`, "utf8");
+
+	const usable = async () => true;
+	try {
+		// Without a sibling broker unit or explicit external directory, discovery fails closed
+		// instead of placing active lane hosts inside gajaeway-gateway.service.
+		expect(
+			await SessionCgroupManager.discover({
+				platform: "linux",
+				procRoot: join(root, "proc"),
+				env: {},
+				probeDelegation: usable,
+			}),
+		).toBeUndefined();
+
+		// Explicit GAJAEWAY_SESSION_CGROUP_DIR pointing to the gateway unit, its child,
+		// or a symlink to it is rejected fail-closed.
+		for (const badPath of [gatewayUnit, gatewayChild, symlinkIntoGateway]) {
+			expect(
+				await SessionCgroupManager.discover({
+					platform: "linux",
+					procRoot: join(root, "proc"),
+					env: { [SESSION_CGROUP_DIR_ENV]: badPath },
+					probeDelegation: usable,
+				}),
+			).toBeUndefined();
+		}
+
+		// Explicit GAJAEWAY_SESSION_CGROUP_DIR strictly outside the gateway unit is accepted.
+		const external = await SessionCgroupManager.discover({
+			platform: "linux",
+			procRoot: join(root, "proc"),
+			env: { [SESSION_CGROUP_DIR_ENV]: externalSlice },
+			probeDelegation: usable,
+		});
+		expect(external).toBeDefined();
+		expect(external?.basePath).toBe(await realpath(externalSlice));
+
+		// With the sibling gajaeway-broker.service cgroup present, default systemd discovery
+		// selects the broker unit rather than gajaeway-gateway.service.
+		await mkdir(brokerUnit, { recursive: true });
+		const siblingBroker = await SessionCgroupManager.discover({
+			platform: "linux",
+			procRoot: join(root, "proc"),
+			env: {},
+			probeDelegation: usable,
+		});
+		expect(siblingBroker).toBeDefined();
+		expect(siblingBroker?.basePath).toBe(await realpath(brokerUnit));
+
+		// Non-gateway service units never fall back to their own cgroup without an explicit external base.
+		const customUnit = join(sliceDir, "custom-gateway.service");
+		await mkdir(customUnit, { recursive: true });
+		await writeFile(
+			join(procSelf, "cgroup"),
+			"0::/user.slice/user-1000.slice/user@1000.service/app.slice/custom-gateway.service\n",
+			"utf8",
+		);
+		expect(
+			await SessionCgroupManager.discover({
+				platform: "linux",
+				procRoot: join(root, "proc"),
+				env: {},
+				probeDelegation: usable,
+			}),
+		).toBeUndefined();
+	} finally {
+		await rm(root, { recursive: true, force: true });
 	}
 });
 

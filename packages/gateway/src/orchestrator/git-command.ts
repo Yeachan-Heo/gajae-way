@@ -122,7 +122,9 @@ export async function integrationProofUrl(
 	}
 	if (isScpLikeGitUrl(cleaned)) return cleaned;
 	try {
-		return new URL(cleaned).hostname ? cleaned : undefined;
+		const url = new URL(cleaned);
+		if (url.protocol === "file:" || !url.hostname) return undefined;
+		return cleaned;
 	} catch {
 		return undefined;
 	}

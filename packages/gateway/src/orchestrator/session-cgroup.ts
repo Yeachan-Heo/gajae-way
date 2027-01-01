@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, lstat, mkdir, readdir, readFile, rmdir, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { access, lstat, mkdir, readdir, readFile, realpath, rmdir, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /**
  * Durable identity of a per-session cgroup v2 directory. `path`, `dev`, and
@@ -31,15 +31,25 @@ export interface SessionCgroupScope {
 export interface SessionCgroupManagerOptions {
 	readonly mountPoint?: string;
 	readonly relativePath?: string;
+	/** Explicit delegated cgroup directory outside the gateway's own cgroup. */
+	readonly basePath?: string;
+	readonly env?: NodeJS.ProcessEnv;
 	readonly procRoot?: string;
 	/** Platform under test; production discovery always reads `process.platform`. */
 	readonly platform?: NodeJS.Platform;
+	/** Test seam for delegation usability checks on synthetic cgroup fixtures. */
+	readonly probeDelegation?: (basePath: string) => Promise<boolean>;
 	readonly now?: () => number;
 	readonly sleep?: (ms: number) => Promise<void>;
 	readonly killTimeoutMs?: number;
 	readonly killPollMs?: number;
 	readonly maxMigrationPasses?: number;
 }
+
+/** Explicit delegated cgroup v2 directory outside the gateway's own cgroup boundary. */
+export const SESSION_CGROUP_DIR_ENV = "GAJAEWAY_SESSION_CGROUP_DIR";
+const GATEWAY_SERVICE_CGROUP = "gajaeway-gateway.service";
+const BROKER_SERVICE_CGROUP = "gajaeway-broker.service";
 
 export type SessionContainmentProvider = "cgroup" | "none";
 
@@ -169,6 +179,20 @@ function relativeToMount(root: string, selfPath: string): string | undefined {
 function validCgroupPathWithin(base: string, target: string): boolean {
 	const rel = relative(base, target);
 	return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function isSameOrDescendant(ancestor: string, target: string): boolean {
+	return target === ancestor || validCgroupPathWithin(ancestor, target);
+}
+
+async function resolveRealCgroupDir(path: string): Promise<string | undefined> {
+	try {
+		const stat = await lstat(path);
+		if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
+		return await realpath(path);
+	} catch {
+		return undefined;
+	}
 }
 
 function sessionCgroupName(identity: string): string {
@@ -372,6 +396,7 @@ function parsePopulated(events: string): number | undefined {
 export class SessionCgroupManager {
 	readonly #mountPoint: string;
 	readonly #basePath: string;
+	readonly #selfBasePath: string | undefined;
 	readonly #procRoot: string;
 	readonly #now: () => number;
 	readonly #sleep: (ms: number) => Promise<void>;
@@ -379,9 +404,16 @@ export class SessionCgroupManager {
 	readonly #killPollMs: number;
 	readonly #maxMigrationPasses: number;
 
-	private constructor(mountPoint: string, basePath: string, procRoot: string, options: SessionCgroupManagerOptions) {
+	private constructor(
+		mountPoint: string,
+		basePath: string,
+		procRoot: string,
+		options: SessionCgroupManagerOptions,
+		selfBasePath?: string,
+	) {
 		this.#mountPoint = mountPoint;
 		this.#basePath = basePath;
+		this.#selfBasePath = selfBasePath;
 		this.#procRoot = procRoot;
 		this.#now = options.now ?? (() => Date.now());
 		this.#sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
@@ -391,8 +423,13 @@ export class SessionCgroupManager {
 	}
 
 	/**
-	 * Discovers the current process's cgroup v2 mount and delegated directory.
-	 * Returns undefined when cgroup v2 is unavailable so callers fail closed.
+	 * Discovers a delegated cgroup v2 directory strictly outside the gateway's
+	 * own cgroup kill boundary: either an explicit `GAJAEWAY_SESSION_CGROUP_DIR`
+	 * (`options.basePath`) or, for the generated `gajaeway-gateway.service` unit,
+	 * the sibling `gajaeway-broker.service` cgroup. Never places persistent lane
+	 * hosts inside the gateway's own cgroup (where `KillMode=mixed` would SIGKILL
+	 * active hosts during a gateway-only restart). Returns undefined fail-closed
+	 * when no safe delegated cgroup v2 boundary is usable.
 	 */
 	static async discover(options: SessionCgroupManagerOptions = {}): Promise<SessionCgroupManager | undefined> {
 		const platform = options.platform ?? process.platform;
@@ -400,38 +437,70 @@ export class SessionCgroupManager {
 		// discovery returns undefined so every caller fails closed.
 		if (platform !== "linux" && options.mountPoint === undefined) return undefined;
 		const procRoot = options.procRoot ?? "/proc";
+		const env = options.env ?? process.env;
+		const probeDelegation = options.probeDelegation ?? cgroupDelegationUsable;
 		let mountPoint = options.mountPoint;
-		let relativePath = options.relativePath;
-		if (mountPoint === undefined || relativePath === undefined) {
-			try {
-				const [selfRaw, mountRaw] = await Promise.all([
-					readFile(join(procRoot, "self", "cgroup"), "utf8"),
-					readFile(join(procRoot, "self", "mountinfo"), "utf8"),
-				]);
-				const selfPath = parseSelfCgroupPath(selfRaw);
+		let selfRelative: string | undefined;
+		try {
+			const [selfRaw, mountRaw] = await Promise.all([
+				readFile(join(procRoot, "self", "cgroup"), "utf8"),
+				mountPoint === undefined ? readFile(join(procRoot, "self", "mountinfo"), "utf8") : Promise.resolve(undefined),
+			]);
+			const selfPath = parseSelfCgroupPath(selfRaw);
+			if (mountRaw !== undefined) {
 				const mount = parseCgroup2MountInfo(mountRaw);
 				if (selfPath === undefined || mount === undefined) return undefined;
-				const relativeSelf = relativeToMount(mount.root, selfPath);
-				if (relativeSelf === undefined) return undefined;
-				mountPoint ??= mount.mountPoint;
-				relativePath ??= relativeSelf;
-			} catch {
+				selfRelative = relativeToMount(mount.root, selfPath);
+				if (selfRelative === undefined) return undefined;
+				mountPoint = mount.mountPoint;
+			} else if (selfPath !== undefined) {
+				selfRelative = selfPath;
+			}
+		} catch {
+			if (mountPoint === undefined) return undefined;
+		}
+		if (mountPoint === undefined) return undefined;
+		const resolvedMount = resolve(mountPoint);
+		const canonicalMount = await resolveRealCgroupDir(resolvedMount);
+		if (canonicalMount === undefined) return undefined;
+		const selfBasePath =
+			selfRelative === undefined
+				? undefined
+				: resolve(resolvedMount, `.${selfRelative.startsWith("/") ? selfRelative : `/${selfRelative}`}`);
+		const canonicalSelfBasePath =
+			selfBasePath === undefined ? undefined : await realpath(selfBasePath).catch(() => selfBasePath);
+
+		let candidateBase: string | undefined;
+		if (options.relativePath !== undefined) {
+			candidateBase = resolve(
+				resolvedMount,
+				`.${options.relativePath.startsWith("/") ? options.relativePath : `/${options.relativePath}`}`,
+			);
+		} else {
+			const configured = (options.basePath ?? env[SESSION_CGROUP_DIR_ENV])?.trim();
+			if (configured !== undefined && configured.length > 0) {
+				if (!isAbsolute(configured)) return undefined;
+				candidateBase = resolve(configured);
+			} else if (selfBasePath !== undefined && basename(selfBasePath) === GATEWAY_SERVICE_CGROUP) {
+				// Generated systemd layout: place lane-session cgroups inside the sibling
+				// broker unit so a gateway-only restart (KillMode=mixed) preserves active
+				// hosts while broker shutdown (KillMode=control-group) still reaps them.
+				candidateBase = join(dirname(selfBasePath), BROKER_SERVICE_CGROUP);
+			} else {
 				return undefined;
 			}
 		}
-		const resolvedMount = resolve(mountPoint);
-		const basePath = resolve(resolvedMount, `.${relativePath.startsWith("/") ? relativePath : `/${relativePath}`}`);
-		if (!validCgroupPathWithin(resolvedMount, basePath) && basePath !== resolvedMount) return undefined;
+		// Never place persistent lane hosts inside the gateway's own cgroup subtree.
+		if (selfBasePath !== undefined && isSameOrDescendant(selfBasePath, candidateBase)) return undefined;
+		const canonicalBase = await resolveRealCgroupDir(candidateBase);
+		if (canonicalBase === undefined) return undefined;
+		if (!validCgroupPathWithin(canonicalMount, canonicalBase) && canonicalBase !== canonicalMount) return undefined;
+		if (canonicalSelfBasePath !== undefined && isSameOrDescendant(canonicalSelfBasePath, canonicalBase))
+			return undefined;
 		// The delegated directory must itself be a real cgroup v2 directory and
 		// support the session boundary operations the manager later relies on.
-		try {
-			const stat = await lstat(basePath);
-			if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
-		} catch {
-			return undefined;
-		}
-		if (!(await cgroupDelegationUsable(basePath))) return undefined;
-		return new SessionCgroupManager(resolvedMount, basePath, procRoot, options);
+		if (!(await probeDelegation(canonicalBase))) return undefined;
+		return new SessionCgroupManager(canonicalMount, canonicalBase, procRoot, options, canonicalSelfBasePath);
 	}
 
 	get basePath(): string {
@@ -475,10 +544,14 @@ export class SessionCgroupManager {
 	async #verifyRecord(record: SessionCgroupRecord, requireKillWritable: boolean): Promise<boolean> {
 		if (!isAbsolute(record.path) || !validCgroupPathWithin(this.#mountPoint, record.path)) return false;
 		if (!validCgroupPathWithin(this.#basePath, record.path)) return false;
+		if (this.#selfBasePath !== undefined && isSameOrDescendant(this.#selfBasePath, record.path)) return false;
 		try {
 			const stat = await lstat(record.path);
 			if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
 			if (stat.dev !== record.dev || stat.ino !== record.ino) return false;
+			const canonical = await realpath(record.path);
+			if (!validCgroupPathWithin(this.#basePath, canonical)) return false;
+			if (this.#selfBasePath !== undefined && isSameOrDescendant(this.#selfBasePath, canonical)) return false;
 			await access(join(record.path, CGROUP_PROCS), constants.R_OK | constants.W_OK);
 			await access(join(record.path, CGROUP_EVENTS), constants.R_OK);
 			if (requireKillWritable) await access(join(record.path, CGROUP_KILL), constants.W_OK);

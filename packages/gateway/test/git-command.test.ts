@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { ProtocolError } from "@gajae-gateway/protocol";
 import {
 	credentialFreeIntegrationUrl,
@@ -74,6 +75,29 @@ test("username-free scp remotes are accepted as provenance and SSH origins", asy
 	expect(isSshIntegrationUrl("https://vcs.example/project.git")).toBe(false);
 	expect(isSshIntegrationUrl("C:project")).toBe(false);
 	expect(await integrationProofUrl("https://user@vcs.example/project.git")).toBeUndefined();
+});
+
+test("non-local file URLs are rejected instead of bypassing bare-repository validation", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gjc-git-file-url-"));
+	cleanups.push(async () => rm(root, { recursive: true, force: true }));
+	const nonBare = join(root, "non-bare");
+	const bare = join(root, "bare.git");
+	await mkdir(nonBare);
+	await mkdir(bare);
+	expect((await runGit(["init", nonBare])).exitCode).toBe(0);
+	expect((await runGit(["init", "--bare", bare])).exitCode).toBe(0);
+
+	// Non-local file://authority/path URLs must never fall through to the generic hostname check.
+	expect(await integrationProofUrl(`file://remote.example${nonBare}`)).toBeUndefined();
+	expect(await integrationProofUrl(`file://remote.example${nonBare}`, { allowMissingLocal: true })).toBeUndefined();
+	expect(await integrationProofUrl(`file://remote.example${bare}`)).toBeUndefined();
+	expect(await integrationProofUrl(`file://remote.example${bare}`, { allowMissingLocal: true })).toBeUndefined();
+
+	// Canonical local file URLs still undergo bare-repository validation.
+	expect(await integrationProofUrl(pathToFileURL(nonBare).href)).toBeUndefined();
+	expect(await integrationProofUrl(pathToFileURL(nonBare).href, { allowMissingLocal: true })).toBeUndefined();
+	expect(await integrationProofUrl(pathToFileURL(bare).href)).toBe(pathToFileURL(bare).href);
+	expect(await integrationProofUrl(`file://localhost${bare}`)).toBe(`file://localhost${bare}`);
 });
 
 test("runGit returns the exit code and output of a command that finishes in time", async () => {
