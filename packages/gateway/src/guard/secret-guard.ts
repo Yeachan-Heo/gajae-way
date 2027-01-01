@@ -814,77 +814,79 @@ export class SecretGuard {
 		const now = this.#now();
 		if (now - this.#loadedAt < this.#reloadMs) return;
 		this.#loadedAt = now;
-		// When there are no dynamic values and the static files/DBs/env haven't changed on disk,
-		// skip re-reading files, opening SQLite, and rebuilding the window sets.
-		if (!this.#sources.dynamicValues) {
-			const signature = staticSourceSignature(this.#sources);
-			if (signature === this.#lastSourceSignature) return;
-			this.#lastSourceSignature = signature;
-		} else {
-			this.#lastSourceSignature = undefined;
-		}
-		const { staticValues, dynamicValues } = collectSplitSecretValues(this.#sources);
-		const windows = new Set<string>();
-		const windowPrefixes = new Set<number>();
-		const shortValues = new Set<string>();
-		const shortByLength = new Map<number, Set<string>>();
-		const exactLargeTokens = new Set<string>();
-		const addShort = (normalizedForm: string) => {
-			if (normalizedForm.length === 0) return;
-			shortValues.add(normalizedForm);
-			const cpLen = codePointLength(normalizedForm);
-			let bucket = shortByLength.get(cpLen);
-			if (!bucket) {
-				bucket = new Set<string>();
-				shortByLength.set(cpLen, bucket);
+		withMainThreadOperation("secret_guard.refresh", () => {
+			// When there are no dynamic values and the static files/DBs/env haven't changed on disk,
+			// skip re-reading files, opening SQLite, and rebuilding the window sets.
+			if (!this.#sources.dynamicValues) {
+				const signature = staticSourceSignature(this.#sources);
+				if (signature === this.#lastSourceSignature) return;
+				this.#lastSourceSignature = signature;
+			} else {
+				this.#lastSourceSignature = undefined;
 			}
-			bucket.add(normalizedForm);
-		};
-		const indexFullSecret = (value: string) => {
-			const normalized = normalize(value);
-			if (normalized.length < WINDOW) {
-				for (const form of shortSecretForms(value)) addShort(normalize(form));
-				return;
-			}
-			for (const form of secretForms(value)) {
-				addWindows(windows, windowPrefixes, form);
-				// A 15-character prefix or suffix of a longer secret is one character
-				// shy of a window and would otherwise survive progress redaction.
-				const chars = Array.from(normalize(form));
-				if (chars.length >= WINDOW - 1) {
-					addShort(chars.slice(0, WINDOW - 1).join(""));
-					addShort(chars.slice(-(WINDOW - 1)).join(""));
+			const { staticValues, dynamicValues } = collectSplitSecretValues(this.#sources);
+			const windows = new Set<string>();
+			const windowPrefixes = new Set<number>();
+			const shortValues = new Set<string>();
+			const shortByLength = new Map<number, Set<string>>();
+			const exactLargeTokens = new Set<string>();
+			const addShort = (normalizedForm: string) => {
+				if (normalizedForm.length === 0) return;
+				shortValues.add(normalizedForm);
+				const cpLen = codePointLength(normalizedForm);
+				let bucket = shortByLength.get(cpLen);
+				if (!bucket) {
+					bucket = new Set<string>();
+					shortByLength.set(cpLen, bucket);
+				}
+				bucket.add(normalizedForm);
+			};
+			const indexFullSecret = (value: string) => {
+				const normalized = normalize(value);
+				if (normalized.length < WINDOW) {
+					for (const form of shortSecretForms(value)) addShort(normalize(form));
+					return;
+				}
+				for (const form of secretForms(value)) {
+					addWindows(windows, windowPrefixes, form);
+					// A 15-character prefix or suffix of a longer secret is one character
+					// shy of a window and would otherwise survive progress redaction.
+					const chars = Array.from(normalize(form));
+					if (chars.length >= WINDOW - 1) {
+						addShort(chars.slice(0, WINDOW - 1).join(""));
+						addShort(chars.slice(-(WINDOW - 1)).join(""));
+					}
+				}
+			};
+			for (const value of staticValues) indexFullSecret(value);
+			let uniqueDynamic = 0;
+			if (dynamicValues.size <= MAX_EXPANDED_DYNAMIC_VALUES) {
+				for (const value of dynamicValues) {
+					if (!staticValues.has(value)) {
+						uniqueDynamic++;
+						indexFullSecret(value);
+					}
+				}
+			} else {
+				for (const value of dynamicValues) {
+					if (!staticValues.has(value)) {
+						uniqueDynamic++;
+						exactLargeTokens.add(normalize(value));
+					}
 				}
 			}
-		};
-		for (const value of staticValues) indexFullSecret(value);
-		let uniqueDynamic = 0;
-		if (dynamicValues.size <= MAX_EXPANDED_DYNAMIC_VALUES) {
-			for (const value of dynamicValues) {
-				if (!staticValues.has(value)) {
-					uniqueDynamic++;
-					indexFullSecret(value);
-				}
-			}
-		} else {
-			for (const value of dynamicValues) {
-				if (!staticValues.has(value)) {
-					uniqueDynamic++;
-					exactLargeTokens.add(normalize(value));
-				}
-			}
-		}
-		const totalKnown = staticValues.size + uniqueDynamic;
-		const changed = totalKnown !== this.#known;
-		this.#windows = windows;
-		this.#windowPrefixes = windowPrefixes;
-		this.#shortValues = shortValues;
-		this.#shortByLength = shortByLength;
-		this.#shortLengths = [...shortByLength.keys()].sort((a, b) => a - b);
-		this.#exactLargeTokens = exactLargeTokens;
-		this.#windowTrie = undefined;
-		this.#known = totalKnown;
-		if (changed) this.#log(`secret_guard_loaded known=${totalKnown}`);
+			const totalKnown = staticValues.size + uniqueDynamic;
+			const changed = totalKnown !== this.#known;
+			this.#windows = windows;
+			this.#windowPrefixes = windowPrefixes;
+			this.#shortValues = shortValues;
+			this.#shortByLength = shortByLength;
+			this.#shortLengths = [...shortByLength.keys()].sort((a, b) => a - b);
+			this.#exactLargeTokens = exactLargeTokens;
+			this.#windowTrie = undefined;
+			this.#known = totalKnown;
+			if (changed) this.#log(`secret_guard_loaded known=${totalKnown}`);
+		});
 	}
 }
 

@@ -74,6 +74,7 @@ import {
 	laneLastCommits,
 	laneSystemNotice,
 	reportText,
+	resolveServiceDirectory,
 	WorkLaneManager,
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
@@ -7838,6 +7839,32 @@ test("legacy report revalidation preserves facts suffix for mixed and reported-s
 	).toBe(
 		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_error exit=unknown",
 	);
+	expect(
+		reclassifyLegacyWorkReportText(
+			`[lane a] completed: ${silent} head=1234567890ab pushed=true completion_check_timeout_containment_incomplete`,
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+		),
+	).toBe(
+		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_timeout_containment_incomplete",
+	);
+	for (const token of [
+		"completion_check_timeout_containment_incomplete",
+		"completion_check_error exit=2_containment_incomplete",
+	]) {
+		expect(
+			reclassifyLegacyWorkReportText(`[lane a] completed: ${silent} head=1234567890ab pushed=true ${token}`, {
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: null,
+				reportedSilence: true,
+			}),
+		).toBe(`[lane a] completed: lane ended with no text ${token}`);
+	}
 	const clippedPrefix = `HEAD:${Array.from({ length: 1000 }, () => "가").join("")}`;
 	const status = " head=1234567890ab pushed=true completion_check_waiting";
 	expect(
@@ -19141,6 +19168,82 @@ test("issue #480: the production service directory is this source checkout, not 
 	expect(getServiceDirectory()).not.toBe(dirname(process.execPath));
 });
 
+test("issue #480: a source-mode git timeout retains the verified checkout root", () => {
+	const sourceModuleDir = join(import.meta.dir, "../src/orchestrator");
+	const root = Bun.spawnSync(["git", "-C", import.meta.dir, "rev-parse", "--show-toplevel"])
+		.stdout.toString()
+		.trim();
+	const serviceDirectory = resolveServiceDirectory(sourceModuleDir, {
+		gitTopLevel: () => {
+			throw new Error("git rev-parse timed out");
+		},
+	});
+	expect(serviceDirectory).toBe(root);
+	expect(serviceDirectory).not.toBe(sourceModuleDir);
+	expect(() => assertOutsideServiceDirectory(serviceDirectory, root, "probe")).toThrow();
+});
+
+test("issue #480: source outside any checkout still resolves when git fails", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-unverified-"));
+	try {
+		const moduleDir = join(directory, "packages", "gateway", "src", "orchestrator");
+		await mkdir(moduleDir, { recursive: true });
+		const serviceDirectory = resolveServiceDirectory(moduleDir, {
+			gitTopLevel: () => {
+				throw new Error("not a git repository");
+			},
+		});
+		expect(serviceDirectory).toBe(moduleDir);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("issue #480: an embedded git timeout resolves the executable's nearest checkout root", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-embedded-"));
+	try {
+		const checkout = join(directory, "checkout");
+		const dist = join(checkout, "dist");
+		await mkdir(dist, { recursive: true });
+		await mkdir(join(checkout, ".git"));
+		const binary = join(dist, "gajaeway-gateway");
+		await writeFile(binary, "");
+		const installedAt = join(directory, "bin", "gajaeway-gateway");
+		await mkdir(dirname(installedAt), { recursive: true });
+		await symlink(binary, installedAt);
+		const serviceDirectory = resolveServiceDirectory("/$bunfs/root", {
+			execPath: installedAt,
+			gitTopLevel: () => {
+				throw new Error("git rev-parse timed out");
+			},
+		});
+		const root = await realpath(checkout);
+		expect(serviceDirectory).toBe(root);
+		expect(() => assertOutsideServiceDirectory(serviceDirectory, root, "probe")).toThrow();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("issue #480: an embedded binary outside any checkout still resolves its own directory", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-standalone-"));
+	try {
+		const binDir = join(directory, "bin");
+		await mkdir(binDir, { recursive: true });
+		const binary = join(binDir, "gajaeway-gateway");
+		await writeFile(binary, "");
+		const serviceDirectory = resolveServiceDirectory("/$bunfs/root", {
+			execPath: binary,
+			gitTopLevel: () => {
+				throw new Error("not a git repository");
+			},
+		});
+		expect(serviceDirectory).toBe(await realpath(binDir));
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("issue #579: a compiled binary resolves the service directory from its own path, not the virtual module root", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gw-579-"));
 	try {
@@ -19512,7 +19615,19 @@ test("completion check: a waiting verdict settles with completion_check_waiting 
 
 for (const [outcome, token] of [
 	[{ kind: "unavailable", cause: "timeout" }, "completion_check_timeout"],
+	[
+		{ kind: "unavailable", cause: "timeout", containment: "incomplete" },
+		"completion_check_timeout_containment_incomplete",
+	],
 	[{ kind: "unavailable", cause: "abnormal_exit", exitCode: 2, detail: "usage" }, "completion_check_error exit=2"],
+	[
+		{ kind: "unavailable", cause: "abnormal_exit", exitCode: 2, containment: "incomplete" },
+		"completion_check_error exit=2_containment_incomplete",
+	],
+	[
+		{ kind: "unavailable", cause: "abnormal_exit", containment: "incomplete" },
+		"completion_check_error exit=unknown_containment_incomplete",
+	],
 	[{ kind: "unavailable", cause: "spawn_failed", detail: "ENOENT" }, "completion_check_spawn_failed"],
 ] as const) {
 	test(`completion check: ${outcome.cause} fails open and marks the report with ${token}`, async () => {

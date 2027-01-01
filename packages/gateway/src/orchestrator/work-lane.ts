@@ -714,20 +714,76 @@ type HelperJobsProbe =
  * Get the service directory where the gateway is running from.
  * This is the git root of the directory containing the running binary.
  */
-export function getServiceDirectory(): string {
-	// A source checkout runs this module from disk; a compiled binary embeds it under a
-	// virtual root, so fall back to the binary's own directory there. `process.execPath`
-	// alone is the bun runtime in a source checkout, never the service checkout.
-	// `existsSync` reports the virtual root as present, but it has no real path (issue #579).
-	const moduleDir = import.meta.dir;
-	const anchor = isEmbeddedModuleDir(moduleDir) ? dirname(process.execPath) : moduleDir;
+const SERVICE_DIRECTORY_GIT_TIMEOUT_MS = 5_000;
+
+function readGitToplevel(cwd: string): string {
+	return withMainThreadOperation("git.rev_parse_show_toplevel", () =>
+		execSync("git rev-parse --show-toplevel", {
+			cwd,
+			encoding: "utf-8",
+			timeout: SERVICE_DIRECTORY_GIT_TIMEOUT_MS,
+			killSignal: "SIGKILL",
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		}).trim(),
+	);
+}
+
+/** Walks from a source module directory to the nearest checkout root without invoking git. */
+function sourceCheckoutRoot(moduleDir: string): string | undefined {
+	let directory: string;
 	try {
-		return withMainThreadOperation("git.rev_parse_show_toplevel", () =>
-			execSync("git rev-parse --show-toplevel", { cwd: anchor, encoding: "utf-8" }).trim(),
-		);
+		directory = realpathSync(moduleDir);
 	} catch {
-		return anchor;
+		return undefined;
 	}
+	for (;;) {
+		if (existsSync(join(directory, ".git"))) return directory;
+		const parent = dirname(directory);
+		if (parent === directory) return undefined;
+		directory = parent;
+	}
+}
+
+export interface ServiceDirectoryOptions {
+	readonly gitTopLevel?: (cwd: string) => string;
+	/** The running executable; production uses `process.execPath`. */
+	readonly execPath?: string;
+}
+
+/** The directory the executable really lives in, resolving install symlinks when possible. */
+function executableDirectory(execPath: string): string {
+	try {
+		return dirname(realpathSync(execPath));
+	} catch {
+		return dirname(execPath);
+	}
+}
+
+/**
+ * Resolves the service checkout root. A source checkout runs this module from disk; a
+ * compiled binary embeds it under a virtual root, so fall back to the binary's own
+ * directory there. `process.execPath` alone is the bun runtime in a source checkout,
+ * never the service checkout. `existsSync` reports the virtual root as present, but it
+ * has no real path (issue #579).
+ *
+ * When git cannot answer, never let a nested directory stand in for the checkout root:
+ * both source and embedded modes fall back to the nearest `.git` ancestor of the
+ * module or executable real directory (#480). Without one there is no checkout root to
+ * protect, as when running from an extracted source archive or a standalone install.
+ */
+export function resolveServiceDirectory(moduleDir: string, options: ServiceDirectoryOptions = {}): string {
+	const embedded = isEmbeddedModuleDir(moduleDir);
+	const anchor = embedded ? executableDirectory(options.execPath ?? process.execPath) : moduleDir;
+	const readTopLevel = options.gitTopLevel ?? readGitToplevel;
+	try {
+		return readTopLevel(anchor);
+	} catch {
+		return sourceCheckoutRoot(anchor) ?? anchor;
+	}
+}
+
+export function getServiceDirectory(): string {
+	return resolveServiceDirectory(import.meta.dir);
 }
 
 /** Nearest existing ancestor's realpath with the missing tail re-appended. */
@@ -5504,13 +5560,14 @@ export class WorkLaneManager {
 			if (outcome.cause === "aborted") return undefined;
 			// The check's own failure never holds the lane: settle as if it had not run.
 			const detail = outcome.detail ? ` reason=${logDetail(outcome.detail)}` : "";
+			const containment = outcome.containment === "incomplete" ? "_containment_incomplete" : "";
 			if (outcome.cause === "abnormal_exit") {
 				const exit = outcome.exitCode ?? "unknown";
 				console.error(`completion_check_error ${subject} exit=${exit}${detail}`);
-				return { kind: "settle", token: `completion_check_error exit=${exit}` };
+				return { kind: "settle", token: `completion_check_error exit=${exit}${containment}` };
 			}
 			console.error(`completion_check_${outcome.cause} ${subject}${detail}`);
-			return { kind: "settle", token: `completion_check_${outcome.cause}` };
+			return { kind: "settle", token: `completion_check_${outcome.cause}${containment}` };
 		}
 		let retries: number;
 		try {
