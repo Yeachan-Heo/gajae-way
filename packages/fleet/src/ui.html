@@ -109,8 +109,7 @@ const button = (label, onclick, className = "") => el("button", { type: "button"
 const link = (href, label) => el("a", { href, target: "_blank", rel: "noreferrer", textContent: label });
 function mascot(name, size) {
 	const named = { red: "coral", orange: "tangerine", yellow: "lemon", green: "lime", blue: "cobalt", purple: "violet" }[name] ?? name;
-	const color = COLORS[[...name].reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) % 9973, 7) % COLORS.length];
-	return el("img", { src: `/mascot/${COLORS.includes(named) ? named : color}.jpg`, alt: "", width: size, height: size, className: "mascot" });
+	return el("img", { src: `/mascot/${COLORS.includes(named) ? named : "coral"}.jpg`, alt: "", width: size, height: size, className: "mascot" });
 }
 const item = (lead, title, detail, ...actions) => el("div", { className: "item" }, lead, el("div", {}, text("b", title), detail && text("p", detail, "dim")), ...actions);
 const MARKS = { ChatGPT: "codex", Claude: "claude", Google: "agy" };
