@@ -502,3 +502,74 @@ test("codex interim text is not delivered as the reply when the process ends wit
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+test("codex fetchAssistantSince preferSpoken treats a silent reply with MEDIA as deliverable", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-codex-spoken-media-"));
+	const workspace = join(home, "workspace");
+	const stateDir = join(home, "state");
+	await mkdir(workspace, { recursive: true });
+	await mkdir(stateDir, { recursive: true });
+	const client = new CliClient(
+		{ executable: join(home, "fake-codex"), stateDir, gatewayHome: home, cwd: workspace },
+		codexRuntimeAdapter,
+	);
+	const authority = { canonicalAgentDir: client.agentDir, identity: `codex:${client.agentDir}` };
+	const store = await Store.open(join(home, "gateway.db"), { authority });
+	try {
+		const port = new CliSessionPort({
+			gatewayHome: home,
+			workspace,
+			database: store,
+			client,
+			adapter: codexTurnAdapter({}),
+			authority,
+		});
+		const sessionId = "codex-media-session";
+		const now = Date.now();
+		const seed = (opRef: string, startedAt: number, replyText: string) =>
+			store.core.metaSet(
+				`codex_op:${sessionId}:${opRef}`,
+				JSON.stringify({
+					status: "terminal_ok",
+					commandId: `command-${opRef}`,
+					turnId: `turn-${opRef}`,
+					acceptedAt: startedAt,
+					startedAt,
+					terminalAt: startedAt + 1,
+					replyText,
+				}),
+			);
+		seed("op-interim", now - 2_000, "interim");
+		seed("op-silent-media", now - 1_000, "[SILENT] routine note\nMEDIA:/absolute/report.txt");
+		const target = { sessionId, repo: workspace, notBeforeMs: now - 5_000 };
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe(
+			"[SILENT] routine note\nMEDIA:/absolute/report.txt",
+		);
+		expect(
+			(
+				await port.fetchAssistantSince({
+					...target,
+					preferSpoken: true,
+					deliverable: (text) => !text.startsWith("[SILENT]"),
+				})
+			)?.text,
+		).toBe("interim");
+		store.core.metaSet(
+			`codex_op:${sessionId}:op-silent-media`,
+			JSON.stringify({
+				status: "terminal_ok",
+				commandId: "command-op-silent-media",
+				turnId: "turn-op-silent-media",
+				acceptedAt: now - 1_000,
+				startedAt: now - 1_000,
+				terminalAt: now - 999,
+				replyText: "[SILENT] routine note",
+			}),
+		);
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("interim");
+	} finally {
+		await client.stop();
+		store.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});

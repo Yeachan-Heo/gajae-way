@@ -418,6 +418,63 @@ test("restart recovery uses the stored deliver decision for both values", async 
 	}
 });
 
+test("recovery reclassifies persisted leading-silent monitor output before delivery", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-silent-recovery-"));
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "deliver-silent-recovery",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["silent.tick"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const eventId = crypto.randomUUID();
+		database.transaction((tx) => {
+			database!.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "silent.tick",
+				payloadJson: JSON.stringify({ id: eventId }),
+				firedAt: new Date().toISOString(),
+			});
+			database!.monitors.eventUpdate(tx, eventId, "failed");
+			database!.monitors.authoredOutputCreate(tx, eventId, "[SILENT] sensitive prose", true);
+		});
+		const delivered: ChatMessagePayload[] = [];
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "deliver-session" }),
+				respond: async () => {
+					throw new Error("recovery must not re-author persisted output");
+				},
+			}),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
+		});
+		await pipeline.reconcile();
+		await pipeline.drain();
+		expect(stage(database, eventId)).toBe("authored_no_delivery");
+		expect(database.monitors.authoredOutput(eventId)).toBe("[SILENT] sensitive prose");
+		expect(outboxTexts(database)).toEqual([]);
+		expect(delivered).toEqual([]);
+		const intent = database.memory.get(`monitor-event-intent:${eventId}`);
+		expect(JSON.parse(intent!.payload_json)).toMatchObject({ deliver: false });
+	} finally {
+		await pipeline?.drain();
+		pipeline?.dispose();
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("migration 74 backfills legacy authored outputs once from their pre-decision note", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-deliver-legacy-"));
 	const path = join(directory, "gateway.db");

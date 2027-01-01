@@ -404,16 +404,19 @@ failure references, remaining ranges and recovery claims in `monitor.inspect.cov
 On startup and each reconciliation sweep, a terminal successful event for the
 same monitor and event type subtracts only its explicitly declared range. Partial
 coverage splits the remainder. A successful unrelated poll, elapsed time and a
-`deliver:false` result alone do not resolve a gap. A routine `deliver:false`
-answer is not a failure and creates no gap; a bounded poll without a delivery
-target must record `deliver:true` with a substantive note to count as coverage
-evidence. Reconciling a terminal `authored_no_delivery` result with stored
-`deliver:false` waives its own pending interval as routine success without
-evidence: it removes that entry from pending (including entries persisted
-before upgrade), so `monitor.inspect` shows no obligation for it and
-`monitor.remove` is not blocked by it. A `deliver:false` result never closes an
-existing gap, and a gap already materialized before upgrade remains an
-obligation until resolved with evidence.
+`deliver:false` result (or a legacy `[SILENT]`, including a reply that begins with
+the marker, or blank success) alone do not resolve a gap. A routine
+`deliver:false` answer or legacy `[SILENT]`/blank success is not a failure and
+creates no gap; a bounded poll without a delivery target must record
+`deliver:true` with a substantive (nonempty, non-silent) note to count as
+coverage evidence. Reconciling a terminal `authored_no_delivery` result with
+stored `deliver:false` (or legacy silent/blank output) waives its own pending
+interval as routine success without evidence: it removes that entry from
+pending (including entries persisted before upgrade), so `monitor.inspect`
+shows no obligation for it and `monitor.remove` is not blocked by it. A
+`deliver:false`, silent or blank result never closes an existing gap, and a gap
+already materialized before upgrade remains an obligation until resolved with
+evidence.
 No recovery action or external side effect is replayed by coverage accounting.
 
 Previously reconciled successes also count against later gaps of the same type.

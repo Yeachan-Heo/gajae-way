@@ -24,7 +24,7 @@ import { type CliStreamEvent, type CliTurnDecoder, CliTurnFrameTranslator } from
 import type { CliTurnAdapter } from "./cli-turn-adapter";
 import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
-	isSilentReply,
+	isDeliverableReply,
 	PromptSubmissionDeadlineExpiredError,
 	processCommand,
 	type RunningHostJob,
@@ -1593,9 +1593,11 @@ export class CliSessionPort implements SessionPort {
 		notBeforeMs: number;
 		relay?: TailHandle;
 		preferSpoken?: boolean;
+		deliverable?: (text: string) => boolean;
 	}): Promise<LastAssistantResult | undefined> {
 		this.#database.bindings.assertAuthority(this.#authority);
 		await this.#awaitRecovery();
+		const deliverable = input.deliverable ?? isDeliverableReply;
 		const history = this.#sessionOperations.get(input.sessionId) ?? [];
 		let fallbackSilent: LastAssistantResult | undefined;
 		for (let i = history.length - 1; i >= 0; i--) {
@@ -1609,7 +1611,7 @@ export class CliSessionPort implements SessionPort {
 				complete: true,
 				...(op.stopReason ? { stopReason: op.stopReason } : {}),
 			};
-			if (!input.preferSpoken || !isSilentReply(op.replyText)) return result;
+			if (!input.preferSpoken || deliverable(op.replyText)) return result;
 			if (!fallbackSilent) fallbackSilent = result;
 		}
 		const persisted = this.#persistedOperationsForSession(input.sessionId);
@@ -1624,7 +1626,7 @@ export class CliSessionPort implements SessionPort {
 				complete: true,
 				...(op.stopReason ? { stopReason: op.stopReason } : {}),
 			};
-			if (!input.preferSpoken || !isSilentReply(op.replyText)) return result;
+			if (!input.preferSpoken || deliverable(op.replyText)) return result;
 			if (!fallbackSilent) fallbackSilent = result;
 		}
 		return fallbackSilent;
