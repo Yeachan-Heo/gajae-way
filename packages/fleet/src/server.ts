@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { AVATARS } from "../../cli/src/avatar";
 import { generateDiscordInviteUrl } from "../../cli/src/discord-setup";
 import { generateSlackManifestUrl } from "../../cli/src/slack-setup";
 import { API_FORMATS, assertCustomApi, type CustomApi, connectApi, listModels, setModel } from "./brain";
@@ -7,6 +8,9 @@ import { openChat } from "./chat";
 import { COPY_ENGINES, type CopyEngine, installLogin, readLocalLogin } from "./credentials";
 import type { ChatCredential, Fleet } from "./fleet";
 import { ENGINES, LOGIN_METHODS, type LoginSession, startLogin } from "./login";
+import agy from "./marks/agy.png" with { type: "file" };
+import claude from "./marks/claude.png" with { type: "file" };
+import codex from "./marks/codex.png" with { type: "file" };
 import {
 	createSlackApp,
 	type Fetcher,
@@ -31,6 +35,13 @@ export interface FleetServerOptions {
 	readonly fetcher?: Fetcher;
 	readonly readLocal?: (engine: CopyEngine) => Promise<string | undefined>;
 }
+
+const PICTURES: Readonly<Record<string, string>> = {
+	...Object.fromEntries(Object.entries(AVATARS).map(([color, path]) => [`/mascot/${color}.jpg`, path])),
+	"/mark/agy.png": agy,
+	"/mark/claude.png": claude,
+	"/mark/codex.png": codex,
+};
 
 class BadRequest extends Error {}
 
@@ -327,8 +338,13 @@ export function startFleetServer(options: FleetServerOptions) {
 						"cache-control": "no-store",
 						"referrer-policy": "no-referrer",
 						"content-security-policy":
-							"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+							"default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 					},
+				});
+			// Brand artwork, the same pictures the bots wear; nothing here is private.
+			if (Object.hasOwn(PICTURES, url.pathname))
+				return new Response(Bun.file(PICTURES[url.pathname] as string), {
+					headers: { "cache-control": "max-age=86400" },
 				});
 			if (!url.pathname.startsWith("/api/")) return new Response(null, { status: 404 });
 			if (!authorized(request)) return Response.json({ error: "unauthorized" }, { status: 401 });
