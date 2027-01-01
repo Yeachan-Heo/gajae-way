@@ -36,6 +36,12 @@ $HOME/.local/bin/gajaeway up --engine agy --open
 
 Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면, 설정이 아직 없는 홈에서 `$HOME/.local/bin/gajaeway up --engine agy --open`이 Slack **1클릭 App Manifest** 페이지를 열고, 로컬 레포를 스캔해 `SOUL.md` · `USER.md` · `AGENTS.md`를 생성한 뒤 브로커·게이트웨이·어댑터를 백그라운드로 띄우고 헬스체크까지 마칩니다.
 
+**앱으로 쓰고 싶다면** — Apple Silicon 맥에서 한 줄이면 가재를 발급하고 관리하는 창이 열립니다. 가재마다 전용 VM을 쓰거나, 내 리눅스 서버(SSH) · Kubernetes에 둘 수 있습니다. 자세한 내용은 [배포 가이드](docs/deployment.md#fleet-one-isolated-machine-per-gajae)를 참고하세요.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
+```
+
 > **이미 설정이 있는 경우:** `gajaeway up`의 설정 플래그(`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`)는 `$GAJAEWAY_HOME/config.json`이 없을 때만 setup으로 전달되며, 설정이 이미 있으면 무시됩니다. 설정을 바꾸려면 먼저 `gajaeway setup --engine agy --open`을 실행한 뒤 `gajaeway up`으로 스택을 시작하거나 재조정하세요.
 
 <details>
