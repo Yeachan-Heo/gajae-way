@@ -25,6 +25,8 @@ import {
 	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
+import { DeliveryService } from "../src/delivery/delivery";
+import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import type {
 	CompletionCheckClient,
@@ -71,12 +73,17 @@ import {
 	laneLastCommits,
 	laneSystemNotice,
 	reportText,
-	utf8Prefix,
 	WorkLaneManager,
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
 import { BrokerAuthorityError, Store } from "../src/store";
-import { WorkAttemptStateError, workAttemptDeliveryId, workAttemptReportId } from "../src/store/groups/work";
+import {
+	laneJobDatabaseId,
+	WorkAttemptStateError,
+	workAttemptDeliveryId,
+	workAttemptReportId,
+} from "../src/store/groups/work";
+import { reclassifyLegacyWorkReportText, utf8Prefix, visibleWorkOutput } from "../src/work-output";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 import {
 	createOwnedSessionFixture,
@@ -93,6 +100,11 @@ afterEach(async () => {
 const origin: OriginRef = { platform: "discord", kind: "dm", conversationId: "work-results", peerId: "owner" };
 const TEST_OPERATOR_TOKEN = "12".repeat(32);
 const TEST_OPERATOR_VERIFIER = createHash("sha256").update(TEST_OPERATOR_TOKEN).digest("hex");
+const LOCAL_OPERATOR_CONNECTION = {
+	sessionTokenDeclared: false,
+	adapterDeclared: false,
+	operatorAuthenticated: true,
+} as const;
 
 async function reportsAsOperator(f: Awaited<ReturnType<typeof fixture>>, params: Record<string, unknown>) {
 	const previous = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
@@ -2617,7 +2629,11 @@ test("dispose dry-run leaves journal state unchanged and live bindings reject", 
 	expect(await f.manager.dispose({ ...f.params, dryRun: true })).toMatchObject({ eligible: true });
 	expect(f.db.work.projectionRows()).toEqual(before);
 	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("dispose"), crypto.randomUUID()));
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
 	await expect(f.manager.dispose(f.params)).rejects.toThrow();
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION)).rejects.toThrow(
+		"unbound",
+	);
 	expect(f.job("dispose").state).toBe("awaiting_operator");
 });
 
@@ -2718,8 +2734,221 @@ test("dispose rejects live uncertain operation and unknown liveness", async () =
 	f.port.liveness = async () => ({ live: undefined, disowned: false });
 	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
 	f.port.liveness = async () => ({ live: undefined, disowned: true });
-	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("acceptUnprovenExit");
 	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose local-operator acceptUnprovenExit records a disowned session without exit proof (#1022)", async () => {
+	const f = await disposableFixture();
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	f.port.setHostExited(f.sessionId, false);
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: "true" }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toThrow("acceptUnprovenExit must be boolean");
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: false }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toThrow("acceptUnprovenExit");
+	const before = f.db.work.projectionRows();
+	const dry = await f.manager.dispose(
+		{ ...f.params, acceptUnprovenExit: true, dryRun: true },
+		LOCAL_OPERATOR_CONNECTION,
+	);
+	expect(dry).toMatchObject({
+		eligible: true,
+		dryRun: true,
+		disposition: { actor: "local-operator", executionEndUnproven: true },
+	});
+	expect(f.db.work.projectionRows()).toEqual(before);
+	expect(f.job("dispose").state).toBe("awaiting_operator");
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("acceptUnprovenExit");
+	const result = await f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION);
+	expect(result.disposition).toMatchObject({ actor: "local-operator", executionEndUnproven: true });
+	expect(f.job("dispose").state).toBe("disposed");
+	expect(f.job("dispose").disposition).toEqual(result.disposition);
+	expect((await f.manager.status({ name: "dispose" })).disposition).toEqual(result.disposition);
+	await expect(f.manager.dispose(f.params)).resolves.toMatchObject({
+		disposition: { executionEndUnproven: true },
+	});
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION),
+	).resolves.toEqual(result);
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: true, reason: "different" }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toThrow("conflicting disposition");
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: true, key: "different" }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toThrow("conflicting disposition");
+	const raw = new Database(join(f.directory, "gateway.db"));
+	try {
+		raw.exec("DELETE FROM lane_jobs");
+		f.db.replayJournal();
+		expect(f.job("dispose").state).toBe("disposed");
+		expect(f.job("dispose").disposition).toEqual(result.disposition);
+		expect(f.job("dispose").disposition?.executionEndUnproven).toBe(true);
+		expect(
+			raw.query("SELECT COUNT(*) AS count FROM work_journal WHERE event_type = 'lane_job_disposed'").get(),
+		).toEqual({ count: 1 });
+	} finally {
+		raw.close();
+	}
+});
+
+test("dispose acceptUnprovenExit still refuses live, correlated operation, unprovenDead and unanswerable probes", async () => {
+	const f = await disposableFixture();
+	f.port.setHostExited(f.sessionId, false);
+	const livenessCases: Array<{
+		label: string;
+		live: { live: boolean | undefined; disowned: boolean; unprovenDead?: true };
+	}> = [
+		{ label: "live", live: { live: true, disowned: false } },
+		{ label: "live-disowned", live: { live: true, disowned: true } },
+		{ label: "unprovenDead", live: { live: undefined, disowned: false, unprovenDead: true } },
+		{ label: "unprovenDead-disowned", live: { live: undefined, disowned: true, unprovenDead: true } },
+		{ label: "unanswerable", live: { live: undefined, disowned: false } },
+	];
+	for (const entry of livenessCases) {
+		f.port.liveness = async () => entry.live;
+		f.port.status = async () => {
+			throw new Error("offline");
+		};
+		await expect(
+			f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION),
+			`expected refusal for ${entry.label}`,
+		).rejects.toThrow("unproven");
+		expect(f.job("dispose").state).toBe("awaiting_operator");
+	}
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	for (const status of ["accepted", "in_flight"] as const) {
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status, clientRef: input.opRef },
+			summaryCompleted: false,
+		});
+		await expect(
+			f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION),
+		).rejects.toThrow("unproven");
+		expect(f.job("dispose").state).toBe("awaiting_operator");
+	}
+});
+
+test("dispose acceptUnprovenExit never marks a disposition backed by real proof", async () => {
+	const dead = await disposableFixture();
+	dead.port.liveness = async () => ({ live: false, disowned: false });
+	const deadResult = await dead.manager.dispose(
+		{ ...dead.params, acceptUnprovenExit: true },
+		LOCAL_OPERATOR_CONNECTION,
+	);
+	expect(dead.job("dispose").state).toBe("disposed");
+	expect("executionEndUnproven" in deadResult.disposition).toBe(false);
+
+	const hostExited = await disposableFixture();
+	hostExited.port.status = async () => {
+		throw new Error("offline");
+	};
+	hostExited.port.liveness = async () => ({ live: undefined, disowned: true });
+	hostExited.port.setHostExited(hostExited.sessionId, true);
+	const hostResult = await hostExited.manager.dispose(
+		{ ...hostExited.params, acceptUnprovenExit: true },
+		LOCAL_OPERATOR_CONNECTION,
+	);
+	expect(hostExited.job("dispose").state).toBe("disposed");
+	expect("executionEndUnproven" in hostResult.disposition).toBe(false);
+
+	const terminal = await disposableFixture();
+	terminal.port.liveness = async () => ({ live: undefined, disowned: true });
+	terminal.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			receiptState: "present",
+			clientRef: input.opRef,
+			outcome: { reason: "end_turn" },
+		},
+		summaryCompleted: true,
+	});
+	const terminalResult = await terminal.manager.dispose(
+		{ ...terminal.params, acceptUnprovenExit: true },
+		LOCAL_OPERATOR_CONNECTION,
+	);
+	expect(terminal.job("dispose").state).toBe("disposed");
+	expect("executionEndUnproven" in terminalResult.disposition).toBe(false);
+});
+
+test("dispose acceptUnprovenExit is rejected for persona and monitor callers", async () => {
+	const persona = await disposableFixture();
+	const ownerSession = crypto.randomUUID();
+	persona.setOwnerTarget(origin);
+	persona.db.transaction((tx) => persona.db.bindings.bind(tx, originKey(origin), ownerSession));
+	persona.port.liveness = async () => ({ live: undefined, disowned: true });
+	await expect(
+		persona.manager.dispose({ ...persona.params, callerSessionId: ownerSession, acceptUnprovenExit: true }),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	expect(persona.job("dispose").state).toBe("awaiting_operator");
+
+	const monitorFixture = await disposableFixture(false, {
+		name: "release",
+		repository: "https://github.com/acme/clawhip.git",
+	});
+	const monitor = createMonitorFixture(monitorFixture, {
+		id: "monitor-clawhip",
+		name: "repo-followup-clawhip",
+		eventType: "repo-followup.clawhip.hourly",
+		channelId: "clawhip-channel",
+		canonicalRepository: "acme/clawhip",
+	});
+	monitorFixture.port.setHostExited(monitorFixture.sessionId, true);
+	await expect(
+		monitorFixture.manager.dispose({
+			...monitorFixture.params,
+			callerSessionId: monitor.sessionId,
+			acceptUnprovenExit: true,
+		}),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	expect(monitorFixture.job("release").state).toBe("awaiting_operator");
+});
+
+test("dispose acceptUnprovenExit requires a verified local-operator connection for manager-direct callers", async () => {
+	const f = await disposableFixture();
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	f.port.setHostExited(f.sessionId, false);
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true })).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	const invalidConnections = [
+		{ sessionTokenDeclared: true, adapterDeclared: false, operatorAuthenticated: true },
+		{ sessionTokenDeclared: false, adapterDeclared: true, operatorAuthenticated: true },
+		{ sessionTokenDeclared: false, adapterDeclared: false, operatorAuthenticated: false },
+		{
+			sessionTokenDeclared: false,
+			adapterDeclared: false,
+			operatorAuthenticated: true,
+			principal: { originKey: originKey(origin), epoch: 0, sessionId: "stale-session" },
+		},
+	];
+	for (const connection of invalidConnections) {
+		await expect(
+			f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, connection),
+			JSON.stringify(connection),
+		).rejects.toMatchObject({ code: "unauthorized" });
+		expect(f.job("dispose").state).toBe("awaiting_operator");
+	}
+	await expect(
+		f.manager.dispose(f.params, { sessionTokenDeclared: false, adapterDeclared: false, operatorAuthenticated: false }),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose of a disowned-session lane clears its stale_session_identity gate (#1022)", async () => {
+	const f = await disposableFixture();
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	const before = new RuntimeCycleProjector(f.db, { queueDepth: 0 }).project();
+	expect(before.gates).toContain("stale_session_identity");
+	await f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION);
+	const after = new RuntimeCycleProjector(f.db, { queueDepth: 0 }).project();
+	expect(after.gates).not.toContain("stale_session_identity");
 });
 
 test("dispose accepts a broker-deleted session as proof the attempt ended (#1022)", async () => {
@@ -4133,12 +4362,13 @@ test("quarantine lift refuses terminal_uncertain recovery history until executio
 		await send(input);
 		throw new Error("lost send receipt after broker acceptance");
 	};
-	f.port.status = async () => {
-		throw new Error("offline");
-	};
-	f.port.liveness = async () => {
-		throw new Error("offline");
-	};
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "unknown" },
+		summaryCompleted: false,
+	});
+	// A broker verdict without process-exit proof ends the attempt as uncertain.
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
 	await expect(f.manager.start({ name: "interrupted", text: "work", cwd: f.directory })).rejects.toMatchObject({
 		code: "verb_failed",
 		detail: { reasonCode: "send_acceptance_uncertain" },
@@ -4148,7 +4378,13 @@ test("quarantine lift refuses terminal_uncertain recovery history until executio
 	const attempt = f.job("interrupted").attempts[0]!;
 	const runtime = f.db.work.workAttemptGet(attempt.opRef)!;
 	expect(runtime.sendPhase).not.toBe("accepted");
-	expect(runtime.terminal?.reasonCode).toBe("recovery_indeterminate");
+	expect(runtime.terminal?.reasonCode).toBe("session_disowned");
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
 	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("interrupted"), ""));
 	const jobId = laneJobIdentity("interrupted").jobId;
 	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
@@ -4392,6 +4628,9 @@ test("dispose rejects durable pending attempt dispatch", async () => {
 		}),
 	);
 	await expect(f.manager.dispose(f.params)).rejects.toThrow("dispatch pending");
+	await expect(f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION)).rejects.toThrow(
+		"dispatch pending",
+	);
 });
 
 test("dispose fixture batch accounts for 401 decisions and leaves 16 retained lanes untouched", async () => {
@@ -4432,8 +4671,15 @@ test("dispose fixture batch accounts for 401 decisions and leaves 16 retained la
 });
 
 async function until(predicate: () => boolean): Promise<void> {
-	for (let i = 0; i < 600 && !predicate(); i++) await Bun.sleep(5);
+	for (let i = 0; i < 2_000 && !predicate(); i++) await Bun.sleep(5);
 	expect(predicate()).toBe(true);
+}
+async function untilSettled(f: Awaited<ReturnType<typeof fixture>>, opRef: string, advance: () => void): Promise<void> {
+	await until(() => {
+		if (f.db.work.workAttemptGet(opRef)?.settledAt != null) return true;
+		advance();
+		return false;
+	});
 }
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -6302,6 +6548,12 @@ test("a nested report from an owned_uncertain held-wait source stays parked unti
 	});
 	if (!child.started) throw new Error("child did not start");
 	await until(() => f.job("child").state === "awaiting_operator");
+	// Hold admission moves the job to awaiting_operator before the cancelled
+	// terminal settles the attempt; wait for settlement so the resume cannot
+	// race the still-open attempt.
+	await until(() => f.db.work.workAttemptGet(child.opRef)?.settledAt !== null);
+	// This window is not needed for the resume; it only gives a wrongly
+	// released report time to wake or steer the parent before asserting.
 	await Bun.sleep(50);
 	expect(f.db.work.workAttemptGet(child.opRef)?.heldWaitAbort?.outcome).toBe("owned_uncertain");
 	const parkedReports = f.db.work.laneReportsByParent("parent");
@@ -6814,6 +7066,817 @@ for (const [label, text] of [
 		expect(f.db.outbox.rows()).toHaveLength(0);
 	});
 }
+
+test("a fenced [BREAK]/[SILENT] example keeps visible prose after the fence in work output", () => {
+	const raw = ["Protocol example:", "```text", "[BREAK]", "[SILENT]", "```", "visible answer after the fence"].join(
+		"\n",
+	);
+	expect(visibleWorkOutput(raw)).toBe(raw);
+	const report = `[lane a] completed: ${raw}`;
+	const output = {
+		disposition: "available" as const,
+		excerpt: raw,
+		proof: { byteLength: Buffer.byteLength(raw, "utf8") },
+	};
+	expect(reclassifyLegacyWorkReportText(report, output)).toBe(report);
+});
+
+test("fresh mixed [BREAK] output classifies each part before persistence and fallback formatting", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT] internal note\n[BREAK]\nvisible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.disposition).toBe("available");
+	expect(runtime.output.knownSilence).toBeNull();
+	expect(runtime.output.excerpt).toBe("[SILENT] internal note\n[BREAK]\nvisible answer");
+	expect(runtime.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+	expect(f.notices[0]?.text).not.toContain("internal note");
+	const rows = f.db.outbox.rows();
+	expect(rows).toHaveLength(1);
+	expect((JSON.parse(rows[0]!.payload_json) as { text: string }).text).toBe("[lane a] completed: visible answer");
+});
+
+test("clipped mixed work output omits a silent [BREAK] tail from reports and revalidation", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });
+	const result = await started(f, "a", origin);
+	const hidden = "h".repeat(3000);
+	f.port.complete(result.opRef, `visible answer\n[BREAK]\n${hidden}[SILENT]`);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.disposition).toBe("available");
+	expect(runtime.output.excerpt).toBe("visible answer");
+	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
+	expect(f.notices[0]?.text).not.toContain(hidden.slice(0, 64));
+	const rows = f.db.outbox.rows();
+	expect(rows).toHaveLength(1);
+	expect((JSON.parse(rows[0]!.payload_json) as { text: string }).text).toBe("[lane a] completed: visible answer");
+	expect(reclassifyLegacyWorkReportText("[lane a] completed: visible answer", runtime.output)).toBe(
+		"[lane a] completed: visible answer",
+	);
+});
+
+test("restart recovery reclassifies a base-era mixed excerpt under a persona hold before fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[SILENT] internal note\n[BREAK]\nvisible answer";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "available", excerpt: raw, proof, knownSilence: null },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "sdk_unavailable" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe(raw);
+	expect(settled.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+	expect(f.db.outbox.rows()).toHaveLength(1);
+});
+
+test("restart recovery treats a base-era available legacy silent excerpt as silent before persona fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[SILENT] routine report";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		// Base persisted leading-[SILENT] output as available without a silence proof.
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", excerpt: raw, proof, knownSilence: null },
+			}),
+			runtime.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "quarantined_turn" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("silent");
+	expect(settled.output.knownSilence).not.toBeNull();
+	expect(settled.decision).toBe("suppressed");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery withholds a clipped base-era available silent excerpt before persona fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[SILENT] routine report\n" + "x".repeat(3000);
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.excerpt).not.toBeNull();
+	expect(Buffer.byteLength(runtime.output.excerpt!, "utf8")).toBeLessThan(runtime.output.proof!.byteLength);
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", knownSilence: null },
+			}),
+			runtime.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "sdk_unavailable" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("unavailable");
+	expect(settled.output.excerpt).toBeNull();
+	expect(settled.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: output_unavailable");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+});
+
+test("restart recovery withholds a clipped available excerpt whose complete part ends on a closing silent marker", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "routine report [SILENT]\n[BREAK]\nvisible hidden";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const clippedExcerpt = "routine report [SILENT]\n[BREAK]\n";
+	expect(Buffer.byteLength(clippedExcerpt, "utf8")).toBeLessThan(runtime.output.proof!.byteLength);
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", excerpt: clippedExcerpt, knownSilence: null },
+			}),
+			runtime.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "sdk_unavailable" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("unavailable");
+	expect(settled.output.excerpt).toBeNull();
+	expect(settled.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: output_unavailable");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+});
+
+test("restart recovery reclassifies base-era stale whole-text silence of mixed [BREAK] output", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "visible answer\n[BREAK]\n[SILENT]";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "silent", excerpt: raw, proof, knownSilence: proof },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe(raw);
+	expect(settled.decision).toBe("reported");
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery reclassifies base-era stale whole-text silence of a complete single-part excerpt", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[summary] [SILENT] [note]";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "silent", excerpt: raw, proof, knownSilence: proof },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe(raw);
+	expect(settled.decision).toBe("reported");
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: [summary] [SILENT] [note]");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery promotes only complete visible parts of a clipped base-era silent work result", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const fullText = `visible answer\n[BREAK]\n${"private narration ".repeat(150)}\n[SILENT]`;
+	const clippedExcerpt = utf8Prefix(fullText);
+	expect(clippedExcerpt).toContain("private narration");
+	expect(clippedExcerpt).not.toContain("[SILENT]");
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, fullText);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof!;
+	expect(proof.byteLength).toBe(Buffer.byteLength(fullText, "utf8"));
+	// Simulate base-era persistence: complete result classified silent with raw utf8Prefix excerpt.
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "silent", excerpt: clippedExcerpt, proof, knownSilence: proof },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe("visible answer");
+	expect(settled.decision).toBe("reported");
+	const reportBody = f.db.inbox.pendingOldest(originKey(origin))?.body ?? "";
+	expect(reportBody).toBe("[lane a] completed: visible answer");
+	expect(reportBody).not.toContain("private narration");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery suppresses a settled base-era lane report after formatting hides its leading marker", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.decision).toBe("reported");
+	const reportId = settled.reportId;
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
+	await f.manager.stop();
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...settled,
+				output: { ...settled.output, disposition: "available", excerpt: "[SILENT] private prose", knownSilence: null },
+			}),
+			result.opRef,
+		]);
+		sql.run("UPDATE inbound_messages SET body = ? WHERE message_id = ?", [
+			"[lane a] failed: terminal_uncertain: [SILENT] private prose",
+			reportId,
+		]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	expect(f.db.inbox.pendingOldest(originKey(origin))).toBeUndefined();
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery rewrites a settled base-era mixed report from its raw output", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	const reportId = settled.reportId;
+	await f.manager.stop();
+	const raw = `visible answer\n[BREAK]\n[SILENT] private prose ${"x".repeat(1990)}`;
+	const head = "[lane a] completed: ";
+	const clipped = `${head}${utf8Prefix(raw, 2048 - Buffer.byteLength(head, "utf8"))}`;
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...settled,
+				output: { ...settled.output, disposition: "available", excerpt: raw, knownSilence: null },
+			}),
+			result.opRef,
+		]);
+		sql.run("UPDATE inbound_messages SET body = ? WHERE message_id = ?", [clipped, reportId]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+});
+
+test("restart recovery suppresses a settled base-era pending lane report before steering or fallback", async () => {
+	const f = await fixture();
+	const result = await started(f);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const reportId = `lane-report-${"e".repeat(64)}`;
+	f.db.transaction((tx) => {
+		f.db.work.laneReportInsert(
+			tx,
+			{
+				reportId,
+				parentName: "parent",
+				childName: "a",
+				childOpRef: result.opRef,
+				body: "[lane a] completed: [SILENT] private prose",
+				root: null,
+			},
+			new Date().toISOString(),
+		);
+	});
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", excerpt: "[SILENT] private prose", knownSilence: null },
+			}),
+			result.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	expect(f.db.work.laneReportGet(reportId)?.state).toBe("undeliverable");
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("replay suppresses a settled base-era fallback outbox after formatting hides its leading marker", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.decision).toBe("fallback");
+	const rows = f.db.outbox.rows();
+	expect(rows).toHaveLength(1);
+	const deliveryId = rows[0]!.delivery_id;
+	const payload = JSON.parse(rows[0]!.payload_json) as { text: string };
+	expect(payload.text).toBe("[lane a] completed: visible answer");
+	await f.manager.stop();
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...settled,
+				output: { ...settled.output, disposition: "available", excerpt: "[SILENT] private prose", knownSilence: null },
+			}),
+			result.opRef,
+		]);
+		payload.text = "[lane a] completed: [SILENT] private prose";
+		sql.run("UPDATE deliveries SET payload_json = ? WHERE delivery_id = ?", [JSON.stringify(payload), deliveryId]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	const delivery = new DeliveryService(f.db);
+	const sweep = delivery.sweep(Date.now(), false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(deliveryId)?.state).toBe("expired");
+});
+
+test("legacy report revalidation preserves facts suffix for mixed and reported-silence bodies", () => {
+	const proofFor = (text: string) => ({ byteLength: Buffer.byteLength(text, "utf8") });
+	const suffix = " head=1234567890ab pushed=true completion_check_waiting";
+	const mixed = "visible answer\n[BREAK]\n[SILENT] private prose";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${mixed}${suffix}`, {
+			disposition: "available",
+			excerpt: mixed,
+			proof: proofFor(mixed),
+		}),
+	).toBe(`[lane a] completed: visible answer${suffix}`);
+	const silent = "[SILENT] private prose";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${silent}${suffix}`, {
+			disposition: "unavailable",
+			excerpt: silent,
+			proof: proofFor(silent),
+			reportedSilence: true,
+		}),
+	).toBe(`[lane a] completed: lane ended with no text${suffix}`);
+	expect(
+		reclassifyLegacyWorkReportText(
+			`[lane a] completed: ${silent} head=1234567890ab pushed=true completion_check_error exit=unknown`,
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+		),
+	).toBe(
+		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_error exit=unknown",
+	);
+	const clippedPrefix = `HEAD:${Array.from({ length: 1000 }, () => "가").join("")}`;
+	const status = " head=1234567890ab pushed=true completion_check_waiting";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${clippedPrefix}${status}`, {
+			disposition: "unavailable",
+			excerpt: clippedPrefix,
+			proof: { byteLength: Buffer.byteLength(clippedPrefix + "[SILENT]", "utf8") },
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text completion_check_waiting");
+	const clippedHead = "[lane a] completed: ";
+	const clippedTail = " checks=red(private-hidden) head=1234567890ab completion_check_waiting";
+	const clippedBody = `${clippedHead}[SILENT] ${"x".repeat(
+		2048 -
+			Buffer.byteLength(clippedHead, "utf8") -
+			Buffer.byteLength("[SILENT] ", "utf8") -
+			Buffer.byteLength(clippedTail, "utf8"),
+	)}${clippedTail}`;
+	expect(Buffer.byteLength(clippedBody, "utf8")).toBe(2048);
+	expect(
+		reclassifyLegacyWorkReportText(clippedBody, {
+			disposition: "unavailable",
+			excerpt: "[SILENT] raw-clipped-prose",
+			proof: { byteLength: 4096 },
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text completion_check_waiting");
+	const closingHead = "[lane a] completed: ";
+	const closingPrefix = "Nothing to report. ";
+	const closingSuffix = " head=1234567890ab pushed=true";
+	const closingBody = `${closingHead}${closingPrefix}${"x".repeat(
+		2048 -
+			Buffer.byteLength(closingHead, "utf8") -
+			Buffer.byteLength(closingPrefix, "utf8") -
+			Buffer.byteLength("[SILENT]", "utf8") -
+			Buffer.byteLength(closingSuffix, "utf8"),
+	)}[SILENT]${closingSuffix}`;
+	expect(Buffer.byteLength(closingBody, "utf8")).toBe(2048);
+	expect(
+		reclassifyLegacyWorkReportText(closingBody, {
+			disposition: "unavailable",
+			excerpt: "Nothing to report. [SILENT]",
+			proof: { byteLength: 4096 },
+		}),
+	).toBeUndefined();
+	const closingCompletionBody = `${closingHead}${closingPrefix}${"x".repeat(
+		2048 -
+			Buffer.byteLength(closingHead, "utf8") -
+			Buffer.byteLength(closingPrefix, "utf8") -
+			Buffer.byteLength("[SILENT]", "utf8") -
+			Buffer.byteLength(" head=1234567890ab completion_check_waiting", "utf8"),
+	)}[SILENT] head=1234567890ab completion_check_waiting`;
+	expect(Buffer.byteLength(closingCompletionBody, "utf8")).toBe(2048);
+	expect(
+		reclassifyLegacyWorkReportText(closingCompletionBody, {
+			disposition: "unavailable",
+			excerpt: "Nothing to report. [SILENT]",
+			proof: { byteLength: 4096 },
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text completion_check_waiting");
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] completed: Nothing to report. [SILENT] head=1234567890ab pushed=true", {
+			disposition: "unavailable",
+			excerpt: "Nothing to report. [SILENT]",
+			proof: null,
+		}),
+	).toBeUndefined();
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] completed: lane ended with no text head=1234567890ab", {
+			disposition: "unavailable",
+			excerpt: silent,
+			proof: proofFor(silent),
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text head=1234567890ab");
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${silent} head=1234567890ab`, {
+			disposition: "available",
+			excerpt: `${silent} head=1234567890ab`,
+			proof: proofFor(`${silent} head=1234567890ab`),
+		}),
+	).toBeUndefined();
+	expect(
+		reclassifyLegacyWorkReportText(
+			"[lane a] failed: awaiting_checks failed head=1234567890ab",
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+			false,
+		),
+	).toBe("[lane a] failed: awaiting_checks failed head=1234567890ab");
+});
+
+test("legacy report revalidation keeps worker prose that begins with a reason word", () => {
+	const body = "refusal: [SILENT] is not a refusal code";
+	const text = `[lane a] completed: ${body}`;
+	const output = {
+		disposition: "available" as const,
+		excerpt: body,
+		proof: { byteLength: Buffer.byteLength(body, "utf8") },
+	};
+	expect(reclassifyLegacyWorkReportText(text, output)).toBe(text);
+	expect(reclassifyLegacyWorkReportText(text, output, true, "end_turn")).toBe(text);
+	// A genuine report reason prefix stays metadata when the raw excerpt starts after it.
+	const silent = "[SILENT] private prose";
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] attempt_ended: refusal: [SILENT] private prose", {
+			disposition: "available",
+			excerpt: silent,
+			proof: { byteLength: Buffer.byteLength(silent, "utf8") },
+		}),
+	).toBeUndefined();
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] completed: refusal: [SILENT] private prose", {
+			disposition: "available",
+			excerpt: silent,
+			proof: { byteLength: Buffer.byteLength(silent, "utf8") },
+		}),
+	).toBeUndefined();
+});
+
+test("legacy report proof-null revalidation fails closed only when a reason prefix hides filtered parts", () => {
+	for (const excerpt of [null, ""]) {
+		const output = { disposition: "pending" as const, excerpt, proof: null };
+		expect(
+			reclassifyLegacyWorkReportText("[lane a] attempt_ended: refusal: [SILENT] private prose", output),
+		).toBeUndefined();
+		const visible = "[lane a] attempt_ended: refusal: visible prose";
+		expect(reclassifyLegacyWorkReportText(visible, output)).toBe(visible);
+	}
+});
+
+test("utf8-shortened legacy reports stay deliverable with or without a facts suffix", () => {
+	const name = "a";
+	const reportOutput = (excerpt: string) => ({
+		disposition: "available" as const,
+		reads: 0,
+		nextReadAt: null,
+		excerpt,
+		proof: null,
+		knownSilence: null,
+	});
+	const headSha = "a".repeat(40);
+	const facts = {
+		headSha,
+		dirtyFiles: 0,
+		pushed: true,
+		remoteHeadSha: headSha,
+		checkStatus: { prNumber: 7, headSha, status: "green" as const, failingChecks: [] },
+	};
+	for (const suffixFacts of [undefined, facts]) {
+		const probe = reportText(name, "completed", "end_turn", "op-ref", reportOutput(""), suffixFacts);
+		const bodyBudget = 2048 - Buffer.byteLength(probe, "utf8");
+		for (const unused of [1, 2, 3]) {
+			const body = `${String.fromCharCode(120).repeat(bodyBudget - 8 - unused)}[SILENT]\u{1F600} and explanation`;
+			const text = reportText(name, "completed", "end_turn", "op-ref", reportOutput(body), suffixFacts);
+			expect(Buffer.byteLength(text, "utf8")).toBe(2048 - unused);
+			const result = reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt: utf8Prefix(body),
+				proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			});
+			expect(result).toBeDefined();
+			expect(result).toContain("[SILENT]");
+		}
+	}
+});
+
+test("silent-part projection preserves clipping so a visible tail is not reclassified silent", () => {
+	const head = "[lane a] completed: ";
+	for (const repeat of [2010, 2011]) {
+		const source = `[SILENT] private note\n[BREAK]\n${"x".repeat(repeat)}[SILENT] and explanation`;
+		const excerpt = utf8Prefix(source);
+		const proof = { byteLength: Buffer.byteLength(source, "utf8") };
+		const output = {
+			disposition: "available" as const,
+			reads: 0,
+			nextReadAt: null,
+			excerpt,
+			proof,
+			knownSilence: null,
+		} as unknown as Parameters<typeof reportText>[4];
+		const text = reportText("a", "completed", "end_turn", "op-ref", output);
+		expect(Buffer.byteLength(text, "utf8")).toBe(2038);
+		expect(text.startsWith(head)).toBe(true);
+		if (repeat === 2010) expect(text.endsWith("[SILENT]")).toBe(true);
+		expect(
+			reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt,
+				proof,
+			}),
+		).toBe(text);
+	}
+});
+
+test("complete near-limit legacy reports ending in a closing marker stay silent", () => {
+	const head = "[lane a] completed: ";
+	const headBytes = Buffer.byteLength(head, "utf8");
+	for (const total of [2045, 2046, 2047]) {
+		const body = `${"x".repeat(total - headBytes - 8)}[SILENT]`;
+		const text = `${head}${body}`;
+		expect(Buffer.byteLength(text, "utf8")).toBe(total);
+		expect(
+			reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt: body,
+				proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			}),
+		).toBeUndefined();
+	}
+});
+
+test("fact-shaped worker prose at the byte limit is not trusted as a report suffix", () => {
+	const head = "[lane a] completed: ";
+	const headBytes = Buffer.byteLength(head, "utf8");
+	const suffix = " head=1234567890ab pushed=true";
+	for (const total of [2045, 2046, 2047]) {
+		const body = `${"x".repeat(total - headBytes - 8 - Buffer.byteLength(suffix, "utf8"))}[SILENT]${suffix}`;
+		const text = `${head}${body}`;
+		expect(Buffer.byteLength(text, "utf8")).toBe(total);
+		expect(
+			reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt: body,
+				proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			}),
+		).toBeUndefined();
+	}
+});
+
+test("legacy report revalidation keeps unvalidated fact-shaped worker parts visible per BREAK", () => {
+	const head = "[lane a] completed: ";
+	const proofFor = (text: string) => ({ byteLength: Buffer.byteLength(text, "utf8") });
+	for (const workerPart of ["pr=123", "pr=123 head=1234567890ab pushed=true"]) {
+		const body = `[SILENT] private\n[BREAK]\n${workerPart}`;
+		expect(
+			reclassifyLegacyWorkReportText(`${head}${body}`, {
+				disposition: "available",
+				excerpt: body,
+				proof: proofFor(body),
+			}),
+		).toBe(`${head}${workerPart}`);
+	}
+	const workerBody = "[SILENT] private\n[BREAK]\npr=123";
+	const realSuffix = " head=1234567890ab pushed=true completion_check_waiting";
+	expect(
+		reclassifyLegacyWorkReportText(`${head}${workerBody}${realSuffix}`, {
+			disposition: "available",
+			excerpt: workerBody,
+			proof: proofFor(workerBody),
+		}),
+	).toBe(`${head}pr=123${realSuffix}`);
+});
+
+test("legacy delivery revalidation ignores non-work text that starts with a lane header", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	await started(f);
+	const deliveryId = "nonwork-lane-prefix";
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: deliveryId,
+			originKey: originKey(origin),
+			coordinatorOriginKey: originKey(origin),
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[lane a] completed: ordinary reply",
+				turnId: deliveryId,
+				deliveryId,
+			}),
+		});
+	});
+	const sweep = new DeliveryService(f.db).sweep(Date.now(), false, true);
+	expect(sweep.payloads.map((payload) => payload.deliveryId)).toContain(deliveryId);
+	expect(f.db.outbox.get(deliveryId)?.state).toBe("pending");
+});
+
+test("legacy work fallback delivery with a missing lane job is suppressed", async () => {
+	const f = await fixture();
+	const jobId = laneJobDatabaseId("missing");
+	const opRef = `gw-work-missing-${crypto.randomUUID()}`;
+	const deliveryId = workAttemptDeliveryId(f.db.instanceId, jobId, opRef);
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: opRef,
+			originKey: originKey(origin),
+			coordinatorOriginKey: originKey(origin),
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[lane missing] completed: [SILENT] private prose",
+				turnId: opRef,
+				deliveryId,
+			}),
+		});
+	});
+	const sweep = new DeliveryService(f.db).sweep(Date.now(), false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(deliveryId)?.state).toBe("expired");
+});
 
 test("unavailable output preserves completed outcome without prior assistant fallback", async () => {
 	const f = await fixture();
@@ -7562,6 +8625,130 @@ test("dead restart settles uncertainty into a sticky hold, never replacement bin
 	});
 	expect(f.notices[0]?.text).toBe("[lane a] attempt_ended: session_dead: output_unavailable");
 });
+
+/** The gateway restarts without a saved receipt and with every read failing. By default the broker has the prompt. */
+async function unprovenAcceptanceRestart(
+	sendPhase: "prepared" | "uncertain",
+	delivered = true,
+	options: Partial<WorkLaneManagerOptions> = {},
+) {
+	const f = await fixture({ pollMs: 1, ...options });
+	const send = f.port.send.bind(f.port);
+	const status = f.port.status.bind(f.port);
+	const liveness = f.port.liveness.bind(f.port);
+	let opRef = "";
+	f.port.send = async (input) => {
+		opRef = input.opRef;
+		if (delivered) await send(input);
+		// Stopping here revokes the observer before the send outcome is saved.
+		if (sendPhase === "prepared") void f.manager.stop();
+		throw new Error("lost send receipt");
+	};
+	let offlineReads = 0;
+	f.port.status = async () => {
+		offlineReads++;
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toBeDefined();
+	await f.manager.stop();
+	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({ sendPhase, sendEvidence: null, terminal: null });
+	await f.restart();
+	const reads = offlineReads;
+	await until(() => offlineReads > reads + 2 || f.db.work.workAttemptGet(opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({
+		sendPhase,
+		sendEvidence: null,
+		terminal: null,
+		settledAt: null,
+	});
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	expect(f.port.sends).toHaveLength(delivered ? 1 : 0);
+	return { ...f, opRef, sessionId: f.job().attempts[0]!.sessionId, status, liveness };
+}
+
+for (const sendPhase of ["prepared", "uncertain"] as const) {
+	test(`restart holds a ${sendPhase} attempt while status and liveness are unreadable, then settles it`, async () => {
+		const f = await unprovenAcceptanceRestart(sendPhase);
+		f.port.liveness = f.liveness;
+		f.port.status = f.status;
+		f.port.complete(f.opRef, "finished after the outage");
+		await until(() => f.db.work.workAttemptGet(f.opRef)?.settledAt != null);
+		expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+			sendPhase: "accepted",
+			sendEvidence: { source: "status" },
+			terminal: { kind: "broker", reasonCode: "end_turn" },
+		});
+		expect(f.job().attempts).toHaveLength(1);
+		expect(f.job().attempts[0]?.endState).toBe("completed");
+		expect(f.port.sends).toHaveLength(1);
+		expect(f.port.binds).toHaveLength(1);
+		expect(f.port.resumes).toHaveLength(0);
+	});
+}
+
+for (const sendPhase of ["prepared", "uncertain"] as const) {
+	test(`a held ${sendPhase} attempt whose prompt never reached the broker stays open on an idle live host`, async () => {
+		const f = await unprovenAcceptanceRestart(sendPhase, false);
+		// Completed journal rows are pruned, so a missing row does not prove the prompt was never sent.
+		const port: SessionPort = f.port;
+		port.promptIntentAbsent = () => true;
+		f.port.setActivity(f.sessionId, "idle");
+		let livenessReads = 0;
+		f.port.liveness = async (input) => {
+			livenessReads++;
+			return f.liveness(input);
+		};
+		let unknownReads = 0;
+		f.port.status = async (input) => {
+			unknownReads++;
+			return f.status(input);
+		};
+		await until(() => unknownReads > 10);
+		// At most one read notices that liveness is back and one belongs to the recovery pass; it never loops.
+		expect(livenessReads).toBeLessThanOrEqual(2);
+		expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+			sendPhase,
+			sendEvidence: null,
+			terminal: null,
+			settledAt: null,
+		});
+		expect(f.job().state).toBe("awaiting_operator");
+		expect(f.job().attempts).toHaveLength(1);
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.port.resumes).toHaveLength(0);
+	});
+}
+
+for (const [ending, sendPhase] of [
+	["send_rejected", "uncertain"],
+	["session_dead", "prepared"],
+	["host_lost", "uncertain"],
+] as const) {
+	test(`a held ${sendPhase} attempt still ends as ${ending} once reads return`, async () => {
+		const f = await unprovenAcceptanceRestart(sendPhase, false, { hostLostGraceMs: 1 });
+		const port: SessionPort = f.port;
+		if (ending === "send_rejected") port.promptRefusal = () => "busy";
+		else f.port.setSessionState(f.sessionId, { live: false });
+		f.port.liveness = f.liveness;
+		f.port.status =
+			ending === "host_lost"
+				? async () => {
+						throw sessionUnavailable();
+					}
+				: f.status;
+		await until(() => f.db.work.workAttemptGet(f.opRef)?.settledAt != null);
+		expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+			sendPhase,
+			sendEvidence: null,
+			terminal: { kind: "local", reasonCode: ending },
+		});
+		expect(f.port.sends).toHaveLength(0);
+	});
+}
 
 test("force-retiring an open dead lane settles its runtime and permits later work", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
@@ -9093,10 +10280,9 @@ test("#1037 resumed execution after a failed lifecycle end invalidates execution
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the session is idle, the genuine failure settles exactly once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -9162,10 +10348,9 @@ test("#1037 recovery revalidates a persisted execution-end proof after execution
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -9226,10 +10411,9 @@ test("#1037 recovery revalidates a persisted proof when terminal is discovered a
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -9282,10 +10466,9 @@ test("#1037 broker-generation recovery revalidates persisted proof after observe
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	// Once the resumed execution is idle, fresh proof allows the failure to settle once.
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.notices).toHaveLength(1);
@@ -9329,10 +10512,9 @@ test("#1037 idle session after a failed lifecycle end settles failed once", asyn
 			provenance: "agent_failed",
 		},
 	});
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.status?.receiptState).toBe("missing");
@@ -9412,10 +10594,9 @@ test("#1037 a resumed session that completes after a failed lifecycle end is set
 	// The session keeps running and later completes the resumed execution.
 	completed = true;
 	f.port.hostTurnRunning.set(result.sessionId, false);
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -9479,10 +10660,9 @@ test("#1037 host death after a failed lifecycle end settles the attempt once", a
 	f.port.hostTurnRunning.delete(result.sessionId);
 	f.port.setSessionState(result.sessionId, { live: false });
 	f.port.liveness = async () => ({ live: false, disowned: false });
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -9533,10 +10713,9 @@ test("#1037 host death after a failed lifecycle end settles without a relay tail
 			provenance: "agent_failed",
 		},
 	});
-	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.turnEndObservedAt).toBeDefined();
@@ -9600,10 +10779,9 @@ test("#1037 host death after a failed lifecycle end settles when the tail closes
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	await tail.close();
 	release.resolve();
-	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.turnEndObservedAt).toBeDefined();
@@ -9671,10 +10849,9 @@ for (const variant of ["throwing", "omitted"] as const) {
 		expect(f.notices).toEqual([]);
 		expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 		f.port.turnRunning = async () => false;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		await untilSettled(f, result.opRef, () => {
 			now += 10_000;
-			await Bun.sleep(10);
-		}
+		});
 		const settled = f.db.work.workAttemptGet(result.opRef);
 		expect(settled?.settledAt).not.toBeNull();
 		expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -9749,7 +10926,7 @@ test("#1037 host death after a failed lifecycle end requires the dead verdict to
 	await until(() => inspections > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) await Bun.sleep(10);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
@@ -9790,10 +10967,9 @@ test("#1037 disowned host after a failed lifecycle end settles host_lost once af
 	await until(() => inspections > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	for (let i = 0; i < 50 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 1_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("host_lost");
@@ -9842,11 +11018,10 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 		await until(() => inspections >= 1);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 2_000;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
-			now += 1_000;
-			await Bun.sleep(10);
-		}
 		if (settles) {
+			await untilSettled(f, result.opRef, () => {
+				now += 1_000;
+			});
 			const settled = f.db.work.workAttemptGet(result.opRef);
 			expect(settled?.settledAt).not.toBeNull();
 			expect(settled?.terminal?.reasonCode).toBe("host_lost");
@@ -9854,6 +11029,11 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 			expect(f.job().attempts[0]?.errorCode).toBe("host_lost");
 			expect(f.notices).toHaveLength(1);
 		} else {
+			for (let i = 0; i < 3; i++) {
+				const prior = inspections;
+				now += 1_000;
+				await until(() => inspections > prior);
+			}
 			expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 			expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeDefined();
 			expect(f.job().state).toBe("awaiting_operator");
@@ -10061,15 +11241,19 @@ for (const [label, shape, settles] of revalidationLivenessShapes) {
 		await until(() => inspections >= 1);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 2_000;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
-			now += 1_000;
-			await Bun.sleep(10);
-		}
 		if (settles) {
+			await untilSettled(f, result.opRef, () => {
+				now += 1_000;
+			});
 			expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 			expect(f.job().attempts[0]?.endState).toBe("failed");
 			expect(f.notices).toHaveLength(1);
 		} else {
+			for (let i = 0; i < 3; i++) {
+				const prior = inspections;
+				now += 1_000;
+				await until(() => inspections > prior);
+			}
 			expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 			expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeDefined();
 			expect(f.job().state).toBe("awaiting_operator");
@@ -10146,10 +11330,9 @@ test("#1068 recovered persisted proof with live:false and turnRunning:true stays
 	// Positive process-death evidence only resolves the conflict once running
 	// evidence is gone and the continuous grace window elapses.
 	Object.assign(f.port, { turnRunning: async () => false });
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 5_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 });
@@ -10267,10 +11450,9 @@ test("#1068 terminal-null persisted proof with live:false settles after continuo
 	await until(() => probes > prior);
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	now += 1;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 1_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.turnEndObservedAt).toBeDefined();
@@ -10333,10 +11515,9 @@ for (const [label, shape] of [
 		expect(f.job().state).toBe("awaiting_operator");
 		expect(f.notices).toEqual([]);
 		complete = true;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+		await untilSettled(f, result.opRef, () => {
 			now += 1_000;
-			await Bun.sleep(10);
-		}
+		});
 		const settled = f.db.work.workAttemptGet(result.opRef);
 		expect(settled?.settledAt).not.toBeNull();
 		expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -10416,10 +11597,9 @@ test("#1037 pending failed-lifecycle revalidation fetches eligible late output",
 	expect(f.job().state).toBe("awaiting_operator");
 	expect(f.notices).toEqual([]);
 	outputReady = true;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 1_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -10534,10 +11714,9 @@ test("#1037 hold and status report an unverified failed lifecycle end until reva
 	expect(hold().body).toContain("Execution: unproven");
 	expect(await f.manager.status({ name: "a" })).toMatchObject({ recoveryHold: "execution_end_unproven" });
 	f.port.turnRunning = async () => false;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	expect(hold()).toMatchObject({ execution: "ended" });
 	expect(hold().body).toContain("Execution: ended");
@@ -10604,10 +11783,11 @@ test("#1037 pending execution-end proof preserves output retries for a late fina
 		code: "cancelled",
 		outcome: failedStatus.outcome,
 	});
-	for (let i = 0; i < 16 && outputReads < 5; i++) {
+	await until(() => {
+		if (outputReads >= 5) return true;
 		now += 2_000;
-		await Bun.sleep(10);
-	}
+		return false;
+	});
 	expect(outputReads).toBeGreaterThanOrEqual(5);
 	const held = f.db.work.workAttemptGet(result.opRef)!;
 	expect(held.settledAt).toBeNull();
@@ -10615,10 +11795,9 @@ test("#1037 pending execution-end proof preserves output retries for a late fina
 	expect(held.output.reads).toBeLessThan(3);
 	outputReady = true;
 	f.port.turnRunning = async () => false;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.terminal?.reasonCode).toBe("end_turn");
@@ -10756,12 +11935,20 @@ for (const path of sharedDecisionPaths) {
 						await until(() => statusCalls >= 2);
 					}
 					const expected = sharedDecisionSettles(statusKind, livenessLabel, turnRunning);
-					for (let i = 0; i < 6 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
-						now += 5_000;
-						await Bun.sleep(10);
+					if (expected) {
+						await untilSettled(f, result.opRef, () => {
+							now += 5_000;
+						});
+						expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
+					} else {
+						// Advance past the grace window and give reconciliation ticks time to
+						// prove that settlement stays withheld.
+						for (let i = 0; i < 6; i++) {
+							now += 5_000;
+							await Bun.sleep(10);
+						}
+						expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 					}
-					if (expected) expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
-					else expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 				});
 			}
 		}
@@ -10868,7 +12055,7 @@ for (const path of sharedDecisionPaths) {
 		await tick();
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 		now += 100;
-		for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) await Bun.sleep(10);
+		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 		expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).not.toBeNull();
 	});
 }
@@ -11084,6 +12271,7 @@ for (const persistedCorrelation of [true, false] as const) {
 		const recoveredTail = f.port
 			.tailsOf(result.sessionId)
 			.find((tail) => tail.opRef === result.opRef && tail !== originalTail)!;
+		const correlated = spyOn(recoveredTail, "correlate");
 		// Status correlation is still unavailable; a different turn's correlated end
 		// reaches the recovered tail before its own identity is established.
 		const foreignEnd = {
@@ -11109,10 +12297,19 @@ for (const persistedCorrelation of [true, false] as const) {
 		expect(f.notices).toEqual([]);
 		// Once status names this attempt's own correlation, a matching end proves it.
 		statusReadable = true;
-		for (let i = 0; i < 10; i++) {
+		await until(() => {
+			if (
+				correlated.mock.calls.some(
+					([opRef, correlation]) =>
+						opRef === result.opRef &&
+						correlation.commandId === `command-${result.opRef}` &&
+						correlation.turnId === `turn-${result.opRef}`,
+				)
+			)
+				return true;
 			now += 1_000;
-			await Bun.sleep(10);
-		}
+			return false;
+		});
 		recoveredTail.emit({
 			kind: "agent_end",
 			rawKind: "agent_end",
@@ -11171,10 +12368,9 @@ test("#1037 held output budget still enables transcript fallback after an unavai
 	await until(() => fetchReads >= 1 && f.db.work.workAttemptGet(result.opRef)?.output.disposition === "unavailable");
 	expect(f.db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
 	running = false;
-	for (let i = 0; i < 20 && f.db.work.workAttemptGet(result.opRef)?.settledAt == null; i++) {
+	await untilSettled(f, result.opRef, () => {
 		now += 10_000;
-		await Bun.sleep(10);
-	}
+	});
 	const settled = f.db.work.workAttemptGet(result.opRef);
 	expect(settled?.settledAt).not.toBeNull();
 	expect(settled?.output.excerpt).toBe("transcript recovered after held loss");
@@ -11424,6 +12620,25 @@ test("#924 transcript recovery rejects a previous turn's answer inside the skew 
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 	expect(f.db.work.workAttemptGet(result.opRef)?.output).toMatchObject({ disposition: "unavailable", excerpt: null });
 	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: output_unavailable"]);
+});
+
+test("#924 transcript recovery skips a leading-silent MEDIA row for an earlier deliverable row", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.complete(result.opRef, "unused operation output");
+	const at = Date.now();
+	f.port.appendAssistant(result.sessionId, "earlier spoken row", at, "stop");
+	f.port.appendAssistant(result.sessionId, "[SILENT] routine note\nMEDIA:/absolute/report.txt", at + 1, "stop");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.excerpt).toBe("earlier spoken row");
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: earlier spoken row"]);
 });
 
 test("#924 missing-receipt lane settlement prefers the transcript over final_response_missing", async () => {
@@ -13631,6 +14846,75 @@ test("rejected nested wake settles wake_unaccepted and falls back the child exac
 	expect(f.db.work.laneReportsByParent("parent")[0]?.state).toBe("fallback");
 	expect(f.db.outbox.rows()).toHaveLength(1);
 	expect(wakeSendAttempts).toBe(1);
+});
+
+test("refused nested wake revalidates a base-era silent lane report before fallback", async () => {
+	const f = await fixture({ allowNested: () => true });
+	f.setOwnerTarget(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent first result");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	f.notices.length = 0;
+	const wakeStarted = deferred();
+	const releaseRefusal = deferred();
+	const send = f.port.send.bind(f.port);
+	f.port.send = async (input) => {
+		if (input.opRef.includes("-lr-")) {
+			wakeStarted.resolve(undefined);
+			await releaseRefusal.promise;
+			throw new GjcCliError("refused", 0, "", { code: "busy" });
+		}
+		return send(input);
+	};
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	f.port.complete(child.opRef, "child result");
+	await wakeStarted.promise;
+	const report = f.db.work.laneReportsByParent("parent")[0]!;
+	expect(report.state).toBe("claimed");
+	expect(report.root_json).not.toBeNull();
+	const childRuntime = f.db.work.workAttemptGet(child.opRef)!;
+	const proof = childRuntime.output.proof;
+	expect(proof).not.toBeNull();
+	const legacyExcerpt = "[SILENT] private prose";
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		// Base persisted a leading-[SILENT] reply as available and formatted it
+		// behind the lane header, hiding the marker from the generic classifier.
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...childRuntime,
+				output: {
+					...childRuntime.output,
+					disposition: "available",
+					excerpt: legacyExcerpt,
+					proof,
+					knownSilence: null,
+				},
+			}),
+			child.opRef,
+		]);
+		sql.run("UPDATE lane_reports SET body = ? WHERE report_id = ?", [
+			"[lane child] completed: [SILENT] private prose",
+			report.report_id,
+		]);
+	} finally {
+		sql.close();
+	}
+	releaseRefusal.resolve(undefined);
+	await until(() => f.db.work.laneReportsByParent("parent")[0]?.state !== "claimed");
+	const settledReport = f.db.work.laneReportsByParent("parent")[0]!;
+	expect(settledReport.state).toBe("undeliverable");
+	expect(f.db.work.workAttemptGet(settledReport.claim_ref!)?.decision).toBe("wake_unaccepted");
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
 });
 
 test("uncertain nested wake keeps its claim and consumes after status acceptance without resend", async () => {
@@ -17599,7 +18883,16 @@ test("issue #579: a compiled binary resolves the service directory from its own 
 			`import { getServiceDirectory } from ${JSON.stringify(join(import.meta.dir, "../src/orchestrator/work-lane"))};\nconsole.log(getServiceDirectory());\n`,
 		);
 		const outfile = join(dir, "probe");
-		const build = Bun.spawnSync([process.execPath, "build", "--compile", entry, "--outfile", outfile]);
+		const build = Bun.spawnSync([
+			process.execPath,
+			"build",
+			"--compile",
+			"--no-compile-autoload-dotenv",
+			"--no-compile-autoload-bunfig",
+			entry,
+			"--outfile",
+			outfile,
+		]);
 		expect(build.exitCode).toBe(0);
 		const run = Bun.spawnSync([outfile], { cwd: dir });
 		expect(run.exitCode).toBe(0);

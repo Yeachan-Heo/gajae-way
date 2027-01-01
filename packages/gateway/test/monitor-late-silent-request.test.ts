@@ -86,7 +86,11 @@ function hostTurnHandlers(
 		if (request.operation === "turn.prompt") {
 			const clientRef = String(request.input.clientRef);
 			const answer = JSON.stringify(
-				eventsFromPrompt(String(request.input.text)).map(({ eventId }) => ({ eventId, note: realAnswer })),
+				eventsFromPrompt(String(request.input.text)).map(({ eventId }) => ({
+					eventId,
+					note: realAnswer,
+					deliver: true,
+				})),
 			);
 			outputs.set(clientRef, answer);
 			started.set(clientRef, Date.now());
@@ -521,7 +525,7 @@ test("a prior event's spoken response is never selected for the current silent t
 					// The host transcript keeps the PRIOR event's spoken answer as its
 					// newest row, stamped after the current event's fired_at and inside
 					// the 2s slack: the timestamp-floor heuristic would pick it.
-					const priorEntry = JSON.stringify([{ eventId: entries[0]?.eventId, note: priorAnswer }]);
+					const priorEntry = JSON.stringify([{ eventId: entries[0]?.eventId, note: priorAnswer, deliver: true }]);
 					transcript.push({ ts: new Date(Date.now() + 1500).toISOString(), body: priorEntry });
 					transcript.push({ ts: new Date(Date.now() + 1600).toISOString(), body: "[SILENT]" });
 				});

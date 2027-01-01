@@ -20,6 +20,11 @@ test("a part that is only a reply token contributes nothing", () => {
 	expect(spokenReply(["[REPLY:99]", "본문"], true)).toBe("본문");
 });
 
+test("MEDIA directives are not read aloud", () => {
+	expect(spokenReply(["보고서입니다\nMEDIA:/tmp/report.txt"], true)).toBe("보고서입니다");
+	expect(spokenReply(["[REPLY:99]\nMEDIA:/tmp/report.txt"], true)).toBe("");
+});
+
 test("an empty reply stays empty so nothing is synthesized", () => {
 	expect(spokenReply([], true)).toBe("");
 	expect(spokenReply(["   "], true)).toBe("");

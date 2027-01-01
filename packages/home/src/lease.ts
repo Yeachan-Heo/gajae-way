@@ -255,3 +255,82 @@ export function exitOnLeaseHeld(
 	log(error.message);
 	process.exit(1);
 }
+
+export interface ProcessOwnershipHandle {
+	/** Signal the process pinned by this handle; never retargets a reused PID. */
+	signal(signal: NodeJS.Signals): boolean;
+	/** Close the underlying handle. Idempotent. */
+	close(): void;
+}
+
+interface PidfdLibc {
+	syscall(...args: number[]): bigint;
+	close(fd: number): number;
+}
+
+let pidfdLibc: PidfdLibc | undefined | null;
+const LINUX_PIDFD_OPEN: Partial<Record<NodeJS.Architecture, number>> = { x64: 434, arm64: 434 };
+const LINUX_PIDFD_SEND_SIGNAL: Partial<Record<NodeJS.Architecture, number>> = { x64: 424, arm64: 424 };
+
+function loadPidfdLibc(): PidfdLibc | undefined {
+	if (process.platform !== "linux") return undefined;
+	if (pidfdLibc !== undefined) return pidfdLibc ?? undefined;
+	try {
+		const library = dlopen("libc.so.6", {
+			syscall: {
+				args: [FFIType.i64, FFIType.i64, FFIType.i64, FFIType.i64, FFIType.i64],
+				returns: FFIType.i64,
+			},
+			close: { args: [FFIType.i32], returns: FFIType.i32 },
+		});
+		pidfdLibc = {
+			syscall: (...args: number[]) =>
+				library.symbols.syscall(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0, args[4] ?? 0),
+			close: (fd: number) => library.symbols.close(fd),
+		};
+	} catch {
+		pidfdLibc = null;
+	}
+	return pidfdLibc ?? undefined;
+}
+
+function signalNumber(signal: NodeJS.Signals): number | undefined {
+	switch (signal) {
+		case "SIGINT":
+			return 2;
+		case "SIGKILL":
+			return 9;
+		case "SIGTERM":
+			return 15;
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * Opens a kernel pidfd that pins this process identity so a later signal cannot
+ * retarget a reused PID. Returns undefined when the platform cannot provide one.
+ */
+export function openProcessOwnershipHandle(pid: number): ProcessOwnershipHandle | undefined {
+	if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+	const libc = loadPidfdLibc();
+	const openSyscall = LINUX_PIDFD_OPEN[process.arch];
+	const sendSyscall = LINUX_PIDFD_SEND_SIGNAL[process.arch];
+	if (!libc || openSyscall === undefined || sendSyscall === undefined) return undefined;
+	const fd = Number(libc.syscall(openSyscall, pid, 0, 0, 0, 0));
+	if (!Number.isSafeInteger(fd) || fd < 0) return undefined;
+	let closed = false;
+	return {
+		signal(signal) {
+			if (closed) return false;
+			const number = signalNumber(signal);
+			if (number === undefined) return false;
+			return Number(libc.syscall(sendSyscall, fd, number, 0, 0, 0)) === 0;
+		},
+		close() {
+			if (closed) return;
+			closed = true;
+			libc.close(fd);
+		},
+	};
+}

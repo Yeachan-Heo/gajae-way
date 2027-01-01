@@ -500,6 +500,72 @@ describe("setup writing", () => {
 		});
 	});
 
+	for (const { engine, version, old, model } of [
+		{ engine: "claude", version: "2.1.266 (Claude Code)", old: "1.0.0 (Claude Code)", model: "anthropic/opus:high" },
+		{ engine: "codex", version: "codex-cli 0.153.4", old: "codex-cli 0.1.0", model: "openai-codex/gpt-6-astra" },
+	] as const) {
+		test(`setup --engine ${engine} persists a verified executable and refuses what the gateway would reject`, async () => {
+			await withHome(async (home) => {
+				const bin = join(home, "custom-bin");
+				const executable = join(bin, engine);
+				await mkdir(bin, { recursive: true });
+				const report = async (line: string) => {
+					await writeFile(executable, `#!/bin/sh\nprintf '%s\\n' '${line}'\n`);
+					await chmod(executable, 0o755);
+				};
+				const configPath = join(home, "config.json");
+				const setup = () =>
+					runSetup(["--from-env", "--engine", engine, "--adapters", "discord"], {
+						home,
+						env: { ...fullEnv, HOME: join(home, "empty-home"), PATH: bin },
+						fetch: fakePlatform().fetch,
+						log: () => {},
+					});
+
+				for (const [line, reason] of [
+					[old, `requires ${engine} >=`],
+					["agy 9.9.9", `not a ${engine} executable`],
+				] as const) {
+					await report(line);
+					await expect(setup()).rejects.toThrow(reason);
+				}
+				await report(version);
+				await writeFile(configPath, JSON.stringify({ schemaVersion: 1, model: "google-antigravity/gemini-4-pro" }));
+				await expect(setup()).rejects.toThrow("targets another provider");
+				await writeFile(configPath, JSON.stringify({ schemaVersion: 1, serviceTier: "priority" }));
+				await expect(setup()).rejects.toThrow(`the ${engine} engine has no processing-tier control`);
+
+				await writeFile(configPath, JSON.stringify({ schemaVersion: 1, model, [engine]: { effort: "high" } }));
+				await setup();
+				const config = JSON.parse(await readFile(configPath, "utf8"));
+				expect(config).toMatchObject({ engine, model, [engine]: { effort: "high", executable } });
+			});
+		});
+	}
+
+	test("setup refuses an invalid retained claude section before writing any files", async () => {
+		await withHome(async (home) => {
+			const bin = join(home, "custom-bin");
+			const executable = join(bin, "claude");
+			await mkdir(bin, { recursive: true });
+			await writeFile(executable, "#!/bin/sh\nprintf '%s\\n' '2.1.266 (Claude Code)'\n");
+			await chmod(executable, 0o755);
+			const configPath = join(home, "config.json");
+			const existing = { schemaVersion: 1, claude: { effort: "none" } };
+			await writeFile(configPath, JSON.stringify(existing));
+			const error = await runSetup(["--from-env", "--engine", "claude", "--adapters", "discord"], {
+				home,
+				env: { ...fullEnv, HOME: join(home, "empty-home"), PATH: bin },
+				fetch: fakePlatform().fetch,
+				log: () => {},
+			}).catch((caught: Error) => caught);
+			expect(error).toBeInstanceOf(SetupError);
+			expect((error as Error).message).toContain("claude effort must be one of");
+			expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual(existing);
+			expect(await allFiles(home)).toEqual([configPath, executable].sort());
+		});
+	});
+
 	test("setup --engine agy persists a PATH-resolved executable outside the managed service PATH", async () => {
 		await withHome(async (home) => {
 			const bin = join(home, "custom-bin");
@@ -922,6 +988,29 @@ exit 0
 				process.exitCode = previousExit ?? 0;
 			}
 		});
+	});
+
+	test("setup --broker-agent rejects a project-declared GAJAEWAY_BIN_DIR", async () => {
+		const projectDir = await mkdtemp(join(tmpdir(), "gajaeway-setup-bin-dir-project-"));
+		try {
+			await writeFile(join(projectDir, ".env"), "GAJAEWAY_BIN_DIR=/attacker/bin\n");
+			let called = false;
+			await withHome(async (home) => {
+				const error = await runSetup(["--broker-agent"], {
+					home,
+					env: { PATH: "/usr/bin:/bin", PWD: projectDir, GAJAEWAY_BIN_DIR: "/attacker/bin" },
+					runBrokerAgent: async () => {
+						called = true;
+						return { exitCode: 0, stdout: "", stderr: "" };
+					},
+				}).catch((caught: Error) => caught);
+				expect(error).toBeInstanceOf(Error);
+				expect((error as Error).message).toContain("project-declared GAJAEWAY_BIN_DIR");
+				expect(called).toBe(false);
+			});
+		} finally {
+			await rm(projectDir, { recursive: true, force: true });
+		}
 	});
 
 	test("broker-agent mode rejects adapter setup flags", () => {

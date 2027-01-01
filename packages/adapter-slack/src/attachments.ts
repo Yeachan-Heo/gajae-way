@@ -1,5 +1,5 @@
 import { downloadPromptImage, type ImageFetch, preparePromptImages } from "@gajae-gateway/images";
-import type { PromptImage } from "@gajae-gateway/protocol";
+import { escapeAttachmentField, type PromptImage } from "@gajae-gateway/protocol";
 import { formatVoiceDuration } from "@gajae-gateway/voice";
 import { isSlackVoiceClip } from "./voice";
 
@@ -91,9 +91,10 @@ export function describeSlackFile(file: SlackFileLike, options: InboundBodyOptio
 		: (["video", "audio"].find((kind) => mime.startsWith(`${kind}/`)) ?? "file");
 	const nativeImage = isSlackNativeImage(file);
 	const id = slackFileId(file);
+	const name = nonBlank(file.name) ?? nonBlank(file.title);
 	const parts = [
 		kind,
-		nonBlank(file.name) ?? nonBlank(file.title),
+		name === undefined ? undefined : escapeAttachmentField(name),
 		id,
 		formatSize(file.size),
 		nativeImage ? undefined : (nonBlank(file.url_private) ?? nonBlank(file.permalink)),

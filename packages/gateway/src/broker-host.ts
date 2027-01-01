@@ -3,7 +3,7 @@ import { access, lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
-import { type AgyProbeOutcome, verifyAgyExecutable } from "@gajae-gateway/protocol";
+import { type AgyProbeOutcome, isCliEngine, MIN_AGY_VERSION, verifyAgyExecutable } from "@gajae-gateway/protocol";
 import { assertAgentDb, assertNoSharedRotatingOAuthCredentials } from "./broker-agent/agent-db";
 import {
 	BROKER_ENV_PROTECTED_KEYS,
@@ -14,8 +14,9 @@ import {
 import { assertAgentDirectory, BrokerAgentError, recoverProvision } from "./broker-agent/provision";
 import { watchBrokerLiveness } from "./broker-watchdog";
 import type { GatewayConfig } from "./config";
-import { MIN_AGY_VERSION, parseAgyServerStatus, resolveAgyExecutable } from "./orchestrator/agy-client";
+import { parseAgyServerStatus } from "./orchestrator/agy-client";
 import { GJC_ATTACH_ONLY_ENV, readPinnedGjcVersion } from "./orchestrator/broker";
+import { resolveCliExecutable } from "./orchestrator/cli-client";
 
 const BROKER_ENV_FILE = "broker.env";
 
@@ -35,6 +36,10 @@ export async function runBrokerHost(config: GatewayConfig): Promise<number> {
 	try {
 		if (config.engine === "agy") {
 			return await runAgyBrokerHost(config);
+		}
+		if (isCliEngine(config.engine)) {
+			console.error(`broker host is not used with the ${config.engine} engine`);
+			return 1;
 		}
 		const layout = homeLayout(config.home);
 		const agentDir = resolve(config.gjc.agentDir);
@@ -164,7 +169,7 @@ async function readBrokerEnvironment(path: string): Promise<Record<string, strin
 }
 
 async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
-	const agyConfig = config.agy ?? { stateDir: homeLayout(config.home).agyStateDir };
+	const agyConfig = config.agy ?? { stateDir: homeLayout(config.home).cliStateDir("agy") };
 	if (agyConfig.attachExternalServer === true || (agyConfig.serverMode ?? "attached") === "embedded") {
 		throw new Error(
 			`broker host is not used with agy serverMode=${agyConfig.serverMode ?? "attached"}${agyConfig.attachExternalServer === true ? " attachExternalServer=true" : ""}`,
@@ -172,7 +177,7 @@ async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
 	}
 	const stateDir = resolve(agyConfig.stateDir);
 	await mkdir(stateDir, { recursive: true, mode: 0o700 });
-	const exe = resolveAgyExecutable(agyConfig.executable);
+	const exe = resolveCliExecutable("agy", agyConfig.executable);
 	await access(exe, constants.X_OK);
 	const env: NodeJS.ProcessEnv = {
 		...process.env,

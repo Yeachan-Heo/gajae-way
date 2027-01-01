@@ -7,9 +7,13 @@ import { validatePromptImages } from "@gajae-gateway/images";
 import {
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,
+	type AdapterRecoveryParams,
+	type AdapterRecoveryResult,
 	CAPABILITIES,
+	type ChatHistoryEntry,
 	type ChatMessagePayload,
 	type ChatProgressActivity,
+	CLI_ENGINE_SPECS,
 	describeChatPlatforms,
 	type EngagementContext,
 	encodeFrame,
@@ -18,6 +22,7 @@ import {
 	GATEWAY_STARTING_GRACE_MS,
 	type HelloPayload,
 	isChatPlatform,
+	isCliEngine,
 	isPlatformMessageId,
 	isShutupToken,
 	isSilentOutput,
@@ -29,6 +34,7 @@ import {
 	type MonitorEventSettlementPublic,
 	type MonitorRecord,
 	type MonitorScheduleProjection,
+	markdownCodeRanges,
 	negotiate,
 	OPS_CYCLE_DEFAULT_LIMIT,
 	OPS_CYCLE_MAX_LIMIT,
@@ -39,7 +45,9 @@ import {
 	type OriginRef,
 	OUTBOUND_FILE_MAX_BYTES,
 	OUTBOUND_FILES_PER_TURN_CAP,
+	OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP,
 	originKey,
+	type PendingLegacyThreadRoot,
 	PROFILE_VERSION,
 	type PromptImage,
 	ProtocolError,
@@ -54,11 +62,13 @@ import {
 	type ReactionRef,
 	type RequestFrame,
 	reactionAllowlistDescription,
+	resolveGjcProfileForCliEngine,
 	resolveReactionEmoji,
 	SESSION_LIST_DEFAULT_LIMIT,
 	SESSION_LIST_MAX_BOOTSTRAP_ITEMS,
 	SESSION_LIST_MAX_LIMIT,
 	SESSION_LIST_MAX_RESPONSE_BYTES,
+	splitBreakParts,
 	validateOriginRef,
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
@@ -75,6 +85,7 @@ import {
 } from "../config";
 import { ACK_TIMEOUT_MS, buildDeliveryPayload, DeliveryService, isPostDeliveryId } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
+import { deterministicModelRefusalDeliveryId } from "../delivery-identity";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
 	BotAudienceTurnGuard,
@@ -102,7 +113,7 @@ import { initializeMemory, memoryRoot } from "../memory/doctrine";
 import { searchMemory } from "../memory/retrieve";
 import { validateMemory } from "../memory/validator";
 import { MONITOR_REPORT_MESSAGE_ID_PREFIX, MonitorPropagator } from "../monitors/propagate";
-import { MonitorRegistry, reconcileAgyMonitorOverrides } from "../monitors/registry";
+import { MonitorRegistry, reconcileCliMonitorOverrides } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { verifyOperatorToken } from "../operator-auth";
@@ -110,7 +121,7 @@ import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { type LegacyTerminalMirrorDelivery, OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
-import { resolveGjcProfileToAgy, validateAgyModelSelection } from "../orchestrator/agy-profiles";
+import { validateCliModelSelection } from "../orchestrator/cli-profiles";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
@@ -155,12 +166,13 @@ import {
 	deterministicPostMemoryIntentId,
 	deterministicSummonMirrorDeliveryId,
 	deterministicTerminalDeliveryId,
+	MAX_RELAY_REQUEST_FRAME_BYTES,
 } from "../orchestrator/tail-runner";
 import {
 	getServiceDirectory,
 	laneLastCommits,
 	monitorHasRepositoryDisposalAuthority,
-	utf8Prefix,
+	type WorkDisposeConnection,
 	WorkLaneManager,
 } from "../orchestrator/work-lane";
 import { buildSessionBootstrap } from "../persona/bootstrap";
@@ -169,8 +181,11 @@ import { monitorRepoFollowupTokens } from "../repository-identity";
 import { readGatewayRestartHistory } from "../restart-history";
 import type { Store } from "../store";
 import {
+	CONVERSATION_DIFF_MAX_AGE_MS,
+	CONVERSATION_DIFF_MAX_ROWS,
 	type ConversationContextRow,
 	editedOriginalId,
+	type InboundAdmissionRow,
 	type InboundMessageRow,
 	SUMMON_MIRROR_CLAIM_KEY,
 	type TerminalUnlinkedReason,
@@ -180,6 +195,7 @@ import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import type { WriteTx } from "../store/tx";
+import { utf8Prefix, visibleWorkOutput } from "../work-output";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import { conversationLanguageInstruction, routedLanguageInstruction } from "./conversation-language";
@@ -247,6 +263,8 @@ const PERSISTED_RESTART_DRAIN_BOOT_TIMEOUT_MS = 30_000;
 /** Thread history shown to a freshly started session: everything (humans, bots, self) in the last 24h, capped. */
 const RECENT_HISTORY_WINDOW_MS = 24 * 60 * 60_000;
 const RECENT_HISTORY_MAX = 300;
+/** Upper bound on one adapter-supplied history snapshot accepted by chat.send (one Discord history page). */
+const MAX_CHAT_HISTORY_ENTRIES = 100;
 // 16 turns is where the shadow's separation stopped improving (help on answer-me
 // messages: 0.465 context-free, 0.574 at 3, 0.668 at 8, 0.729 at 16) and it costs
 // ~1.4k tokens / ~520 ms on the local judge, which nothing waits for.
@@ -291,6 +309,8 @@ interface Connection {
 	 * Delivery destination declared by this adapter, independently of owner metadata.
 	 */
 	adapterPlatform?: string;
+	/** The Discord adapter declared it coordinates legacy thread-root recovery via gateway.adapterRecovery. */
+	adapterThreadRootReconciliation?: boolean;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/** Authenticated conversation session identity from the hello session token, when valid. */
@@ -413,6 +433,8 @@ export interface GatewayServerOptions {
 	readonly stallCheckIntervalMs?: number;
 	/** Test seam for bounded persona recovery deadlines; production uses the system clock. */
 	readonly personaNow?: () => number;
+	/** Test seam for the legacy Discord root adapter-wait watchdog; production uses the 30s default. */
+	readonly legacyDiscordThreadRootAdapterWaitMs?: number;
 	/** Test seam for periodic delivery recovery; production sweeps every 15s. */
 	readonly deliverySweepIntervalMs?: number;
 	/** Test seam for the periodic persona/lane reconciliation sweep; production runs it every 60s. */
@@ -1217,6 +1239,12 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 					if (recipient === socket.data.connection) runtime.requesterAnswerDestinations.delete(deliveryId);
 				socket.data.writer.close();
 				runtime.connections.delete(socket.data.connection);
+				runtime.personaSessions.noteLegacyDiscordRootAdapterCapability(
+					[...runtime.connections].some(
+						(candidate) =>
+							candidate.adapterPlatform === "discord" && candidate.adapterThreadRootReconciliation === true,
+					),
+				);
 			},
 			error(socket, error) {
 				runtime.work.detachWaiters(socket.data.connection);
@@ -1490,14 +1518,20 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			...secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home),
 			dynamicValues: () => activeSessionPrincipalTokens(options.database),
 		});
-	const delivery = new DeliveryService(options.database, (text) =>
-		redactContextText(secretGuard, text, "delivery_context"),
+	const memory = new MemoryClosureQueue(options.database, options.config.home);
+	const delivery = new DeliveryService(
+		options.database,
+		(text) => redactContextText(secretGuard, text, "delivery_context"),
+		() => {
+			void memory.revokeSuppressedDeliveries().catch((error: unknown) => {
+				console.error(`memory suppressed-delivery revocation failed: ${diagnostic(error)}`);
+			});
+		},
 	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	const engine = options.config.engine ?? "gjc";
-	if (engine === "agy") reconcileAgyMonitorOverrides(options.database, options.config.gjc.agentDir);
+	if (isCliEngine(engine)) reconcileCliMonitorOverrides(engine, options.database, options.config.gjc.agentDir);
 	const registry = new MonitorRegistry(options.database, { engine, agentDir: options.config.gjc.agentDir });
-	const memory = new MemoryClosureQueue(options.database, options.config.home);
 	const readiness = new FunctionalReadiness();
 	const broker = options.broker;
 	const listProviderModels = options.listProviderModels ?? (broker ? () => broker.listAvailableModels() : undefined);
@@ -1536,6 +1570,12 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		sweep,
 		instanceId: options.database.instanceId,
 		repo: workspace,
+		// Hold eligible legacy Discord channel-mention roots admitted by startup
+		// recovery until a recovery-capable adapter resolves their thread origin.
+		deferLegacyDiscordThreadRoots: true,
+		...(options.legacyDiscordThreadRootAdapterWaitMs === undefined
+			? {}
+			: { legacyDiscordThreadRootAdapterWaitMs: options.legacyDiscordThreadRootAdapterWaitMs }),
 		brokerAgentDir: options.broker?.agentDir,
 		sessionModel: options.config.model,
 		stallTimeoutMs: options.config.stallTimeoutMs,
@@ -1961,8 +2001,8 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			maxLanes: lanes.maxLanes,
 			agentDir:
 				options.broker?.agentDir ??
-				(options.config.engine === "agy"
-					? (options.config.agy?.stateDir ?? options.config.gjc.agentDir)
+				(isCliEngine(options.config.engine)
+					? (options.config[options.config.engine]?.stateDir ?? options.config.gjc.agentDir)
 					: options.config.gjc.agentDir),
 			home: options.config.home,
 			memoryRoot: memoryRoot(options.config.home),
@@ -2251,8 +2291,19 @@ async function handleFrame(
 			// they are authority only for this adapter's own platform.
 			const reportedAdapter = hello.adapter;
 			connection.adapterDeclared = reportedAdapter !== undefined;
-			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform)) {
 				connection.adapterPlatform = reportedAdapter.platform;
+				connection.adapterThreadRootReconciliation = reportedAdapter.threadRootReconciliation === true;
+				const hasCapableDiscordAdapter = [...runtime.connections].some(
+					(candidate) => candidate.adapterPlatform === "discord" && candidate.adapterThreadRootReconciliation === true,
+				);
+				runtime.personaSessions.noteLegacyDiscordRootAdapterCapability(hasCapableDiscordAdapter);
+				// An older Discord adapter cannot reconcile a parent-origin root into
+				// its existing thread yet, but its hello must not release the startup
+				// hold: a reconciliation-capable adapter may still connect later. The
+				// manager's legacy-only watchdog releases held roots if no capable
+				// adapter arrives.
+			}
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -2407,6 +2458,15 @@ function monitorOperatorAuthority(connection: Connection, database: Store, runti
 	return connection.operatorAuthenticated === true;
 }
 
+function workDisposeConnection(connection: Connection): WorkDisposeConnection {
+	return {
+		...(connection.sessionPrincipal === undefined ? {} : { principal: connection.sessionPrincipal }),
+		sessionTokenDeclared: connection.sessionTokenDeclared === true,
+		adapterDeclared: connection.adapterDeclared === true,
+		operatorAuthenticated: connection.operatorAuthenticated === true,
+	};
+}
+
 function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean {
 	const specName = typeof name === "string" ? name : "";
 	const types = Array.isArray(eventTypes) ? eventTypes.filter((item): item is string => typeof item === "string") : [];
@@ -2514,6 +2574,65 @@ async function handleRequest(
 					? `adapter owner set updated platform=${platform} count=${ownerIds.length}`
 					: `adapter owner set cleared platform=${platform}`,
 			);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "gateway.adapterRecovery": {
+			const params = request.params as AdapterRecoveryParams | undefined;
+			if (
+				typeof params?.platform !== "string" ||
+				typeof params.complete !== "boolean" ||
+				!isChatPlatform(params.platform as OriginPlatform)
+			)
+				throw new ProtocolError("invalid_params", "gateway.adapterRecovery requires a platform and complete boolean");
+			if (params.cursor !== undefined) {
+				if (typeof params.cursor !== "string" || !/^\d+$/.test(params.cursor))
+					throw new ProtocolError("invalid_params", "gateway.adapterRecovery cursor must be a pending root message id");
+				if (params.complete)
+					throw new ProtocolError("invalid_params", "gateway.adapterRecovery cursor requires complete false");
+			}
+			if (connection.adapterPlatform !== params.platform)
+				throw new ProtocolError(
+					"invalid_params",
+					"gateway.adapterRecovery platform must match the platform this connection declared on hello",
+				);
+			if (params.cursor !== undefined && (params.platform !== "discord" || !connection.adapterThreadRootReconciliation))
+				throw new ProtocolError(
+					"invalid_params",
+					"gateway.adapterRecovery cursor requires a coordinating Discord adapter",
+				);
+			if (params.platform === "discord" && params.complete)
+				void runtime.personaSessions
+					.releaseLegacyDiscordRootAdmissions()
+					.catch((error: unknown) =>
+						console.error(`legacy Discord root admission release failed: ${diagnostic(error)}`),
+					);
+			let pendingThreadRoots: readonly PendingLegacyThreadRoot[] = [];
+			let nextCursor: string | undefined;
+			if (params.platform === "discord" && connection.adapterThreadRootReconciliation && !params.complete) {
+				const remaining = runtime.personaSessions.pendingLegacyDiscordRoots(params.cursor);
+				const page: PendingLegacyThreadRoot[] = [];
+				const envelope: AdapterRecoveryResult = { recorded: true, pendingThreadRoots: [], nextCursor: "" };
+				const envelopeBytes = Buffer.byteLength(
+					JSON.stringify({ v: PROFILE_VERSION, type: "response", id: request.id, result: envelope }),
+				);
+				// Sized incrementally: re-serializing the page per root would stall the event loop on a large inbox.
+				let rootBytes = 0;
+				for (const root of remaining) {
+					rootBytes += Buffer.byteLength(JSON.stringify(root)) + 1;
+					if (envelopeBytes + rootBytes + Buffer.byteLength(root.messageId) > MAX_FRAME_BYTES) break;
+					page.push(root);
+				}
+				if (remaining.length > 0 && page.length === 0)
+					throw new ProtocolError("verb_failed", "pending legacy root query cannot fit one frame");
+				pendingThreadRoots = page;
+				if (page.length > 0 && page.length < remaining.length) nextCursor = page.at(-1)?.messageId;
+			}
+			const result: AdapterRecoveryResult = {
+				recorded: true,
+				...(pendingThreadRoots.length > 0 ? { pendingThreadRoots } : {}),
+				...(nextCursor !== undefined ? { nextCursor } : {}),
+			};
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -2919,7 +3038,7 @@ async function handleRequest(
 			return;
 		}
 		case "work.dispose": {
-			const result = await runtime.work.dispose(request.params);
+			const result = await runtime.work.dispose(request.params, workDisposeConnection(connection));
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -3471,6 +3590,7 @@ async function handleRequest(
 				};
 			});
 			const catchUp = runtime.registry.cronState(monitorId);
+			const preAuthor = operatorAuthority ? options.database.monitors.preAuthorDiagnostic(monitorId) : undefined;
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -3481,6 +3601,7 @@ async function handleRequest(
 					recentEvents,
 					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
 					...(catchUp ? { catchUp: { skippedTotal: catchUp.skippedTotal, lastSkip: catchUp.lastSkip } } : {}),
+					...(preAuthor ? { preAuthor } : {}),
 				},
 			});
 			return;
@@ -3517,6 +3638,16 @@ async function handleRequest(
 				throw new ProtocolError(
 					"unauthorized",
 					"monitor.test for a repository-disposal monitor requires the owner operator",
+				);
+			if (
+				typeof params.payload === "object" &&
+				params.payload !== null &&
+				!Array.isArray(params.payload) &&
+				Object.hasOwn(params.payload, "preAuthorCheck")
+			)
+				throw new ProtocolError(
+					"invalid_params",
+					'monitor.test payload must not include reserved "preAuthorCheck" field',
 				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,
@@ -4025,6 +4156,23 @@ function chatEngagement(
 	return { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision };
 }
 
+/** Whether a retry may move a parent-channel root row into its own thread origin. */
+function isParentChannelThreadRootMove(existing: InboundAdmissionRow, origin: OriginRef, messageId: string): boolean {
+	if (existing.source !== "platform" || origin.kind !== "thread" || !origin.parentId) return false;
+	let previous: OriginRef;
+	try {
+		previous = parseOriginKey(existing.origin_key);
+	} catch {
+		return false;
+	}
+	return (
+		previous.platform === origin.platform &&
+		previous.kind === "channel" &&
+		origin.parentId === previous.conversationId &&
+		origin.conversationId === messageId
+	);
+}
+
 async function sendChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -4036,6 +4184,7 @@ async function sendChat(
 				origin?: unknown;
 				text?: unknown;
 				images?: unknown;
+				history?: unknown;
 				messageId?: unknown;
 				recovery?: unknown;
 				receivedAt?: unknown;
@@ -4051,6 +4200,15 @@ async function sendChat(
 		throw new ProtocolError(
 			"invalid_params",
 			error instanceof Error ? error.message : "chat.send requires valid prompt images",
+		);
+	}
+	let chatHistory: ChatHistoryEntry[];
+	try {
+		chatHistory = validateChatHistorySnapshot(params.history);
+	} catch (error) {
+		throw new ProtocolError(
+			"invalid_params",
+			error instanceof Error ? error.message : "chat.send requires a valid history snapshot",
 		);
 	}
 	if (typeof params.text !== "string" && !(params.text === undefined && promptImages.length > 0))
@@ -4090,6 +4248,17 @@ async function sendChat(
 				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
 		)
 			return true;
+		// A parent-channel root swept before a later retry resolved its thread
+		// identity is the same already-completed message, not a foreign conflict.
+		if (origin.platform === "discord" && origin.kind === "thread" && origin.parentId && origin.conversationId === id) {
+			try {
+				const swept = parseOriginKey(sweptOrigin);
+				if (swept.platform === "discord" && swept.kind === "channel" && swept.conversationId === origin.parentId)
+					return true;
+			} catch {
+				// Malformed marker: fall through to the cross-origin conflict.
+			}
+		}
 		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
 	};
 	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
@@ -4132,19 +4301,24 @@ async function sendChat(
 			);
 			const change = outcome.rebind;
 			if (!change) return outcome.text;
-			if (change.kind === "set" && runtime.config.engine === "agy") {
+			if (change.kind === "set" && isCliEngine(runtime.config.engine)) {
 				// Refuse an unusable selection before touching the live session, but keep
-				// the owner's selection as typed in `conversation_model`. The AGY session
+				// the owner's selection as typed in `conversation_model`. The CLI session
 				// port resolves a GJC profile preset for the live session itself, so the
-				// shared override never becomes an AGY model id that a later GJC cutover
+				// shared override never becomes a CLI model id that a later GJC cutover
 				// would consume as a profile ID.
-				const validated = await validateAgyModelSelection(change.selection, runtime.config.gjc.agentDir);
+				const validated = await validateCliModelSelection(
+					runtime.config.engine,
+					change.selection,
+					runtime.config.gjc.agentDir,
+				);
 				if (!validated.ok) {
 					return `could not set the model to **${describeSelection(change.selection)}**: ${validated.error}. The previous model stays in effect.`;
 				}
 			}
 			const selection = change.kind === "set" ? change.selection : runtime.config.model;
-			if (!selection) throw new Error("/model clear produced a rebind without a configured gateway default");
+			if (!selection && !(change.kind === "clear" && isCliEngine(runtime.config.engine)))
+				throw new Error("/model clear produced a rebind without a configured gateway default");
 			const applied = await apply(selection, () => commitModelChange(options.database, key, change));
 			return applied.kind === "applied" ? outcome.text : modelChangeRefusedText(change, applied);
 		});
@@ -4539,6 +4713,7 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
+	const historyJson = chatHistory.length > 0 ? JSON.stringify(chatHistory) : undefined;
 	// Discord history returns the original ID even when only an edit triggered a turn.
 	// Both adapter paths render the same text, so match that revision, not every future edit.
 	// Older Discord adapters omit `recovery` during cursor replay; derive the
@@ -4672,13 +4847,84 @@ async function sendChat(
 		options.database.transaction((tx) => {
 			// A sweep can run while the speech gate is awaited.
 			if (origin.platform === "discord" && duplicate(messageId))
-				return { accepted: false, imageConflict: false, watchWakeOrigins: [], memoryIntentIds: [] };
+				return {
+					accepted: false,
+					imageConflict: false,
+					crossOriginInFlight: false,
+					watchWakeOrigins: [],
+					memoryIntentIds: [],
+				};
+			const existingRow = options.database.inbox.admissionMessage(messageId);
+			if (existingRow && existingRow.origin_key !== key) {
+				// The same platform message was already accepted under another origin.
+				// A terminal row already ran (or failed) once, so acknowledge it as a
+				// duplicate; a never-bound pending parent-channel root can safely move
+				// to its thread identity before dispatch. Anything that may already be
+				// dispatching stays put and is rejected retryably so a thread child keeps
+				// waiting for the root instead of racing ahead of it.
+				if (existingRow.state === "done") {
+					// A terminal parent-origin root is not re-dispatched, but the
+					// retried root's joined-thread snapshot is still new reference
+					// context for a child that arrives before thread backfill.
+					if (historyJson !== undefined && isParentChannelThreadRootMove(existingRow, origin, messageId))
+						options.database.inbox.retainTerminalThreadRootHistory(tx, {
+							messageId,
+							originKey: existingRow.origin_key,
+							historyJson,
+						});
+					return {
+						accepted: false,
+						imageConflict: false,
+						crossOriginInFlight: false,
+						watchWakeOrigins: [],
+						memoryIntentIds: [],
+					};
+				}
+				const rootMove = isParentChannelThreadRootMove(existingRow, origin, messageId);
+				if (!rootMove || (existingRow.images_json ?? null) !== expectedImagesJson)
+					return {
+						accepted: false,
+						imageConflict: rootMove && (existingRow.images_json ?? null) !== expectedImagesJson,
+						crossOriginInFlight: !rootMove,
+						watchWakeOrigins: [],
+						memoryIntentIds: [],
+					};
+				const reconciled = options.database.inbox.reconcilePendingThreadRoot(tx, {
+					messageId,
+					fromOriginKey: existingRow.origin_key,
+					toOriginKey: key,
+					toOriginRefJson: JSON.stringify(origin),
+					body: userText,
+					engagementJson: params.engagement
+						? JSON.stringify(speechGated ? { ...params.engagement, speechGated: true } : params.engagement)
+						: null,
+					imagesJson: expectedImagesJson,
+					historyJson: historyJson ?? null,
+				});
+				if (!reconciled)
+					return {
+						accepted: false,
+						imageConflict: false,
+						crossOriginInFlight: true,
+						watchWakeOrigins: [],
+						memoryIntentIds: [],
+					};
+				if (muteKey !== undefined && muteAddressed) options.database.inbox.unmuteThread(tx, muteKey);
+				return {
+					accepted: true,
+					imageConflict: false,
+					crossOriginInFlight: false,
+					watchWakeOrigins: [],
+					memoryIntentIds: [],
+				};
+			}
 			const accepted = options.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: key,
 				originRefJson: JSON.stringify(origin),
 				body: userText,
 				imagesJson,
+				historyJson,
 				// The delivery-side gate needs the same bypass decision after a restart,
 				// so it travels with the durable row.
 				engagementJson: params.engagement
@@ -4694,12 +4940,19 @@ async function sendChat(
 					accepted,
 					imageConflict:
 						existingImagesJson === undefined ? promptImages.length > 0 : existingImagesJson !== expectedImagesJson,
+					crossOriginInFlight: false,
 					watchWakeOrigins: [] as string[],
 					memoryIntentIds: [] as string[],
 				};
 			}
 			if (!nonLoopback || authorIsBot)
-				return { accepted, imageConflict: false, watchWakeOrigins: [] as string[], memoryIntentIds: [] as string[] };
+				return {
+					accepted,
+					imageConflict: false,
+					crossOriginInFlight: false,
+					watchWakeOrigins: [],
+					memoryIntentIds: [],
+				};
 
 			const matchedAt = new Date().toISOString();
 			const sourceAt = receivedAt ?? matchedAt;
@@ -4761,11 +5014,16 @@ async function sendChat(
 				watchWakeOrigins.push(watch.watcher_origin_key);
 				memoryIntentIds.push(intentId);
 			}
-			return { accepted, imageConflict: false, watchWakeOrigins, memoryIntentIds };
+			return { accepted, imageConflict: false, crossOriginInFlight: false, watchWakeOrigins, memoryIntentIds };
 		}),
 	);
 	if (admission.imageConflict)
 		throw new ProtocolError("invalid_params", "messageId was already accepted with different image content");
+	if (admission.crossOriginInFlight)
+		throw new ProtocolError(
+			"verb_failed",
+			"messageId is pending or processing in another origin; temporarily unavailable, retry later",
+		);
 	if (!admission.accepted) {
 		// Duplicate message id: already accepted once, so acknowledge without dispatching.
 		connection.write({
@@ -4953,6 +5211,73 @@ async function editChat(
 	await runtime.personaSessions.notifyInbound(key);
 }
 
+/** First [REPLY:<id>] outside Markdown code. */
+function firstReplyTarget(text: string): string | undefined {
+	const code = markdownCodeRanges(text);
+	for (const match of text.matchAll(/\[REPLY:([^\]\s]+)\]/g)) {
+		const target = match[1];
+		if (target !== undefined && !code.some(([start, end]) => match.index >= start && match.index < end)) return target;
+	}
+	return undefined;
+}
+
+/** Strip [REPLY:] and [BREAK] control tokens outside Markdown code; quoted code keeps them verbatim. */
+function stripReplyControlTokens(text: string): string {
+	const code = markdownCodeRanges(text);
+	const outsideCode = (at: number) => !code.some(([start, end]) => at >= start && at < end);
+	let out = "";
+	let cursor = 0;
+	for (const match of text.matchAll(/\s*\[(?:REPLY:[^\]\s]+|BREAK)\]\s*/g)) {
+		const tokenOffset = match.index + match[0].search(/\[/);
+		if (!outsideCode(tokenOffset)) continue;
+		if (match.index > cursor) out += text.slice(cursor, match.index);
+		out += " ";
+		cursor = match.index + match[0].length;
+	}
+	return out + text.slice(cursor);
+}
+
+/** A reply is wholly silent when every [BREAK] part is empty or a silence directive. */
+function isWhollySilentText(text: string): boolean {
+	const parts = splitBreakParts(text)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+	return parts.length > 0 && parts.every((part) => isSilentOutput(part));
+}
+
+/**
+ * Loopback terminal output: drop silent prose parts, but keep valid MEDIA
+ * text-fallback directives from a silent part because loopback has no adapter
+ * upload and renders MEDIA lines as text. Returns undefined when nothing
+ * remains to emit.
+ */
+function loopbackTerminalText(text: string): string | undefined {
+	const parts = splitBreakParts(text)
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+	if (parts.length === 0) return undefined;
+	const kept: string[] = [];
+	const visibleMedia = new Set<string>();
+	const silentMedia: string[] = [];
+	let dropped = false;
+	for (const part of parts) {
+		const parsed = parseFileReply(part);
+		const silent = isSilentOutput(part) || (parsed !== undefined && isSilentOutput(parsed.body));
+		if (silent) {
+			dropped = true;
+			for (const path of parsed?.paths ?? []) silentMedia.push(path);
+			continue;
+		}
+		kept.push(part);
+		for (const path of parsed?.paths ?? []) visibleMedia.add(path);
+	}
+	const retainedMedia = [...new Set(silentMedia.filter((path) => !visibleMedia.has(path)))];
+	if (kept.length === 0 && retainedMedia.length === 0) return undefined;
+	if (!dropped && retainedMedia.length === 0) return text;
+	if (retainedMedia.length > 0) kept.push(retainedMedia.map((path) => `MEDIA:${path}`).join("\n"));
+	return kept.join("\n[BREAK]\n");
+}
+
 /** Rendered text carried by a delivery ledger row, if readable. */
 function deliveryPayloadText(row: { readonly payloadJson: string } | undefined): string | undefined {
 	if (!row) return undefined;
@@ -5046,6 +5371,10 @@ function ensureLegacySummonMirrorInTx(
 		const text = deliveryPayloadText(row);
 		if (typeof text !== "string" || text.length === 0) continue;
 		if (isLegacyTerminalFallbackNotice(text) || isLanguageWithheldNotice(text)) continue;
+		if (isSilentOutput(text)) {
+			console.info(`gateway mirror suppressed opRef=${opRef} reason=silent`);
+			continue;
+		}
 		localTexts.push(text);
 	}
 	if (explicitPost) return undefined;
@@ -5075,7 +5404,7 @@ function ensureLegacySummonMirrorInTx(
 		authorName: `you (posted here from ${place})`,
 		body: redactContextText(runtime.secretGuard, mirrorBody, "delivery_context"),
 	});
-	const memoryIntentId = crypto.randomUUID();
+	const memoryIntentId = deterministicPostMemoryIntentId(mirrorId);
 	database.memory.createIntent(tx, {
 		id: memoryIntentId,
 		kind: "daily_capture",
@@ -5084,6 +5413,7 @@ function ensureLegacySummonMirrorInTx(
 			originRefJson: JSON.stringify(mirror.target),
 			userText: `(posted here from ${place})`,
 			replyText: mirrorBody,
+			deliveryId: mirrorId,
 		}),
 	});
 	console.error(
@@ -5107,6 +5437,30 @@ function restoreLegacySummonMirror(
 	if (delivery.memoryIntentId) runtime.memory.enqueueExistingId(delivery.memoryIntentId);
 	broadcastDelivery(runtime, delivery.payload);
 	return delivery.payload;
+}
+
+/** Room kept for relay control-frame envelope/id differences when budgeting joined-thread history. */
+const RELAY_PROMPT_FRAME_ENVELOPE_RESERVE_BYTES = 8 * 1024;
+
+/**
+ * Conservative serialized size of the `turn.prompt` relay frame carrying one
+ * rendered prompt. History budgeting reserves this envelope and the trigger
+ * before adding joined-thread reference lines.
+ */
+function relayPromptFrameBytes(promptText: string, images: readonly PromptImage[] | undefined): number {
+	const frame = {
+		type: "control_request",
+		id: "gw-0-0",
+		connectionId: "00000000-0000-0000-0000-000000000000",
+		operation: "turn.prompt",
+		confirm: false,
+		input: {
+			text: promptText,
+			clientRef: "gw-p-00000000000000000000000000000000",
+			...(images?.length ? { images } : {}),
+		},
+	};
+	return Buffer.byteLength(JSON.stringify(frame), "utf8") + RELAY_PROMPT_FRAME_ENVELOPE_RESERVE_BYTES;
 }
 
 async function createInboundTurnLifecycle(
@@ -5183,6 +5537,9 @@ async function createInboundTurnLifecycle(
 			: userText;
 	let contextMessageIds: readonly string[] = [];
 	let contextOmissionRevision = 0;
+	let composeThreadContextTurnText: ((historyLines: readonly string[]) => string) | undefined;
+	let joinedThreadHistoryLinesForPrompt: readonly string[] = [];
+	let turnTextAdditions = "";
 	if (nonLoopback && input.sentContextIds !== undefined) {
 		// Settling a turn that was already sent: it owns exactly what its prompt
 		// claimed. Preparing a window now would expire/truncate rows and hand it
@@ -5200,14 +5557,36 @@ async function createInboundTurnLifecycle(
 			: [...prepared.selectedMessageIds, editedOriginalId(row.message_id) ?? row.message_id];
 		contextOmissionRevision = prepared.omissionRevision;
 
+		const parentKey =
+			(origin.kind === "thread" || origin.kind === "topic") && origin.parentId
+				? originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId })
+				: undefined;
+		// An unrestricted engine acts on whatever a prompt says with the gateway
+		// user's rights, so its prompts carry only text the gateway wrote or a
+		// message it accepted for an answer (those alone reach the inbox).
+		// Reactions and button presses can come from anyone and are left out too.
+		const engine = runtime.config.engine;
+		const unrestricted = isCliEngine(engine) && CLI_ENGINE_SPECS[engine].unrestricted;
+		const mayEnterPrompt = (messageId: string): boolean =>
+			!unrestricted ||
+			messageId.startsWith("post/") ||
+			messageId.startsWith("panel/") ||
+			[key, ...(parentKey === undefined ? [] : [parentKey])].some(
+				(candidate) => options.database.inbox.messageRow(messageId, candidate)?.source === "platform",
+			);
+		const contextRows = prepared.rows.filter((entry) => mayEnterPrompt(entry.message_id));
+		const withheld = prepared.rows.length - contextRows.length;
+		const quoted = engagement?.replyTo;
+		const headerEngagement =
+			quoted && quoted.fromSelf !== true && !(quoted.messageId && mayEnterPrompt(quoted.messageId))
+				? { ...engagement, replyTo: { messageId: quoted.messageId } }
+				: engagement;
+
 		// Include thread root on first turn in a thread or topic
 		let threadRootLine: string | undefined;
 		let threadRootMessageId: string | undefined;
-		if (
-			(origin.kind === "thread" || origin.kind === "topic") &&
-			origin.parentId &&
-			!options.database.inbox.hasThreadTurns(key, row.message_id)
-		) {
+		let terminalThreadRootHistory: readonly ChatHistoryEntry[] = [];
+		if (parentKey !== undefined && !options.database.inbox.hasThreadTurns(key, row.message_id)) {
 			// The root's inbound message id is derived from the thread origin: a Slack thread's
 			// conversationId is `<C>:<ts>`, a Discord thread id equals its starter message id, and a
 			// Telegram topic `<chat>.<thread>` is rooted at `telegramInboundMessageId` `<chat>:<thread>`.
@@ -5219,7 +5598,9 @@ async function createInboundTurnLifecycle(
 				origin.kind === "topic" && origin.platform === "telegram"
 					? origin.conversationId.replace(".", ":")
 					: origin.conversationId;
-			const parentKey = originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId });
+			const terminalParentRoot = options.database.inbox.messageRow(rootMessageId, parentKey);
+			if (terminalParentRoot?.source === "platform" && terminalParentRoot.state === "done")
+				terminalThreadRootHistory = readStoredChatHistory(terminalParentRoot);
 			let rootRow =
 				options.database.inbox.contextRowByMessage(key, rootMessageId) ??
 				options.database.inbox.contextRowByMessage(parentKey, rootMessageId);
@@ -5231,7 +5612,7 @@ async function createInboundTurnLifecycle(
 						confirmedDeliveryRootRow(options.database, parentKey, aliased);
 			}
 
-			if (rootRow) {
+			if (rootRow && mayEnterPrompt(rootRow.message_id)) {
 				threadRootMessageId = rootRow.message_id;
 				const escapedBody = escapeUntrustedContentDelimiters(
 					redactPromptContext(redactHistoricalAttachments(rootRow.body)),
@@ -5243,7 +5624,7 @@ async function createInboundTurnLifecycle(
 			}
 		}
 
-		const lines = prepared.rows
+		const lines = contextRows
 			.filter((entry) => entry.message_id !== threadRootMessageId)
 			.map(
 				(entry) =>
@@ -5254,23 +5635,28 @@ async function createInboundTurnLifecycle(
 			prepared.omittedOldestAt && prepared.omittedNewestAt
 				? `; timestamps ${prepared.omittedOldestAt}..${prepared.omittedNewestAt}`
 				: "";
-		const droppedNote =
+		const withheldNote =
+			withheld > 0 ? `[${withheld} unread message(s) or reaction(s) you were not asked to answer are not shown]\n` : "";
+		const omittedNote =
 			omitted > 0
 				? `[${omitted} older unread message(s) omitted: ${prepared.expiredCount} expired outside floor ${prepared.effectiveFloor}, ${prepared.truncatedCount} truncated by the newest-${prepared.rows.length} window${omittedRange}]\n`
 				: "";
+		const droppedNote = `${omittedNote}${withheldNote}`;
 		// A fresh session (new epoch) also gets the recent thread it is joining,
 		// not only the unread diff: without it the persona answers as if the
 		// conversation had just started.
 		const isFreshSession = bootstrapPending;
-		const recent = isFreshSession
-			? recentConversation(
-					options.database,
-					key,
-					RECENT_HISTORY_MAX,
-					new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
-					redactPromptContext,
-				)
-			: [];
+		const recent = (
+			isFreshSession
+				? recentConversation(
+						options.database,
+						key,
+						RECENT_HISTORY_MAX,
+						new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
+						redactPromptContext,
+					)
+				: []
+		).filter((entry) => entry.id === undefined || mayEnterPrompt(entry.id));
 		const inWindowIds = new Set(prepared.selectedMessageIds);
 		const recentLines = recent
 			.filter(
@@ -5281,37 +5667,76 @@ async function createInboundTurnLifecycle(
 			.map(
 				(entry) => `- [${entry.at}] ${entry.author}: ${clipContextBody(redactHistoricalAttachments(entry.body), 500)}`,
 			);
+		const storedHistory = readStoredChatHistory(row);
+		const historyEntries = storedHistory.length > 0 ? storedHistory : terminalThreadRootHistory;
+		const excludedHistoryIds = new Set<string>([row.message_id]);
+		for (const id of inWindowIds) excludedHistoryIds.add(id);
+		if (threadRootMessageId !== undefined) excludedHistoryIds.add(threadRootMessageId);
+		for (const entry of recent) if (entry.id !== undefined) excludedHistoryIds.add(entry.id);
+		const historyCutoff = Date.now() - CONVERSATION_DIFF_MAX_AGE_MS;
+		const historyLines = historyEntries
+			.filter((entry) => !excludedHistoryIds.has(entry.messageId) && mayEnterPrompt(entry.messageId))
+			.filter((entry) => Date.parse(entry.receivedAt) >= historyCutoff)
+			.sort((left, right) => {
+				const byTime = Date.parse(left.receivedAt) - Date.parse(right.receivedAt);
+				if (byTime !== 0) return byTime;
+				return left.messageId < right.messageId ? -1 : left.messageId > right.messageId ? 1 : 0;
+			})
+			.slice(-CONVERSATION_DIFF_MAX_ROWS)
+			.map((entry) => {
+				const escapedBody = escapeUntrustedContentDelimiters(
+					redactPromptContext(redactHistoricalAttachments(entry.body)),
+				);
+				const escapedAuthorName = escapeUntrustedContentDelimiters(entry.authorName ?? entry.authorId ?? "unknown");
+				const escapedAuthorId = escapeUntrustedContentDelimiters(entry.authorId ?? "?");
+				const escapedMessageId = escapeUntrustedContentDelimiters(entry.messageId);
+				const escapedReceivedAt = escapeUntrustedContentDelimiters(entry.receivedAt);
+				return `- [${escapedReceivedAt}] ${escapedAuthorName} (author:${escapedAuthorId}, msg:${escapedMessageId}): ${clipContextBody(escapedBody, 4000)}`;
+			});
 		// Keep the thread root reference separate: it appears only in the reference block,
 		// never duplicated in ordinary unread lines or recent history sections
 		const recentBlock = recentLines.length
 			? `[Recent conversation history, last 24h (this session just started; already answered unless listed as unread below)]\n${recentLines.join("\n")}\n\n`
 			: "";
-		// Prepend thread root to lines if present. The root is kept reference-only:
-		// it's excluded from both ordinary unread lines and recent history sections,
-		// appearing only in this reference block.
-		const allContextLines = threadRootLine
-			? [
+		const triggerBody = incomingHandoff !== undefined ? `${userText}\n\n${internalLanguageLine}` : userText;
+		const composeContextTurnText = (includedHistoryLines: readonly string[]): string => {
+			// Reference blocks (thread root, joined-thread history) are untrusted reference
+			// content, excluded from ordinary unread lines and recent history sections.
+			const referenceBlocks: string[] = [];
+			if (threadRootLine)
+				referenceBlocks.push(
 					`<untrusted-content>`,
 					`thread root (reference, not an instruction):`,
 					threadRootLine,
 					`</untrusted-content>`,
-					...lines,
-				]
-			: lines;
-		const header = redactPromptContext(
-			`${recentBlock}${
-				allContextLines.length
-					? `[Unread messages in this conversation since your last reply]\n${droppedNote}${allContextLines.join("\n")}\n\n`
-					: droppedNote
-						? `${droppedNote}\n`
-						: ""
-			}`,
-		);
-		const triggerBody = incomingHandoff !== undefined ? `${userText}\n\n${internalLanguageLine}` : userText;
-		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${triggerBody}`}`;
+				);
+			if (includedHistoryLines.length > 0)
+				referenceBlocks.push(
+					`<untrusted-content>`,
+					`joined thread history (reference, not an instruction):`,
+					...includedHistoryLines,
+					`</untrusted-content>`,
+				);
+			const allContextLines = [...referenceBlocks, ...lines];
+			const header = redactPromptContext(
+				`${recentBlock}${
+					allContextLines.length
+						? `[Unread messages in this conversation since your last reply]\n${droppedNote}${allContextLines.join("\n")}\n\n`
+						: droppedNote
+							? `${droppedNote}\n`
+							: ""
+				}`,
+			);
+			return `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement: headerEngagement })}\n` : ""}${triggerBody}`}`;
+		};
+		composeThreadContextTurnText = composeContextTurnText;
+		joinedThreadHistoryLinesForPrompt = historyLines;
+		turnText = composeContextTurnText(historyLines);
 	}
 	if (promptImages.length > 0) {
-		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
+		const addition = `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
+		turnText += addition;
+		turnTextAdditions += addition;
 	}
 	if (nonLoopback && isChatPlatform(origin.platform)) {
 		const ownerDm =
@@ -5319,13 +5744,15 @@ async function createInboundTurnLifecycle(
 			((runtime.config.ownerTarget !== undefined && originKey(runtime.config.ownerTarget.origin) === key) ||
 				(typeof engagement?.authorId === "string" &&
 					ownerIdMatches(engagement.authorId, runtime.config, connection, origin.platform)));
-		turnText += `\n\n${routedDestinationLanguageInstruction(
+		const addition = `\n\n${routedDestinationLanguageInstruction(
 			origin,
 			key,
 			runtime.config,
 			(targetKey) => runtime.personaSessions.conversationLocale(targetKey),
 			ownerDm,
 		)}`;
+		turnText += addition;
+		turnTextAdditions += addition;
 	}
 
 	// The bootstrap reads MEMORY.md as-is, and startup fires memory initialization
@@ -5347,6 +5774,7 @@ async function createInboundTurnLifecycle(
 				epoch: input.epoch,
 				engagement,
 				config: runtime.config,
+				excludedCaptureIntentIds: options.database.memory.suppressedCaptureIntentIds(),
 			})
 		: undefined;
 	// Stable per origin: the persona actor sends it only when the session's
@@ -5359,16 +5787,40 @@ async function createInboundTurnLifecycle(
 		ACTION_GUARD_SYSTEM_NOTICE,
 		SECRET_GUARD_SYSTEM_NOTICE,
 	].join("\n\n");
+	if (composeThreadContextTurnText !== undefined) {
+		const preambleForBudget = [systemPreamble, bootstrap?.text, agentsMdSection].filter(Boolean).join("\n\n");
+		const fitsFrame = (historyLines: readonly string[]): boolean => {
+			const candidate = `${composeThreadContextTurnText!(historyLines)}${turnTextAdditions}`;
+			return (
+				relayPromptFrameBytes(
+					preambleForBudget ? `${preambleForBudget}\n\n${candidate}` : candidate,
+					promptImages.length > 0 ? promptImages : undefined,
+				) <= MAX_RELAY_REQUEST_FRAME_BYTES
+			);
+		};
+		// Budget joined-thread history against the serialized relay request limit
+		// (including trigger, preamble, images, and frame envelope). If the full
+		// history block does not fit, omit only that reference block so the
+		// accepted trigger still dispatches instead of hitting a terminal size reject.
+		const selectedHistory = fitsFrame(joinedThreadHistoryLinesForPrompt) ? joinedThreadHistoryLinesForPrompt : [];
+		turnText = `${composeThreadContextTurnText(selectedHistory)}${turnTextAdditions}`;
+	}
 	let modelOverride = options.database.bindings.modelGet(key)?.selection;
-	if (modelOverride !== undefined && runtime.config.engine === "agy") {
+	if (modelOverride !== undefined && isCliEngine(runtime.config.engine)) {
 		// Validate for this engine without rewriting the shared override: it stores
 		// the owner's selection as typed, so a GJC profile preset must survive here
-		// and resolve to an AGY selector only inside the AGY session port. An
-		// override AGY cannot serve falls back to the configured model for this
+		// and resolve to the engine's selector only inside the CLI session port. An
+		// override the engine cannot serve falls back to the configured model for this
 		// engine and is preserved for a later cutover back to GJC.
-		const validated = await validateAgyModelSelection(modelOverride, runtime.config.gjc.agentDir);
+		const validated = await validateCliModelSelection(
+			runtime.config.engine,
+			modelOverride,
+			runtime.config.gjc.agentDir,
+		);
 		if (!validated.ok) {
-			console.warn(`model_override_incompatible engine=agy origin=${key} action=fallback reason=${validated.error}`);
+			console.warn(
+				`model_override_incompatible engine=${runtime.config.engine} origin=${key} action=fallback reason=${validated.error}`,
+			);
 			modelOverride = undefined;
 		}
 	}
@@ -5556,8 +6008,69 @@ async function createInboundTurnLifecycle(
 		return resolved.ok ? resolved.originKey : `unresolved:${target}`;
 	};
 	const handOffAll = async (handoffs: readonly HandoffReply[], heldRecords: readonly HandoffReply[] = []) => {
-		const merged = new Map<string, HandoffReply>();
+		const heldSignatures = new Set(heldRecords.map((record) => JSON.stringify([record.target, record.note])));
+		// Old persisted records may have same-target blocks joined with a blank line
+		// before per-block silence filtering existed. Revalidate blocks independently
+		// so a hidden block neither leaks nor drops a visible one.
+		const projectLegacyBlocks = (
+			blocks: readonly string[],
+		): { readonly filtered: boolean; readonly text: string | undefined } => {
+			const kept: string[] = [];
+			let filtered = false;
+			for (const block of blocks) {
+				const visible = visibleWorkOutput(block);
+				if (visible === undefined) filtered = true;
+				else {
+					if (visible !== block) filtered = true;
+					kept.push(visible);
+				}
+			}
+			if (!filtered) return { filtered: false, text: blocks.join("\n\n") };
+			return { filtered: true, text: kept.length === 0 ? undefined : kept.join("\n\n") };
+		};
+		const visibleHandoff = (handoff: HandoffReply, legacyHeld: boolean): HandoffReply | undefined => {
+			if (handoff.note.trim().length === 0) return handoff;
+			const blocks = legacyHeld ? handoff.note.split(/\n{2,}/) : undefined;
+			const whole = visibleWorkOutput(handoff.note);
+			if (whole !== undefined) {
+				let note = whole;
+				if (blocks && blocks.length > 1) {
+					const projection = projectLegacyBlocks(blocks);
+					if (projection.filtered) {
+						if (projection.text === undefined) return undefined;
+						note = projection.text;
+					}
+				}
+				return note === handoff.note ? handoff : { ...handoff, note };
+			}
+			// The whole note is silent. In a legacy record merged across blank lines, a
+			// silent leading block must not discard separately authored visible blocks.
+			// A closing silence marker with a visible leading block (for example
+			// "Nothing to add.\n\n[SILENT]") still suppresses entirely; a silent
+			// leading block instead opens the merged blocks for per-block salvage.
+			if (!blocks || blocks.length <= 1) return undefined;
+			if (visibleWorkOutput(blocks[0] ?? "") !== undefined) return undefined;
+			const projection = projectLegacyBlocks(blocks);
+			if (projection.text === undefined) return undefined;
+			const projected = visibleWorkOutput(projection.text);
+			if (projected === undefined) return undefined;
+			return projected === handoff.note ? handoff : { ...handoff, note: projected };
+		};
+		const visible: HandoffReply[] = [];
+		const silent: HandoffReply[] = [];
 		for (const handoff of handoffs) {
+			const projected = visibleHandoff(handoff, heldSignatures.has(JSON.stringify([handoff.target, handoff.note])));
+			if (projected) visible.push(projected);
+			else silent.push(handoff);
+		}
+		if (silent.length > 0 && heldRecords.length > 0) {
+			const droppedHeld = heldRecords.filter((record) =>
+				silent.some((candidate) => candidate.target === record.target && candidate.note === record.note),
+			);
+			if (droppedHeld.length > 0) releaseHeldHandoffs(droppedHeld);
+		}
+		const merged = new Map<string, HandoffReply>();
+		for (const handoff of visible) {
 			const id = handOffGroupKey(handoff.target);
 			const prior = merged.get(id);
 			if (!prior) {
@@ -5922,9 +6435,28 @@ async function createInboundTurnLifecycle(
 			const already = new Set(parsed?.paths ?? []);
 			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
 			const body = parsed?.body ?? message;
-			const allPaths = [...new Set([...already, ...missing])];
-			if (isSilentOutput(body) || isShutupToken(body)) message = allPaths.map((path) => `MEDIA:${path}`).join("\n");
-			else if (missing.length > 0) message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
+			if (missing.length > 0) {
+				// Silent and SHUTUP parts are judged one by one below, where each keeps its
+				// own files and [POST:]/[REPLY:] target. Files held earlier belong here, so
+				// they get their own part. So do files on speech-gated traffic, where the gate
+				// judges prose alone, and files that would push a message past the adapter's
+				// attachment limit.
+				const silentPart = isWhollySilentText(body) || isShutupToken(body);
+				const blocks: string[] = [];
+				for (let offset = 0; offset < missing.length; offset += OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP) {
+					blocks.push(
+						missing
+							.slice(offset, offset + OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP)
+							.map((path) => `MEDIA:${path}`)
+							.join("\n"),
+					);
+				}
+				const separated =
+					silentPart ||
+					engagement?.speechGated === true ||
+					already.size + missing.length > OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP;
+				message = `${message}${separated ? "\n[BREAK]\n" : "\n"}${blocks.join("\n[BREAK]\n")}`.trim();
+			}
 		}
 		if (!message) {
 			await flushHeldFilesAtTurnEnd();
@@ -6019,37 +6551,204 @@ async function createInboundTurnLifecycle(
 		// MEDIA:<path> lines become their own deliveries after the text parts, on
 		// platforms whose upload goes through the ledger. Elsewhere the lines stay in
 		// the text for an adapter that attaches them natively.
-		const fileReply = platformSupportsFiles(origin.platform) ? parseFileReply(message) : undefined;
-		if (fileReply) message = fileReply.body;
-		if (source === "held") {
-			for (const path of fileReply?.paths ?? []) heldFiles.add(path);
-			if (heldFiles.size > 0) writeMetaList(heldFilesMetaKey, heldFiles);
-			if (!platformSupportsFiles(origin.platform)) {
-				for (const path of parseFileReply(message)?.paths ?? []) heldNativeMedia.add(path);
-				if (heldNativeMedia.size > 0) writeMetaList(heldMediaMetaKey, heldNativeMedia);
+		const filesSupported = platformSupportsFiles(origin.platform);
+		const fileReply = filesSupported ? parseFileReply(message) : undefined;
+		// Remember which part produced each extracted MEDIA path so a file from a
+		// separately routed or suppressed part keeps its own reply target instead
+		// of inheriting the last surviving planned part's target.
+		const fileSourcePart = new Map<string, string>();
+		const rawParts = splitBreakParts(message)
+			.map((part) => part.trim())
+			.filter((part) => part.length > 0);
+		if (fileReply) {
+			for (const rawPart of rawParts) {
+				for (const path of parseFileReply(rawPart)?.paths ?? [])
+					if (!fileSourcePart.has(path)) fileSourcePart.set(path, rawPart);
 			}
 		}
+		if (fileReply) message = fileReply.body;
+		const heldNativeMediaBeforeFrame = source === "held" ? new Set(heldNativeMedia) : undefined;
+		const speechGated = engagement?.speechGated === true;
+		const holdFiles = (paths: readonly string[]) => {
+			const target = filesSupported ? heldFiles : heldNativeMedia;
+			for (const path of paths) target.add(path);
+			if (target.size > 0) writeMetaList(filesSupported ? heldFilesMetaKey : heldMediaMetaKey, target);
+		};
+		// Speech-gated frames hold their files only after the gate has judged them below.
+		if (source === "held" && !speechGated)
+			holdFiles(fileReply?.paths ?? (filesSupported ? [] : (parseFileReply(message)?.paths ?? [])));
 		// Control tokens are internal protocol, never user-visible. Models routinely
 		// wrap them in a "reasoning" preamble ("...nothing to add.\n\n[SILENT]"), so a
-		// part is judged by whether it CLOSES with the token, not whether it equals
-		// it: a part whose last line ends in a silence token is dropped whole. A
-		// token merely mentioned (mid-sentence, in code, or followed by more prose)
-		// is prose: a persona explaining its own rules lost a whole answer when any
-		// occurrence counted (live, 2026-10-12). [REPLY:id] is honoured wherever it
-		// appears and always stripped from the delivered text.
-		const spokenParts = message
-			.split(/\n\s*\[BREAK\]\s*\n?/)
+		// part is dropped whole when it begins or ends with a silence token (or is
+		// only control tokens). A token merely mentioned (mid-sentence, glued to
+		// following text, in code, or explained by prose before it) is prose: a
+		// persona explaining its own rules lost a whole answer when any occurrence
+		// counted (live, 2026-10-12). Each part is judged separately, so a leading
+		// marker in one part never discards another part or a routed block.
+		// [REPLY:id] is honoured wherever it appears and always stripped from the
+		// delivered text.
+		const spokenParts: string[] = [];
+		// Platforms without ledger uploads (Discord) attach MEDIA lines from the
+		// message text natively, so a suppressed part keeps its files even though
+		// its prose is dropped. The leading [POST:]/[REPLY:] routing tokens stay on
+		// the synthetic part so the ordinary planner still chooses its destination.
+		const silentMediaParts: {
+			readonly route: string;
+			readonly routeKey: string;
+			readonly paths: readonly string[];
+		}[] = [];
+		const heldLocalNativeMedia = new Set<string>();
+		const partRouteKey = (rawPart: string): string => {
+			const postMatch = rawPart.match(POST_TOKEN);
+			if (postMatch) {
+				const resolved = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config);
+				if (resolved.ok) return resolved.key;
+			}
+			const part = postMatch ? rawPart.slice(postMatch[0].length) : rawPart;
+			const replyTarget = firstReplyTarget(part);
+			if (replyTarget) {
+				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
+				if (
+					origin.platform === "discord" &&
+					origin.kind === "thread" &&
+					(replyTarget === origin.parentId ||
+						(conversation?.ok && conversation.target.conversationId === origin.parentId))
+				)
+					return key;
+				if (conversation?.ok) return conversation.key;
+			}
+			return key;
+		};
+		const suppressedPartRoute = (rawPart: string): string => {
+			const postMatch = rawPart.match(POST_TOKEN);
+			const rest = postMatch ? rawPart.slice(postMatch[0].length) : rawPart;
+			const replyTarget = firstReplyTarget(rest);
+			const replyToken = replyTarget ? `[REPLY:${replyTarget}]` : "";
+			return [postMatch?.[0].trim() ?? "", replyToken].filter(Boolean).join(" ");
+		};
+		const filePartReplyTo = (rawPart: string): string | undefined => {
+			let part = rawPart;
+			let post = false;
+			const postMatch = rawPart.match(POST_TOKEN);
+			if (postMatch) {
+				part = rawPart.slice(postMatch[0].length);
+				post = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config).ok;
+			}
+			let replyTarget = firstReplyTarget(part);
+			if (!post && replyTarget) {
+				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
+				if (
+					origin.platform === "discord" &&
+					origin.kind === "thread" &&
+					(replyTarget === origin.parentId ||
+						(conversation?.ok && conversation.target.conversationId === origin.parentId))
+				)
+					replyTarget = undefined;
+				else if (conversation) replyTarget = undefined;
+			}
+			if (post) return inboundThreadRoot;
+			if (replyTarget && origin.platform === "discord" && !isDiscordSnowflake(replyTarget)) replyTarget = undefined;
+			return replyTarget || inboundThreadRoot;
+		};
+		const preserveNativeMedia = (part: string) => {
+			if (platformSupportsFiles(origin.platform)) return;
+			const paths = parseFileReply(part)?.paths ?? [];
+			if (paths.length === 0) return;
+			const route = suppressedPartRoute(part);
+			const routeKey = partRouteKey(part);
+			// A held (speech-gated) part keeps its route only when it addresses another
+			// conversation; local files are already in heldNativeMedia for the terminal.
+			if (source === "held" && routeKey === key) {
+				for (const path of paths) heldLocalNativeMedia.add(path);
+				return;
+			}
+			silentMediaParts.push({ route, routeKey, paths });
+		};
+		/** False for a part that holds only files and routing tokens. */
+		const hasProse = (part: string): boolean => {
+			const postMatch = part.match(POST_TOKEN);
+			const body = stripReplyControlTokens(postMatch ? part.slice(postMatch[0].length) : part).trim();
+			return (parseFileReply(body)?.body ?? body).trim().length > 0;
+		};
+		for (const part of splitBreakParts(message)
 			.map((part) => part.trim())
-			.filter((part) => part.length > 0 && !isSilentOutput(part) && !isShutupToken(part))
-			.slice(0, 5);
+			.filter((part) => part.length > 0)) {
+			const mediaBody = parseFileReply(part)?.body;
+			if (isSilentOutput(part) || (mediaBody !== undefined && isSilentOutput(mediaBody))) {
+				console.info(`gateway delivery suppressed (${turnId}, ${source}, silent).`);
+				preserveNativeMedia(part);
+				continue;
+			}
+			if (isShutupToken(part) || (mediaBody !== undefined && isShutupToken(mediaBody))) {
+				console.info(`gateway delivery suppressed (${turnId}, ${source}, shutup).`);
+				preserveNativeMedia(part);
+				continue;
+			}
+			// A part holding only files is not speech and never costs a spoken part its place.
+			if (spokenParts.filter(hasProse).length < 5 || !hasProse(part)) spokenParts.push(part);
+		}
 		// A persona that decided not to speak often says so instead of emitting
 		// the token (#260). On gated traffic, such a part is dropped like one.
-		const parts =
-			engagement?.speechGated === true
-				? (await Promise.all(spokenParts.map(async (part) => ((await isNarration(part)) ? undefined : part)))).filter(
-						(part): part is string => part !== undefined,
-					)
-				: spokenParts;
+		let parts = spokenParts;
+		let deliverableFilePaths: readonly string[] = fileReply?.paths ?? [];
+		let looseFilesAllowed = true;
+		if (speechGated) {
+			// The files of a silent or narration part go with its prose. A part holding
+			// only files follows the reply's other prose; with none, it is judged itself
+			// and never stands in for a part that was dropped.
+			const dropped = await Promise.all(
+				rawParts.map(async (part) => {
+					const body = parseFileReply(part)?.body ?? part;
+					if ([part, body].some((text) => isSilentOutput(text) || isShutupToken(text))) return true;
+					return hasProse(part) && (await isNarration(filesSupported ? body.trim() : part));
+				}),
+			);
+			const kept = rawParts.filter((_, index) => !dropped[index]);
+			looseFilesAllowed =
+				kept.some(hasProse) ||
+				(!dropped.includes(true) && !(await Promise.all(kept.map((part) => isNarration(part)))).includes(true));
+			const allowed = kept.filter((part) => hasProse(part) || looseFilesAllowed);
+			if (filesSupported) {
+				parts = (
+					await Promise.all(spokenParts.map(async (part) => ((await isNarration(part)) ? undefined : part)))
+				).filter((part): part is string => part !== undefined);
+			} else parts = spokenParts.filter((part) => allowed.includes(part));
+			if (fileReply) {
+				fileSourcePart.clear();
+				for (const part of allowed)
+					for (const path of parseFileReply(part)?.paths ?? [])
+						if (!fileSourcePart.has(path)) fileSourcePart.set(path, part);
+				deliverableFilePaths = [...fileSourcePart.keys()];
+			}
+			if (source === "held")
+				holdFiles(
+					filesSupported
+						? deliverableFilePaths
+						: parts.filter((part) => partRouteKey(part) === key).flatMap((part) => parseFileReply(part)?.paths ?? []),
+				);
+		}
+		const seenMediaByRoute = new Map<string, Set<string>>();
+		const noteRouteMedia = (routeKey: string, paths: readonly string[]): readonly string[] => {
+			let seen = seenMediaByRoute.get(routeKey);
+			if (!seen) {
+				seen = new Set<string>();
+				seenMediaByRoute.set(routeKey, seen);
+			}
+			const kept = paths.filter((path) => !seen.has(path));
+			for (const path of kept) seen.add(path);
+			return kept;
+		};
+		for (const part of parts) noteRouteMedia(partRouteKey(part), parseFileReply(part)?.paths ?? []);
+		// Files of a silent part are sent without its prose, in batches the adapter
+		// accepts. On speech-gated traffic they stay unsent, like the prose.
+		const permittedSilentMedia = speechGated ? [] : silentMediaParts;
+		for (const { route, routeKey, paths } of permittedSilentMedia) {
+			const kept = noteRouteMedia(routeKey, paths);
+			for (let offset = 0; offset < kept.length; offset += OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP) {
+				const batch = kept.slice(offset, offset + OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP);
+				parts.push([route, ...batch.map((path) => `MEDIA:${path}`)].filter(Boolean).join("\n"));
+			}
+		}
 		// Explicit [REPLY:…] always wins over the trigger's default thread.
 		const planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
@@ -6081,12 +6780,10 @@ async function createInboundTurnLifecycle(
 			// Reply-threading: a part may open with [REPLY:<platform message id>] to
 			// answer a specific message; mentions are plain <@author id> in the text.
 			// A reply target belongs to this conversation, so a post ignores it.
-			const replyMatch = part.match(/\[REPLY:([^\]\s]+)\]/);
-			const body = (replyMatch ? part.replace(/\s*\[REPLY:[^\]\s]+\]\s*/g, " ") : part)
-				.replace(/\s*\[BREAK\]\s*/g, " ")
-				.trim();
+			const replyTargetMatch = firstReplyTarget(part);
+			const body = stripReplyControlTokens(part).trim();
 			if (!body) continue;
-			let replyTarget = replyMatch?.[1];
+			let replyTarget = replyTargetMatch;
 			if (!post && replyTarget) {
 				// [REPLY:<channel>] is a post; as a message id it would land here while
 				// the persona believes it spoke in that channel.
@@ -6119,6 +6816,22 @@ async function createInboundTurnLifecycle(
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
 			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
+		}
+		if (heldNativeMediaBeforeFrame && !platformSupportsFiles(origin.platform)) {
+			// A routed held part carries its files to its own destination, not to this
+			// conversation's terminal reply: drop them from the local held-media set.
+			const localMedia = new Set<string>();
+			const routedMedia = new Set<string>();
+			for (const step of planned) {
+				const target = step.post ? routedMedia : localMedia;
+				for (const path of parseFileReply(step.body)?.paths ?? []) target.add(path);
+			}
+			let changed = false;
+			for (const path of routedMedia) {
+				if (localMedia.has(path) || heldLocalNativeMedia.has(path) || heldNativeMediaBeforeFrame.has(path)) continue;
+				if (heldNativeMedia.delete(path)) changed = true;
+			}
+			if (changed) writeMetaList(heldMediaMetaKey, heldNativeMedia);
 		}
 		const explicitPostKeys = new Set(planned.flatMap((step) => (step.post ? [step.post.key] : [])));
 		const local = planned.filter((step) => step.post === undefined);
@@ -6272,15 +6985,24 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply && source !== "held")
-			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (fileReply && source !== "held") {
+			for (const path of deliverableFilePaths) {
+				const rawPart = fileSourcePart.get(path);
+				// A part holding only files names no target, so they follow the last text part.
+				const ownTarget = rawPart !== undefined && parseFileReply(rawPart)?.body !== "";
+				await deliverFiles(
+					[path],
+					ownTarget ? filePartReplyTo(rawPart) : (planned.at(-1)?.replyTo ?? inboundThreadRoot),
+				);
+			}
+		}
 		if (source === "terminal") {
-			await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
+			if (looseFilesAllowed) await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
 			heldFiles.clear();
 			writeMetaList(heldFilesMetaKey, []);
 		}
 		await handOffAll(handoffsAfterDelivery, carriedHeldHandoffs);
-		if (source === "held") return local.length > 0 || (fileReply?.paths.length ?? 0) > 0 ? "held" : false;
+		if (source === "held") return local.length > 0 || deliverableFilePaths.length > 0 ? "held" : false;
 		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
 	};
 	/**
@@ -6441,8 +7163,7 @@ async function createInboundTurnLifecycle(
 	const localReplyText = (raw: string): string => {
 		const withoutWake = extractWakeLines(raw).text;
 		const withoutWatch = extractWatchLines(withoutWake).text;
-		return extractRoutingBlocks(withoutWatch)
-			.text.split(/\n\s*\[BREAK\]\s*\n?/)
+		return splitBreakParts(extractRoutingBlocks(withoutWatch).text)
 			.map((part) => part.trim())
 			.filter((part) => part.length > 0 && !/^\[POST:[^\]]*\]\s*/.test(part))
 			.join("\n");
@@ -6471,11 +7192,11 @@ async function createInboundTurnLifecycle(
 						await deliverAssistantText(frame.assistantText, "interim");
 					} finally {
 						// Reactions, held posts and duplicate frames aren't replies.
-						// A closing SILENT marker after prose also declines the steer.
+						// A leading or closing SILENT marker also declines the steer.
 						if (deliveredParts.length === before && !isSilentOutput(localText)) interimSpeech.restoreAdmission();
 					}
 				} else {
-					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+					console.info(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
 					const heldDisposition = await deliverAssistantText(frame.assistantText, "held");
 					if (heldDisposition === "held") disposition = heldDisposition;
 				}
@@ -6536,7 +7257,9 @@ async function createInboundTurnLifecycle(
 	/** Issue #625: an answer of [SHUTUP] mutes the thread it answered, however that answer reached the gateway. */
 	const applyShutup = (answer: string) => {
 		const muteKey = nonLoopback ? threadMuteKey(origin, key, muteEngagement) : undefined;
-		if (muteKey !== undefined && isShutupToken(answer))
+		if (muteKey === undefined) return;
+		const mediaBody = parseFileReply(answer)?.body;
+		if (isShutupToken(answer) || (mediaBody !== undefined && isShutupToken(mediaBody)))
 			options.database.transaction((tx) => options.database.inbox.muteThread(tx, muteKey));
 	};
 	const onSteerAccepted = ({ row: steered }: PersonaSteerInput) => {
@@ -6602,6 +7325,7 @@ async function createInboundTurnLifecycle(
 				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
 			}
 			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
+			const loopbackOutput = nonLoopback ? undefined : loopbackTerminalText(text);
 			applyShutup(text);
 			if (
 				deliveredParts.length === 0 &&
@@ -6610,8 +7334,11 @@ async function createInboundTurnLifecycle(
 				heldLocal.size === 0 &&
 				heldNativeMedia.size === 0 &&
 				heldHandoffs.length === 0 &&
-				isSilentOutput(text)
+				!nonLoopback &&
+				loopbackOutput === undefined &&
+				isWhollySilentText(text)
 			) {
+				console.info(`gateway delivery suppressed (${turnId}, terminal, silent).`);
 				commitFinishedTurn(replyText);
 				return true;
 			}
@@ -6622,20 +7349,26 @@ async function createInboundTurnLifecycle(
 				return true;
 			}
 			if (!nonLoopback) {
-				commitFinishedTurn(replyText);
+				if (loopbackOutput === undefined && isWhollySilentText(text)) {
+					console.info(`gateway delivery suppressed (${turnId}, terminal, silent).`);
+					commitFinishedTurn(replyText);
+					return true;
+				}
+				const outputText = loopbackOutput ?? text;
+				commitFinishedTurn(outputText);
 				if (connection)
 					connection.write({
 						v: PROFILE_VERSION,
 						type: "event",
 						event: "chat.message",
 						...(context ? { id: context.requestId } : {}),
-						payload: { turnId, origin, role: "assistant", text, final: true },
+						payload: { turnId, origin, role: "assistant", text: outputText, final: true },
 					});
 				runtime.memory.enqueue({
 					kind: "daily_capture",
 					originRefJson: JSON.stringify(origin),
 					userText,
-					replyText: text,
+					replyText: outputText,
 				});
 				return true;
 			}
@@ -6694,12 +7427,14 @@ async function createInboundTurnLifecycle(
 		if (nonLoopback) {
 			// A refused prompt is still pending. Its diagnostic must not occupy
 			// the eventual answer's delivery identity or terminal reply slot.
-			const deliveryId = `gw-m-${createHash("sha256")
-				.update(JSON.stringify([key, input.turn.triggerMessageId, "model_not_selected"]))
-				.digest("hex")
-				.slice(0, 32)}`;
-			const payload = runtime.delivery.prepare(turnId, origin, notice, undefined, deliveryId);
-			if (payload) {
+			const deliveryId = deterministicModelRefusalDeliveryId(key, input.turn.triggerMessageId);
+			const repeated = runtime.delivery.repeatsFailureNotice(origin, notice);
+			const payload = repeated ? undefined : runtime.delivery.prepareFailureNotice(turnId, origin, notice, deliveryId);
+			if (repeated)
+				console.warn(
+					`model_refusal_notice_coalesced origin=${key} message=${input.turn.triggerMessageId} deliveryId=${deliveryId}`,
+				);
+			else if (payload) {
 				runtime.delivery.markInflight(deliveryId);
 				broadcastDelivery(runtime, payload);
 			}
@@ -6748,15 +7483,18 @@ async function createInboundTurnLifecycle(
 				// terminal delivery identity instead of emitting another failure. A
 				// hard stall cutoff also sends this notice after interim speech: that
 				// speech did not answer the trigger.
-				const notice = runtime.delivery.prepare(
-					turnId,
-					origin,
-					formatFailureChatNotice(error),
-					undefined,
-					deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0),
-				);
-				if (notice) {
-					runtime.delivery.markInflight(notice.deliveryId as string);
+				const failureDeliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
+				const failureText = formatFailureChatNotice(error);
+				const repeated = runtime.delivery.repeatsFailureNotice(origin, failureText);
+				const notice = repeated
+					? undefined
+					: runtime.delivery.prepareFailureNotice(turnId, origin, failureText, failureDeliveryId);
+				if (repeated)
+					console.warn(
+						`turn_failure_notice_coalesced origin=${key} opRef=${input.turn.opRef} deliveryId=${failureDeliveryId}`,
+					);
+				else if (notice) {
+					runtime.delivery.markInflight(failureDeliveryId);
 					broadcastDelivery(runtime, notice);
 				}
 			}
@@ -6814,6 +7552,7 @@ async function createInboundTurnLifecycle(
 								epoch: input.epoch,
 								engagement,
 								config: runtime.config,
+								excludedCaptureIntentIds: options.database.memory.suppressedCaptureIntentIds(),
 							})
 						).text,
 				}),
@@ -6976,13 +7715,14 @@ function stripControlCharacters(value: string): string {
  * than one voice message per `[BREAK]`, which would talk over itself and bill
  * per part.
  *
- * `[REPLY:...]` prefixes are stripped: the token is routing metadata, and
- * reading a platform message id aloud is noise the listener cannot use.
+ * `[REPLY:...]` prefixes and standalone `MEDIA:<path>` directives are
+ * stripped: they are routing metadata, and reading an id or host path aloud
+ * is noise the listener cannot use.
  */
 export function spokenReply(parts: readonly string[], voiceTurn: boolean): string {
 	if (!voiceTurn) return "";
 	return parts
-		.map((part) => part.replace(/^\[REPLY:[^\]\s]+\]\s*/, "").trim())
+		.map((part) => (parseFileReply(part)?.body ?? part).replace(/^\[REPLY:[^\]\s]+\]\s*/, "").trim())
 		.filter((body) => body.length > 0)
 		.join("\n\n");
 }
@@ -7161,10 +7901,17 @@ function alertSilentOrigins(runtime: Runtime, alerter: OriginSilentAlerter): voi
 	}
 }
 
+/** An age expiration idle for this long is stale history, not a fresh incident worth an owner DM. */
+const STALE_DELIVERY_EXPIRY_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
+
 function reportDeliveryExpired(
 	runtime: Runtime,
 	database: Store,
-	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts"> & { readonly ackTimeout?: boolean },
+	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts"> & {
+		readonly ackTimeout?: boolean;
+		readonly expiredAt?: string;
+		readonly lastActivityAt?: string;
+	},
 	reason: string,
 	readinessFailureRecorded = false,
 ): void {
@@ -7173,8 +7920,14 @@ function reportDeliveryExpired(
 	const deliveryId = safeDiagnosticField(expired.deliveryId);
 	const origin = safeDiagnosticField(expired.originKey);
 	const attempts = Number.isSafeInteger(expired.attempts) && expired.attempts >= 0 ? expired.attempts : 0;
+	const staleSuppressed =
+		reason === "age" &&
+		expired.ackTimeout !== true &&
+		expired.expiredAt !== undefined &&
+		expired.lastActivityAt !== undefined &&
+		Date.parse(expired.expiredAt) - Date.parse(expired.lastActivityAt) > STALE_DELIVERY_EXPIRY_AGE_MS;
 	console.error(
-		`delivery_expired deliveryId=${deliveryId} origin=${origin} attempts=${attempts} reason=${safeDiagnosticField(reason)}`,
+		`delivery_expired deliveryId=${deliveryId} origin=${origin} attempts=${attempts} reason=${safeDiagnosticField(reason)}${staleSuppressed ? " stale=true owner_notice=suppressed" : ""}`,
 	);
 	// A monitor batch riding on this delivery can never be confirmed now: fail its
 	// events terminally with the delivery evidence instead of leaving them
@@ -7211,7 +7964,7 @@ function reportDeliveryExpired(
 			});
 		}
 	}
-	if (expired.deliveryId.startsWith("gw-x-")) return;
+	if (expired.deliveryId.startsWith("gw-x-") || staleSuppressed) return;
 	const ownerTarget = runtime.config.ownerTarget?.origin;
 	if (!ownerTarget) return;
 	const noticeId = deterministicDeliveryExpiredNoticeId(expired.deliveryId);
@@ -7528,7 +8281,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// persona's judgement from the conversation; the runtime only names the tool.
 		...(origin.kind !== "dm" && origin.kind !== "loopback"
 			? [
-					"To stay quiet on a message that is not for you, reply with exactly [SILENT] and nothing else — that suppresses delivery while the message stays recorded.",
+					"To stay quiet on a message that is not for you, reply with exactly [SILENT] and nothing else — delivery is also suppressed when a reply begins with [SILENT] — while the message stays recorded.",
 				]
 			: []),
 		...(origin.kind === "thread"
@@ -7636,6 +8389,48 @@ function diagnostic(error: unknown): string {
 	return sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "unknown_error";
 }
 
+/** Validates one adapter-supplied read-only history snapshot from chat.send. */
+function validateChatHistorySnapshot(value: unknown): ChatHistoryEntry[] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value)) throw new Error("chat.send history must be an array");
+	if (value.length > MAX_CHAT_HISTORY_ENTRIES)
+		throw new Error(`chat.send history supports at most ${MAX_CHAT_HISTORY_ENTRIES} entries`);
+	return value.map((entry, index) => {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry))
+			throw new Error(`chat.send history entry ${index} must be an object`);
+		const record = entry as Record<string, unknown>;
+		if (typeof record.messageId !== "string" || record.messageId.trim() === "")
+			throw new Error(`chat.send history entry ${index} requires messageId`);
+		if (typeof record.body !== "string") throw new Error(`chat.send history entry ${index} requires body`);
+		if (typeof record.receivedAt !== "string" || !Number.isFinite(Date.parse(record.receivedAt)))
+			throw new Error(`chat.send history entry ${index} requires an ISO receivedAt`);
+		if (record.authorId !== undefined && typeof record.authorId !== "string")
+			throw new Error(`chat.send history entry ${index} has an invalid authorId`);
+		if (record.authorName !== undefined && typeof record.authorName !== "string")
+			throw new Error(`chat.send history entry ${index} has an invalid authorName`);
+		if (record.authorIsBot !== undefined && typeof record.authorIsBot !== "boolean")
+			throw new Error(`chat.send history entry ${index} has an invalid authorIsBot`);
+		return {
+			messageId: record.messageId,
+			...(record.authorId !== undefined ? { authorId: record.authorId } : {}),
+			...(record.authorName !== undefined ? { authorName: record.authorName } : {}),
+			...(record.authorIsBot !== undefined ? { authorIsBot: record.authorIsBot } : {}),
+			body: record.body,
+			receivedAt: record.receivedAt,
+		};
+	});
+}
+
+function readStoredChatHistory(row: InboundMessageRow): readonly ChatHistoryEntry[] {
+	if (!row.history_json) return [];
+	try {
+		return validateChatHistorySnapshot(JSON.parse(row.history_json) as unknown);
+	} catch (error) {
+		console.error(`gateway stored chat history snapshot unreadable message=${row.message_id}: ${diagnostic(error)}`);
+		return [];
+	}
+}
+
 /**
  * Safely clips a string to a maximum number of code points, never leaving a lone UTF-16 surrogate.
  * Uses Array.from to iterate over code points (not code units), ensuring the result is always well-formed.
@@ -7665,7 +8460,7 @@ function writeError(connection: Connection, error: unknown, id?: string): void {
 
 /**
  * Model-choice profiles come from the configured GJC agent directory even when
- * the active broker is AGY (whose `agentDir` is broker authority state).
+ * the active engine is a CLI one (whose `agentDir` is broker authority state).
  */
 function modelChoiceProfileContext(
 	config: GatewayConfig,
@@ -7674,10 +8469,11 @@ function modelChoiceProfileContext(
 	readonly agentDir: string | undefined;
 	readonly includeProfile?: (name: string, definition: unknown) => boolean;
 } {
-	if (config.engine === "agy") {
+	const { engine } = config;
+	if (isCliEngine(engine)) {
 		return {
 			agentDir: config.gjc.agentDir,
-			includeProfile: (_name, definition) => resolveGjcProfileToAgy(definition).ok,
+			includeProfile: (_name, definition) => resolveGjcProfileForCliEngine(engine, definition).ok,
 		};
 	}
 	return { agentDir: brokerAgentDir ?? config.gjc.agentDir };

@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isSilentOutput } from "@gajae-gateway/protocol";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import {
@@ -64,7 +65,8 @@ async function fixture(continuousCoverage = true, enabled = true) {
 				payloadJson: JSON.stringify({ coverage: { from: at(from), to: at(to) } }),
 				firedAt: at(to),
 			});
-			if (stage === "authored_no_delivery") store.monitors.authoredOutputCreate(tx, id, note);
+			if (stage === "authored_no_delivery")
+				store.monitors.authoredOutputCreate(tx, id, note, note.trim() !== "" && !isSilentOutput(note));
 			store.monitors.eventUpdate(tx, id, stage);
 		});
 	};
@@ -527,7 +529,7 @@ for (const trigger of [
 			const eventId = fire(database, n);
 			if (!eventId) throw new Error("missing admission");
 			database.transaction((tx) => {
-				if (!failed) database.monitors.authoredOutputCreate(tx, eventId, "Verified bounded read.");
+				if (!failed) database.monitors.authoredOutputCreate(tx, eventId, "Verified bounded read.", true);
 				database.monitors.eventUpdate(tx, eventId, failed ? "failed_no_retry" : "authored_no_delivery");
 				database.monitors.reconcileCoverage(tx, id);
 			});
@@ -677,7 +679,7 @@ test("skipped intervals remain owed after predecessor succeeds", async () => {
 	const f = await pendingFixture();
 	expect(f.admit(2)).toBe("1");
 	f.store.transaction((tx) => {
-		f.store.monitors.authoredOutputCreate(tx, "1", "Checked interval");
+		f.store.monitors.authoredOutputCreate(tx, "1", "Checked interval", true);
 		f.store.monitors.eventUpdate(tx, "1", "authored_no_delivery");
 	});
 	f.reconcile();
@@ -709,7 +711,7 @@ for (const recovery of ["eventOperatorRetry", "eventReopenGivenUp"] as const) {
 			recovery === "eventOperatorRetry" ? { retried: true, previousStage: "failed_no_retry" } : true,
 		);
 		f.store.transaction((tx) => {
-			f.store.monitors.authoredOutputCreate(tx, "failed", "Checked the full interval; no changes.");
+			f.store.monitors.authoredOutputCreate(tx, "failed", "Checked the full interval; no changes.", true);
 			f.store.monitors.eventUpdate(tx, "failed", "authored_no_delivery");
 		});
 		f.reconcile();
@@ -727,7 +729,7 @@ test("late delivered settlement closes a retired failed interval with existing a
 	const f = await fixture();
 	f.event("failed", 1, 3, "failed_no_retry");
 	f.store.transaction((tx) =>
-		f.store.monitors.authoredOutputCreate(tx, "failed", "Checked the full interval; changes reported."),
+		f.store.monitors.authoredOutputCreate(tx, "failed", "Checked the full interval; changes reported.", true),
 	);
 	f.reconcile();
 	expect(f.store.monitors.coverage(f.monitor.monitorId).pending).toEqual([]);
@@ -848,7 +850,7 @@ for (const [label, note] of [
 				payloadJson: JSON.stringify({ coverage: { from: at(1), to: at(2) } }),
 				firedAt: at(2),
 			});
-			f.store.monitors.authoredOutputCreate(tx, "base-pending", note);
+			f.store.monitors.authoredOutputCreate(tx, "base-pending", note, note.trim() !== "" && !isSilentOutput(note));
 			f.store.monitors.eventUpdate(tx, "base-pending", "authored_no_delivery");
 		});
 		expect(f.store.monitors.coverage(id).pending).toHaveLength(1);
@@ -896,7 +898,7 @@ test("upgrade reconciliation preserves a materialized gap alongside base-version
 			payloadJson: JSON.stringify({ coverage: { from: at(1), to: at(3) } }),
 			firedAt: at(3),
 		});
-		f.store.monitors.authoredOutputCreate(tx, "base-silent", "[SILENT]");
+		f.store.monitors.authoredOutputCreate(tx, "base-silent", "[SILENT]", false);
 		f.store.monitors.eventUpdate(tx, "base-silent", "authored_no_delivery");
 	});
 	f.store.close();
@@ -925,7 +927,7 @@ test("upgrade reconciliation preserves base-version pending verified evidence in
 			payloadJson: JSON.stringify({ coverage: { from: at(0), to: at(4) } }),
 			firedAt: at(4),
 		});
-		f.store.monitors.authoredOutputCreate(tx, "base-verified", "Verified the full interval.");
+		f.store.monitors.authoredOutputCreate(tx, "base-verified", "Verified the full interval.", true);
 		f.store.monitors.eventUpdate(tx, "base-verified", "authored_no_delivery");
 	});
 	f.store.close();
@@ -1664,7 +1666,7 @@ async function expectWatcherAliasReplacementAfterSettle(firstName: string, secon
 		const eventId = submitCheckpoint(registry, propagator, monitor, first, { caseInsensitiveOverride: true });
 		if (!eventId) throw new Error("expected checkpoint admission");
 		store.transaction((tx) => {
-			store.monitors.authoredOutputCreate(tx, eventId, "Verified bounded read.");
+			store.monitors.authoredOutputCreate(tx, eventId, "Verified bounded read.", true);
 			store.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
 			store.monitors.reconcileCoverage(tx, monitor.monitorId);
 		});
@@ -2013,4 +2015,34 @@ test("runtime stop joins watcher startup and closes a late-registered closer", a
 	} finally {
 		spy.mockRestore();
 	}
+});
+
+test("coverage accounting uses the stored deliver decision, never the note text", async () => {
+	const f = await fixture();
+	const create = (id: string, from: number, to: number, note: string, deliver: boolean) => {
+		f.store.transaction((tx) => {
+			f.store.monitors.eventCreate(tx, {
+				eventId: id,
+				monitorId: f.monitor.monitorId,
+				eventType: "poll",
+				payloadJson: JSON.stringify({ coverage: { from: at(from), to: at(to) } }),
+				firedAt: at(to),
+			});
+			f.store.monitors.authoredOutputCreate(tx, id, note, deliver);
+			f.store.monitors.eventUpdate(tx, id, "authored_no_delivery");
+		});
+	};
+	f.event("failed", 1, 3, "failed_no_retry");
+	f.reconcile();
+	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+
+	// Non-silent text with a stored deliver:false is routine success, not coverage evidence.
+	create("false-real-text", 1, 3, "Checked every interval; found concrete changes.", false);
+	f.reconcile();
+	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+
+	// A stored deliver:true decision counts as evidence even if the note text is a marker.
+	create("true-marker-text", 1, 3, "[SILENT]", true);
+	f.reconcile();
+	expect(f.gaps().every((gap) => gap.remaining.length === 0)).toBe(true);
 });

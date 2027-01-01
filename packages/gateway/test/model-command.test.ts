@@ -165,6 +165,20 @@ describe("/model clear", () => {
 		expect(out.rebind).toBeUndefined();
 		expect(out.text).toContain("no conversation override");
 	});
+
+	test("agy clears an override to its engine default without a gateway model", () => {
+		const s = store({ preset: "gpt-heavy" });
+		const out = applyModelCommand("/model clear", "k", CHANNEL, s, undefined, undefined, "agy");
+		expect(out.rebind).toEqual({ kind: "clear" });
+		expect(out.text).toContain("cleared this conversation's override");
+		expect(out.text).toContain("agy default");
+		expect(out.text).not.toContain("cannot live-clear");
+		commitModelChange(s, "k", out.rebind!);
+		expect(s.current).toBeUndefined();
+		const shown = applyModelCommand("/model show", "k", CHANNEL, s, undefined, undefined, "agy");
+		expect(shown.text).toContain("agy default");
+		expect(shown.text).not.toContain("gpt-heavy");
+	});
 });
 
 describe("listModelChoices", () => {
@@ -610,6 +624,10 @@ async function withLoopbackModelGateway(
 		reply: (id: string) => Promise<string>;
 		logs: string[];
 	}) => Promise<void>,
+	options: {
+		readonly engine?: "gjc" | "agy";
+		readonly model?: GjcModelSelection | null;
+	} = {},
 ): Promise<void> {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-model-refused-"));
 	const config: GatewayConfig = {
@@ -620,7 +638,8 @@ async function withLoopbackModelGateway(
 		socketPath: join(home, "gateway.sock"),
 		dbPath: join(home, "gateway.db"),
 		logVerbosity: "info",
-		model: { preset: "base" },
+		...(options.engine ? { engine: options.engine } : {}),
+		...(options.model === null ? {} : { model: options.model ?? { preset: "base" } }),
 		ownerTarget: { origin: OWNER_DM },
 	};
 	const database = await Store.open(config.dbPath);
@@ -685,6 +704,30 @@ async function withLoopbackModelGateway(
 }
 
 const MODEL_KEY = "loopback/loopback/model";
+
+test("/model clear under agy with no gateway model clears the override and session binding", async () => {
+	await withLoopbackModelGateway(
+		async () => {},
+		async ({ port, database, request, reply }) => {
+			database.transaction((tx) => database.bindings.modelSet(tx, MODEL_KEY, { preset: "gpt-heavy" }, "owner"));
+			request("clear", "/model clear");
+			const text = await reply("clear");
+			expect(text).toContain("cleared this conversation's override");
+			expect(text).toContain("agy default");
+			expect(database.bindings.modelGet(MODEL_KEY)).toBeUndefined();
+			expect(port.clearedModels).toHaveLength(1);
+			request("show", "/model");
+			const shown = await reply("show");
+			expect(shown).toContain("agy default");
+			expect(shown).not.toContain("gpt-heavy");
+			request("turn", "hello", "m-1");
+			await waitFor(() => port.sends.length === 1, "cleared-model agy turn did not start");
+			expect(port.models).toEqual([]);
+			port.complete(port.sends[0]!.opRef, "hello back");
+		},
+		{ engine: "agy", model: null },
+	);
+});
 
 test("/model with a selection gjc permanently refuses is answered, keeps the stored override, and later turns stay on it", async () => {
 	await withLoopbackModelGateway(
@@ -1122,7 +1165,7 @@ test("#798 reload updates monitor defaults while preserving per-monitor models",
 				const serialized = prompt.match(/\[.*\]$/s)?.[0];
 				if (!serialized) throw new Error("monitor prompt has no event array");
 				const events = JSON.parse(serialized) as Array<{ eventId: string }>;
-				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "ok" })));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "ok", deliver: true })));
 			},
 		}),
 		agentDir,

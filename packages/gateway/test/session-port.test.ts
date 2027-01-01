@@ -25,6 +25,7 @@ import {
 	SessionCreateHeldError,
 	SessionReadinessTimeoutError,
 	SessionRequestTimeoutError,
+	spokenParts,
 } from "../src/orchestrator/session-port";
 import {
 	RelayClosedError,
@@ -48,6 +49,12 @@ import {
 
 let home = "";
 let database: Store | undefined;
+
+test("spokenParts keeps [REPLY:] examples inside fenced code", () => {
+	const reply = ["Example:", "```text", "[REPLY:123]", "```", "visible answer"].join("\n");
+	expect(spokenParts(reply)).toEqual([reply]);
+	expect(spokenParts("[REPLY:123] visible answer")).toEqual(["visible answer"]);
+});
 
 test("opt-in fake ownership records only successful binds and refuses unknown saved sessions", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-fake-ownership-"));
@@ -2197,6 +2204,21 @@ test("fetchAssistantSince with preferSpoken skips a trailing silent row and hono
 			row(4_000, "[SILENT]"),
 		];
 		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("the real answer");
+		// A trailing silent reply that carries a MEDIA directive is deliverable, not skipped for an earlier row.
+		items = [row(1_000, "interim"), row(2_000, "[SILENT] routine note\nMEDIA:/absolute/report.txt")];
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe(
+			"[SILENT] routine note\nMEDIA:/absolute/report.txt",
+		);
+		// A silent reply with no attachment stays silent and is still skipped for the earlier spoken row.
+		items = [row(1_000, "interim"), row(2_000, "[SILENT] routine note")];
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("interim");
+		items = [
+			row(-60_000, "before the turn"),
+			row(1_000, "interim"),
+			row(2_000, "the real answer"),
+			row(3_000, "nothing to add.\n\n[SILENT]"),
+			row(4_000, "[SILENT]"),
+		];
 		// Without the preference the newest row wins, silent or not (unchanged contract).
 		expect((await port.fetchAssistantSince(target))?.text).toBe("[SILENT]");
 		// Only silent rows since the floor: the silent row is still reported, never an older turn's answer.

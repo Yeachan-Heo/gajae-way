@@ -37,7 +37,7 @@ test("REGRESSION: persisted authored output is immutable across stage regression
 	});
 
 	// First turn: author with a real, non-silent answer
-	const firstAuthored = db.transaction((tx) => db.monitors.authorFenced(tx, eventId, "", "real answer", false));
+	const firstAuthored = db.transaction((tx) => db.monitors.authorFenced(tx, eventId, "", "real answer", true));
 	expect(firstAuthored).toBe(true);
 
 	// Verify the stage is 'authored' and answer is stored
@@ -81,7 +81,7 @@ test("REGRESSION: persisted authored output is immutable across stage regression
 	// Interleaving scenario: another gateway generation tries to re-author the failed event
 	// with a different answer (simulating a fresh dispatch after the failure)
 	// Try to re-author with a new answer
-	const reauthorResult = db.transaction((tx) => db.monitors.authorFenced(tx, eventId, "", "new answer", false));
+	const reauthorResult = db.transaction((tx) => db.monitors.authorFenced(tx, eventId, "", "new answer", true));
 
 	// The re-authoring should FAIL because there's already stored output
 	expect(reauthorResult).toBe(false);

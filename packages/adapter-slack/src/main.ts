@@ -1212,6 +1212,8 @@ export async function startSlackAdapter(
 		imageFetch?: ImageFetch;
 		/** Speech-provider and Slack file transport for voice; tests never touch the network. */
 		voiceFetch?: typeof fetch;
+		/** Relay ticket exchange transport; defaults to global fetch. */
+		relayFetch?: (input: string, init?: RequestInit) => Promise<Response>;
 		recoveryCursorPath?: string;
 		now?: () => number;
 		connectGateway?: (gateway: ReconnectingGateway) => Promise<void>;
@@ -2055,8 +2057,36 @@ export async function startSlackAdapter(
 	gateway.onConnected = () => reconnected("gateway");
 	gateway.onDisconnected = () => noteDisconnected("gateway");
 	await (ports.connectGateway ?? ((current) => current.connectInitial()))(gateway);
+	const openSocketConnection = async (signal?: AbortSignal): Promise<{ readonly url: string }> => {
+		if (config.relay) {
+			const fetcher = ports.relayFetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
+			const response = await fetcher(`${config.relay.url}/v1/connections/open`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${config.relay.token}` },
+				signal,
+			});
+			const body = (await response.json().catch(() => ({}))) as { ok?: unknown; url?: unknown; error?: unknown };
+			if (!response.ok || body.ok !== true || typeof body.url !== "string" || body.url.length === 0) {
+				const reason = typeof body.error === "string" ? body.error : `http_${response.status}`;
+				throw new Error(`Slack relay connection open failed: ${reason}`);
+			}
+			const parsedWs = new URL(body.url);
+			const relayIsHttps = new URL(config.relay.url).protocol === "https:";
+			if (relayIsHttps && parsedWs.protocol !== "wss:") {
+				throw new Error("Slack relay connection open refused plaintext ws:// downgrade for an https:// relay.");
+			}
+			if (parsedWs.protocol !== "wss:" && parsedWs.protocol !== "ws:") {
+				throw new Error(`Slack relay connection open returned invalid websocket protocol: ${parsedWs.protocol}`);
+			}
+			return { url: body.url };
+		}
+		if (!config.appToken) {
+			throw new Error("Slack adapter requires either appToken or relay configuration.");
+		}
+		return api.connectionsOpen(config.appToken, signal);
+	};
 	const socket = new SlackSocketMode(
-		(signal) => api.connectionsOpen(config.appToken, signal),
+		openSocketConnection,
 		{
 			onEvent: handleEvent,
 			onSlashCommand: handleSlashCommand,

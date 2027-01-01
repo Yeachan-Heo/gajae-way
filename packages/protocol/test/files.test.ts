@@ -22,6 +22,15 @@ test("only a line that starts with MEDIA: is a directive; prose mentioning it is
 	expect(parseFileReply("`MEDIA:/tmp/a.csv`")).toBeUndefined();
 });
 
+test("MEDIA: examples inside fenced code are not directives", () => {
+	const fenced = ["Use this syntax:", "```text", "MEDIA:/tmp/example.png", "```"].join("\n");
+	expect(parseFileReply(fenced)).toBeUndefined();
+	expect(parseFileReply(`${fenced}\nMEDIA:/tmp/real.png`)).toEqual({
+		paths: ["/tmp/real.png"],
+		body: fenced,
+	});
+});
+
 test("Slack and Telegram upload files through the ledger; the fallback text names the file", () => {
 	expect(platformSupportsFiles("slack")).toBe(true);
 	expect(platformSupportsFiles("telegram")).toBe(true);

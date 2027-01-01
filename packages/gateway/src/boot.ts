@@ -1,17 +1,16 @@
 import { chmod, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { acquireLease, clearGatewayStoppingMarker, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { isCliEngine } from "@gajae-gateway/protocol";
 
 import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, DEFAULT_WORK_MAX_LANES, loadConfig } from "./config";
 import { DeliveryService } from "./delivery/delivery";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
 import { seedDefaultMonitors } from "./monitors/defaults";
-import { MonitorRegistry, reconcileAgyMonitorOverrides } from "./monitors/registry";
+import { MonitorRegistry, reconcileCliMonitorOverrides } from "./monitors/registry";
 import { assertNoRestoreJournal } from "./offline";
 import { reapLeftoverWorkers } from "./ops/process-reaper";
 import { SloRecorder } from "./ops/slo";
-import { AgyClient, resolveAgyExecutable } from "./orchestrator/agy-client";
-import { AgySessionPort, inspectAgyModelOverrides } from "./orchestrator/agy-session-port";
 import {
 	type BrokerWaitOptions,
 	GlobalGjcClient,
@@ -19,6 +18,9 @@ import {
 	readPinnedGjcVersion,
 	waitForBroker,
 } from "./orchestrator/broker";
+import type { CliClient } from "./orchestrator/cli-client";
+import { createCliClient, createCliSessionPort } from "./orchestrator/cli-engine-factory";
+import { inspectCliModelOverrides } from "./orchestrator/cli-session-port";
 import { gjcSupportsConditionalTerminalAbort } from "./orchestrator/gjc-contract";
 import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
@@ -128,19 +130,14 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 		let sloRecorder: SloRecorder | undefined;
 		let broker: RuntimeBrokerClient;
 		let gjcBroker: GlobalGjcClient | undefined;
-		let agyClient: AgyClient | undefined;
+		let cliClient: CliClient | undefined;
 
 		const engine = config.engine ?? "gjc";
-		const agyConfig = config.agy ?? { stateDir: layout.agyStateDir };
-		if (engine === "agy") {
-			await mkdir(agyConfig.stateDir, { recursive: true, mode: 0o700 });
-			const executable = options.broker?.executable ?? resolveAgyExecutable(agyConfig.executable);
-			agyClient = new AgyClient({
-				executable,
-				stateDir: agyConfig.stateDir,
+		if (isCliEngine(engine)) {
+			cliClient = await createCliClient(engine, config, {
+				executable: options.broker?.executable,
 				gatewayHome: config.home,
 				cwd: personaWorkspace,
-				serverMode: agyConfig.serverMode,
 				spawn: options.broker?.spawn,
 				healthIntervalMs: options.broker?.healthIntervalMs,
 				healthProbeTimeoutMs: options.broker?.healthProbeTimeoutMs,
@@ -156,7 +153,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 					options.broker?.onUnavailable?.(at);
 				},
 			});
-			broker = agyClient;
+			broker = cliClient;
 		} else {
 			let executable = options.broker?.executable;
 			if (executable === undefined) {
@@ -212,16 +209,20 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			database.replayJournal();
 			// Authority already checked in Store.open(); this assertion confirms immutability.
 			database.bindings.assertAuthority(authority);
-			if (agyClient) {
-				const inspected = await inspectAgyModelOverrides(database, config.gjc.agentDir, (line) => console.warn(line));
+			if (isCliEngine(engine)) {
+				const inspected = await inspectCliModelOverrides(engine, database, config.gjc.agentDir, (line) =>
+					console.warn(line),
+				);
 				if (inspected.incompatible > 0)
 					console.info(
-						`agy_model_overrides checked=${inspected.checked} incompatible=${inspected.incompatible} action=preserved`,
+						`${engine}_model_overrides checked=${inspected.checked} incompatible=${inspected.incompatible} action=preserved`,
 					);
-				const reconciled = reconcileAgyMonitorOverrides(database, config.gjc.agentDir, (line) => console.warn(line));
+				const reconciled = reconcileCliMonitorOverrides(engine, database, config.gjc.agentDir, (line) =>
+					console.warn(line),
+				);
 				if (reconciled.clearedTiers > 0 || reconciled.clearedModels > 0)
 					console.info(
-						`agy_monitor_overrides checked=${reconciled.checked} clearedTiers=${reconciled.clearedTiers} clearedModels=${reconciled.clearedModels} action=cleared`,
+						`${engine}_monitor_overrides checked=${reconciled.checked} clearedTiers=${reconciled.clearedTiers} clearedModels=${reconciled.clearedModels} action=cleared`,
 					);
 			}
 			// F92-C-P1-005: the Stage 0 floor is a boot gate, never an offline config check.
@@ -239,7 +240,17 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 					}),
 					database,
 				);
-			const ledger = new DeliveryService(database);
+			const secretGuard = new SecretGuard({
+				// SecretGuard's GJC database source stays tied to the configured GJC agent
+				// directory independently of broker authority (a CLI engine's agentDir is
+				// its stateDir, not the GJC agentDir holding credentials).
+				...secretSourcesFromEnv(process.env, config.gjc.agentDir, config.home),
+				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
+			});
+			const ledger = new DeliveryService(database, (text) => secretGuard.redactProgress(text).text);
+			// Repair settled cross-post projections before the first prune can drop
+			// their ledger rows; the quarantined captures purge on memory startup.
+			ledger.repairSettledPostProjections();
 			// Holds escalated by an older gateway have no retention link yet; link
 			// them before the first prune, or a confirmed notice near the cutoff is
 			// lost before persona recovery gets to it.
@@ -256,21 +267,13 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			const supervisor = broker;
 			const maxLiveHosts = config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS;
 			const maxWorkLanes = config.work?.maxLanes ?? DEFAULT_WORK_MAX_LANES;
-			const secretGuard = new SecretGuard({
-				// SecretGuard's GJC database source stays tied to the configured GJC agent
-				// directory independently of broker authority (an AGY broker's agentDir is
-				// its stateDir, not the GJC agentDir holding credentials).
-				...secretSourcesFromEnv(process.env, config.gjc.agentDir, config.home),
-				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
-			});
 			let sessionPort: SessionPort;
-			if (agyClient) {
-				sessionPort = new AgySessionPort({
+			if (isCliEngine(engine) && cliClient) {
+				sessionPort = createCliSessionPort(engine, config, {
 					gatewayHome: config.home,
 					workspace: personaWorkspace,
 					database,
-					client: agyClient,
-					config: agyConfig,
+					client: cliClient,
 					gjcAgentDir: config.gjc.agentDir,
 					authority,
 					stallTimeoutMs: config.stallTimeoutMs,

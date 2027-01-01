@@ -1,5 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/protocol";
+import { isSilentOutput, type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/protocol";
 import {
 	LANE_JOB_SCHEMA_VERSION,
 	type LaneJobRecord,
@@ -23,7 +23,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 72;
+export const LATEST_SCHEMA_VERSION = 75;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -2317,6 +2317,75 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(72, new Date().toISOString());
+		});
+	}
+	if (current < 73) {
+		// Read-only history snapshot attached by an adapter after it joined an existing
+		// thread; rendered in the trigger's first-turn context and never dispatched on its own.
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(inbound_messages)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (columns.size > 0 && !columns.has("history_json"))
+				host.database.execute("ALTER TABLE inbound_messages ADD COLUMN history_json TEXT");
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(73, new Date().toISOString());
+		});
+	}
+	if (current < 74) {
+		// Persist the authoring deliver/don't-deliver decision with the output. Legacy
+		// rows predate the field, so backfill them once using the exact pre-decision
+		// rule they were written under (blank or silence-marker note means no delivery).
+		// Runtime paths never re-derive this from text after migration. Quarantined
+		// outputs are exempt: broker authority protects those rows from UPDATE, so
+		// leave their pre-decision value unset (runtime reads fail closed).
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(authored_outputs)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (columns.size > 0) {
+				if (!columns.has("deliver")) host.database.execute("ALTER TABLE authored_outputs ADD COLUMN deliver INTEGER");
+				const quarantineColumns = new Set(
+					host.database
+						.statement<{ name: string }>("PRAGMA table_info(broker_quarantine)")
+						.all()
+						.map((row) => row.name),
+				);
+				const excludeQuarantined =
+					quarantineColumns.has("kind") && quarantineColumns.has("subject_id")
+						? " AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = authored_outputs.event_id)"
+						: "";
+				const legacy = host.database
+					.statement<{ event_id: string; output_text: string }>(
+						`SELECT event_id, output_text FROM authored_outputs WHERE deliver IS NULL${excludeQuarantined}`,
+					)
+					.all();
+				const update = host.database.statement("UPDATE authored_outputs SET deliver = ? WHERE event_id = ?");
+				for (const row of legacy) {
+					const deliver = row.output_text.trim() !== "" && !isSilentOutput(row.output_text) ? 1 : 0;
+					update.run(deliver, row.event_id);
+				}
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(74, new Date().toISOString());
+		});
+	}
+	if (current < 75) {
+		// Marker only: schema-74 gateways accept the database and load script triggers
+		// carrying trigger.preAuthorCheck without enforcing pre-author skipping, so a
+		// same-database rollback would silently re-enable per-tick authoring.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(75, new Date().toISOString());
 		});
 	}
 }

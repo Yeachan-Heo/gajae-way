@@ -34,6 +34,7 @@ export interface InboundMessageRow {
 	readonly body: string;
 	readonly engagement_json: string | null;
 	readonly images_json: string | null;
+	readonly history_json: string | null;
 	readonly state: "pending" | "processing" | "done";
 	readonly received_at: string;
 	readonly turn_role: InboundTurnRole | null;
@@ -43,6 +44,12 @@ export interface InboundMessageRow {
 	readonly bound_session_id: string | null;
 	readonly dispatched_at: string | null;
 	readonly terminal_delivery_id: string | null;
+}
+
+/** Claim fences on one inbound row used to decide whether a cross-origin retry may move it. */
+export interface InboundAdmissionRow extends InboundMessageRow {
+	readonly send_attempted_at: string | null;
+	readonly send_context_json: string | null;
 }
 
 /** The original platform message an edit row (`edit:<id>:<hash>`) carries new text for. */
@@ -151,7 +158,14 @@ const REPLAYABLE_INBOUND =
 const ESCALATION_NOTICE_KEY_SQL =
 	"'escalation-notice:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref";
 const INBOUND_COLUMNS =
-	"message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, state, received_at, turn_role, turn_epoch, turn_state, turn_op_ref, bound_session_id, dispatched_at, terminal_delivery_id";
+	"message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, history_json, state, received_at, turn_role, turn_epoch, turn_state, turn_op_ref, bound_session_id, dispatched_at, terminal_delivery_id";
+/**
+ * A Discord thread's starter message is the root row whose message id equals the
+ * thread id. It must run before replies in that thread even when a reconciled
+ * parent-channel row has a later `received_at` than a child already queued.
+ */
+const DISCORD_THREAD_STARTER_FIRST =
+	"CASE WHEN json_extract(origin_ref_json, '$.platform') = 'discord' AND json_extract(origin_ref_json, '$.kind') = 'thread' AND json_extract(origin_ref_json, '$.conversationId') = message_id THEN 0 ELSE 1 END";
 
 /** Persistence for inbound queueing, turn lifecycle, conversation context, and recall. */
 export class InboxGroup {
@@ -198,6 +212,82 @@ export class InboxGroup {
 					"SELECT 1 FROM inbound_messages WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'done'",
 				)
 				.get(messageId, originKey) !== null
+		);
+	}
+
+	/** One inbound row by global message id, including the claim fences a retry must respect. */
+	admissionMessage(messageId: string): InboundAdmissionRow | undefined {
+		const row = this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS}, send_attempted_at, send_context_json FROM inbound_messages WHERE message_id = ?`,
+			)
+			.get(messageId) as InboundAdmissionRow | null;
+		return row ?? undefined;
+	}
+
+	/**
+	 * Moves a pending, never-bound platform row and its conversation-context entry
+	 * from the parent-channel origin that first accepted it to the thread-root
+	 * origin a retry resolved to. Every claim fence is in the WHERE clause so a row
+	 * that started dispatching is never moved underneath its actor; the caller
+	 * retries those rows instead of reconciling them.
+	 */
+	reconcilePendingThreadRoot(
+		tx: WriteTx,
+		input: {
+			readonly messageId: string;
+			readonly fromOriginKey: string;
+			readonly toOriginKey: string;
+			readonly toOriginRefJson: string;
+			readonly body: string;
+			readonly engagementJson: string | null;
+			readonly imagesJson: string | null;
+			readonly historyJson: string | null;
+		},
+	): boolean {
+		const changed = this.#db
+			.prepare(
+				`UPDATE inbound_messages
+				 SET origin_key = ?, origin_ref_json = ?, body = ?, engagement_json = ?, images_json = ?, history_json = COALESCE(?, history_json)
+				 WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'pending'
+				   AND turn_role IS NULL AND turn_epoch IS NULL AND turn_state IS NULL AND turn_op_ref IS NULL
+				   AND bound_session_id IS NULL AND dispatched_at IS NULL AND send_attempted_at IS NULL
+				   AND send_context_json IS NULL AND terminal_delivery_id IS NULL`,
+			)
+			.run(
+				tx,
+				input.toOriginKey,
+				input.toOriginRefJson,
+				input.body,
+				input.engagementJson,
+				input.imagesJson,
+				input.historyJson,
+				input.messageId,
+				input.fromOriginKey,
+			).changes;
+		if (changed !== 1) return false;
+		this.#db
+			.prepare("UPDATE conversation_context SET origin_key = ?, body = ? WHERE message_id = ? AND origin_key = ?")
+			.run(tx, input.toOriginKey, input.body, input.messageId, input.fromOriginKey);
+		return true;
+	}
+
+	/**
+	 * Preserves a joined-thread history snapshot supplied by a retrying root whose
+	 * terminal row already ran under the parent-channel origin. The root is not
+	 * redisplayed; the first turn in the joined thread reads it as reference context.
+	 */
+	retainTerminalThreadRootHistory(
+		tx: WriteTx,
+		input: { readonly messageId: string; readonly originKey: string; readonly historyJson: string },
+	): boolean {
+		return (
+			this.#db
+				.prepare(
+					`UPDATE inbound_messages SET history_json = ?
+					 WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'done'`,
+				)
+				.run(tx, input.historyJson, input.messageId, input.originKey).changes === 1
 		);
 	}
 
@@ -300,6 +390,7 @@ export class InboxGroup {
 			readonly body: string;
 			readonly engagementJson?: string | null;
 			readonly imagesJson?: string | null;
+			readonly historyJson?: string | null;
 			readonly receivedAt?: string;
 			readonly source?: "platform" | "lane_report";
 		},
@@ -322,10 +413,23 @@ export class InboxGroup {
 		}
 		if (source === "lane_report" && imagesJson !== null)
 			throw new Error("lane report inbound rows cannot carry images");
+		let historyJson = row.historyJson ?? null;
+		if (historyJson !== null) {
+			let history: unknown;
+			try {
+				history = JSON.parse(historyJson);
+			} catch {
+				throw new Error("inbound historyJson must be valid JSON");
+			}
+			if (!Array.isArray(history)) throw new Error("inbound historyJson must contain a JSON array");
+			if (history.length === 0) historyJson = null;
+		}
+		if (source === "lane_report" && historyJson !== null)
+			throw new Error("lane report inbound rows cannot carry a history snapshot");
 		return (
 			this.#db
 				.prepare(
-					"INSERT INTO inbound_messages (message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, state, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(message_id) DO NOTHING",
+					"INSERT INTO inbound_messages (message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, history_json, state, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(message_id) DO NOTHING",
 				)
 				.run(
 					tx,
@@ -336,6 +440,7 @@ export class InboxGroup {
 					row.body,
 					row.engagementJson ?? null,
 					imagesJson,
+					historyJson,
 					receivedAt,
 				).changes > 0
 		);
@@ -472,7 +577,7 @@ export class InboxGroup {
 	pendingOldest(originKey: string): InboundMessageRow | undefined {
 		const row = this.#db
 			.prepare(
-				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid LIMIT 1`,
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY ${DISCORD_THREAD_STARTER_FIRST}, received_at, rowid LIMIT 1`,
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
@@ -486,7 +591,7 @@ export class InboxGroup {
 	pendingOldestSteerable(originKey: string): InboundMessageRow | undefined {
 		const row = this.#db
 			.prepare(
-				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} AND NOT (source = 'lane_report' AND message_id LIKE 'agent-run/%') ORDER BY received_at, rowid LIMIT 1`,
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} AND NOT (source = 'lane_report' AND message_id LIKE 'agent-run/%') ORDER BY ${DISCORD_THREAD_STARTER_FIRST}, received_at, rowid LIMIT 1`,
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
@@ -1151,6 +1256,14 @@ export class InboxGroup {
 			.map((row) => (row as { origin_key: string }).origin_key);
 	}
 
+	pendingRows(): InboundMessageRow[] {
+		return this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid`,
+			)
+			.all() as InboundMessageRow[];
+	}
+
 	hasQuarantinedNonterminalTurn(originKey: string): boolean {
 		return (
 			this.#db
@@ -1288,19 +1401,36 @@ export class InboxGroup {
 		);
 	}
 
-	/** Pending lane-report rows whose trigger or steer has not been sent and is not quarantined. */
-	pendingUnsubmittedLaneReportIds(): readonly string[] {
+	/** Pending lane-report rows with their persisted bodies for legacy replay revalidation. */
+	pendingUnsubmittedLaneReports(): readonly {
+		readonly messageId: string;
+		readonly body: string;
+		readonly receivedAt: string;
+	}[] {
 		return (
 			this.#db
 				.prepare(
-					`SELECT i.message_id FROM inbound_messages i
+					`SELECT i.message_id, i.body, i.received_at FROM inbound_messages i
 					WHERE i.source = 'lane_report' AND i.state = 'pending'
 						AND (i.turn_state IS NULL OR (i.turn_state = 'bound' AND i.send_attempted_at IS NULL))
 						AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
 					ORDER BY i.rowid`,
 				)
-				.all() as Array<{ message_id: string }>
-		).map((row) => row.message_id);
+				.all() as Array<{ message_id: string; body: string; received_at: string }>
+		).map((row) => ({ messageId: row.message_id, body: row.body, receivedAt: row.received_at }));
+	}
+
+	/** Refresh a pending lane-report trigger body after legacy silence reclassification. */
+	updatePendingLaneReportBody(tx: WriteTx, messageId: string, body: string): boolean {
+		if (Buffer.byteLength(body, "utf8") > 2048) return false;
+		if (this.cancelableLaneReportIds([messageId]).length === 0) return false;
+		return (
+			this.#db
+				.prepare(
+					"UPDATE inbound_messages SET body = ? WHERE message_id = ? AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))",
+				)
+				.run(tx, body, messageId).changes === 1
+		);
 	}
 
 	/**
@@ -1847,6 +1977,21 @@ export class InboxGroup {
 			});
 		}
 		return result;
+	}
+
+	/**
+	 * Remove a suppressed cross-post's context projection and any aliases that point
+	 * at it, so later prompt context selection and history cannot admit it.
+	 */
+	suppressPostContext(tx: WriteTx, originKey: string, deliveryId: string): number {
+		const messageId = `post/${deliveryId}`;
+		const removed = this.#db
+			.prepare("DELETE FROM conversation_context WHERE origin_key = ? AND message_id = ?")
+			.run(tx, originKey, messageId).changes;
+		this.#db
+			.prepare("DELETE FROM message_id_aliases WHERE origin_key = ? AND alias_target = ?")
+			.run(tx, originKey, messageId);
+		return removed;
 	}
 
 	contextConsume(tx: WriteTx, messageIds: readonly string[]): void {
