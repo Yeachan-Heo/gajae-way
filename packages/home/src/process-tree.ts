@@ -60,7 +60,12 @@ export function listDarwinChildPids(pid: number): readonly number[] | undefined 
 		const buffer = Buffer.alloc(capacity * 4);
 		const count = lib.listChildPids(pid, buffer, buffer.byteLength);
 		if (count < 0) return undefined;
-		if (count === 0) return [];
+		if (count === 0) {
+			// libproc also reports a failed lookup as 0. launchd always has children,
+			// so an empty answer for it means the lookup itself does not work here.
+			const probe = Buffer.alloc(4);
+			return lib.listChildPids(1, probe, probe.byteLength) > 0 ? [] : undefined;
+		}
 		if (count >= capacity) {
 			if (capacity >= MAX_CHILDREN) return undefined;
 			capacity = Math.min(capacity * 2, MAX_CHILDREN);

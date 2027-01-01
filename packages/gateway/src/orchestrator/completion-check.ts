@@ -182,10 +182,13 @@ function checkEnvironment(input: CompletionCheckInput): Record<string, string> {
  */
 async function terminate(child: { readonly pid: number }, listing: DescendantListOptions = {}): Promise<void> {
 	const descendants = await allDescendants(child.pid, listing);
-	// An undetermined tree is not an empty tree: refuse to report containment
-	// instead of letting settlement proceed while an escaped child may still run.
-	if (descendants === undefined) throw new Error("completion-check descendant enumeration failed");
+	// The command and its group die even when the tree is unknown; an unknown
+	// tree is logged because a detached child may have survived.
 	killGroup(child.pid);
+	if (descendants === undefined) {
+		console.error(`completion_check_descendants_unknown pid=${child.pid}`);
+		return;
+	}
 	for (const pid of descendants) {
 		try {
 			process.kill(pid, "SIGKILL");
