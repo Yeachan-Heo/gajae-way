@@ -30,3 +30,5 @@ if [ "$ENGINE" = gjc ] && [ ! -f "$GAJAEWAY_HOME/broker/provision/manifest.json"
 	rm -rf "$SEED"
 fi
 restart_services
+# A machine that loses power right after this would otherwise keep a half-written install.
+sync

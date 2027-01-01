@@ -6,7 +6,7 @@ import { readJson, writeJson } from "./private-file";
  * Engine logins are not kept here: each gajae holds its own, since a shared one
  * gets revoked.
  */
-export const CREDENTIAL_KINDS = ["slack", "discord", "telegram", "api"] as const;
+export const CREDENTIAL_KINDS = ["slack", "discord", "telegram", "api", "slack-setup"] as const;
 export type CredentialKind = (typeof CREDENTIAL_KINDS)[number];
 
 /** Everything about an entry except its secret; safe to list and to send to the UI. */
@@ -83,6 +83,12 @@ export class Vault {
 		const secret = await this.store.get({ service: SERVICE, name: id });
 		if (secret === null) throw new Error(`${entry.kind} credential ${entry.label} is missing from the OS keychain`);
 		return { entry, secret };
+	}
+
+	/** Swaps the secret of an entry whose issuer replaces it on every use. */
+	async replace(id: string, secret: string): Promise<void> {
+		await this.reveal(id);
+		await this.store.set({ service: SERVICE, name: id, value: secret });
 	}
 
 	remove(id: string): Promise<void> {

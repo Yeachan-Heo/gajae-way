@@ -7,6 +7,15 @@ import { openChat } from "./chat";
 import { COPY_ENGINES, type CopyEngine, installLogin, readLocalLogin } from "./credentials";
 import type { ChatCredential, Fleet } from "./fleet";
 import { ENGINES, LOGIN_METHODS, type LoginSession, startLogin } from "./login";
+import {
+	createSlackApp,
+	type Fetcher,
+	finishSlackApp,
+	prepareDiscordBot,
+	SLACK_TOKEN_PAGE,
+	type SlackApp,
+	slackSetupToken,
+} from "./messenger";
 import type { Places } from "./places";
 import { assertGajaeName } from "./runtime";
 import page from "./ui.html" with { type: "text" };
@@ -19,6 +28,7 @@ export interface FleetServerOptions {
 	readonly bridge?: AsideBridge;
 	/** 0 picks a free port. */
 	readonly port?: number;
+	readonly fetcher?: Fetcher;
 	readonly readLocal?: (engine: CopyEngine) => Promise<string | undefined>;
 }
 
@@ -57,7 +67,7 @@ function secretOf(kind: CredentialKind, body: Body): string {
 
 function chatCredential(kind: CredentialKind, secret: string): ChatCredential {
 	if (kind === "slack") return { platform: "slack", ...(JSON.parse(secret) as { botToken: string; appToken: string }) };
-	if (kind === "api") throw new BadRequest("this credential is not for a chat platform");
+	if (kind === "api" || kind === "slack-setup") throw new BadRequest("this credential is not for a chat platform");
 	return { platform: kind, token: secret };
 }
 
@@ -73,6 +83,34 @@ export function startFleetServer(options: FleetServerOptions) {
 	/** Gajaes being issued, or whose issue failed and has not been dismissed. Keys are `place/name`. */
 	const issuing = new Map<string, { readonly error?: string }>();
 	const logins = new Map<string, LoginSession>();
+	const fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
+	/** Slack apps waiting for their workspace's approval, by OAuth state. */
+	const approvals = new Map<string, { readonly key: string; readonly app: SlackApp }>();
+
+	/** Without a token from this person, now or earlier, the answer says where to get one. */
+	async function startSlack(key: string, name: string, copied: string | undefined): Promise<object> {
+		const saved = (await vault.list()).find((entry) => entry.kind === "slack-setup");
+		const source = copied ?? (saved && (await vault.reveal(saved.id)).secret);
+		if (!source) return { step: "token", url: SLACK_TOKEN_PAGE };
+		let token: Awaited<ReturnType<typeof slackSetupToken>>;
+		try {
+			token = await slackSetupToken(fetcher, source);
+		} catch (error) {
+			if (copied || !saved) throw error;
+			// The saved one was revoked or used elsewhere, so a new one is needed.
+			await vault.remove(saved.id);
+			return { step: "token", url: SLACK_TOKEN_PAGE };
+		}
+		// Stored before anything else can fail: the one just used no longer works.
+		if (token.refresh) {
+			if (saved) await vault.replace(saved.id, token.refresh);
+			else await vault.add("slack-setup", "Slack", token.refresh);
+		}
+		const state = randomBytes(24).toString("base64url");
+		const app = await createSlackApp(fetcher, token.access, name, state);
+		approvals.set(state, { key, app });
+		return { step: "approve", url: app.approveUrl };
+	}
 
 	function authorized(request: Request): boolean {
 		const given = Buffer.from(request.headers.get("x-fleet-token") ?? "");
@@ -184,6 +222,30 @@ export function startFleetServer(options: FleetServerOptions) {
 				} finally {
 					await chat.close();
 				}
+			}
+			case "slack":
+				return await startSlack(key, name, typeof body.token === "string" ? body.token.trim() : undefined);
+			case "slack-approved": {
+				const state = text(body, "state");
+				const approval = approvals.get(state);
+				if (approval?.key !== key) throw new BadRequest("this approval was not started here; connect Slack again");
+				approvals.delete(state);
+				const { app } = approval;
+				const { botToken, owner, team } = await finishSlackApp(fetcher, app, text(body, "code"));
+				const secret = { botToken, appToken: app.appToken };
+				// Kept even if connecting fails, so the approval does not have to be repeated.
+				await vault.add("slack", `${team.slice(0, 40)} · ${app.appId}`, JSON.stringify(secret));
+				await fleet.connect(name, { platform: "slack", ...secret }, owner);
+				return { team };
+			}
+			case "discord": {
+				const token = text(body, "token");
+				const bot = await prepareDiscordBot(fetcher, token);
+				await fleet.connect(name, { platform: "discord", token });
+				const known = (await vault.list()).filter((entry) => entry.kind === "discord" && entry.label === bot.name);
+				for (const { id } of known) await vault.remove(id);
+				await vault.add("discord", bot.name, token);
+				return bot;
 			}
 			case "connect": {
 				const { entry, secret } = await vault.reveal(text(body, "credential"));

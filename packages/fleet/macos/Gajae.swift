@@ -4,10 +4,11 @@ import WebKit
 /// A window around the fleet server. The server holds all logic; quitting the app
 /// stops only the control plane, and the gajaes keep running in their VMs.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
 	private let server = Process()
 	private var window: NSWindow?
 	private var output = ""
+	private var signIn: SignIn?
 
 	func applicationDidFinishLaunching(_: Notification) {
 		NSApp.mainMenu = makeMenu()
@@ -46,13 +47,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 		output += text
 		guard let line = output.split(separator: "\n", omittingEmptySubsequences: true).first,
 			output.contains("\n"), let url = URL(string: String(line)) else { return }
-		let view = WKWebView(frame: .zero)
+		let configuration = WKWebViewConfiguration()
+		configuration.userContentController.add(self, name: "signin")
+		let view = WKWebView(frame: .zero, configuration: configuration)
 		view.uiDelegate = self
 		view.navigationDelegate = self
 		let created = NSWindow(
-			contentRect: NSRect(x: 0, y: 0, width: 760, height: 680),
-			styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+			contentRect: NSRect(x: 0, y: 0, width: 940, height: 660),
+			styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered,
+			defer: false)
 		created.title = "가재"
+		created.titleVisibility = .hidden
+		created.titlebarAppearsTransparent = true
+		created.minSize = NSSize(width: 720, height: 480)
 		created.isReleasedWhenClosed = false
 		created.contentView = view
 		created.center()
@@ -62,7 +69,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 		NSApp.activate(ignoringOtherApps: true)
 	}
 
-	/// Sign-in and app-creation pages belong in the user's own browser.
+	/// The page asks for a Slack or Discord window and is told what came out of it.
+	func userContentController(_: WKUserContentController, didReceive message: WKScriptMessage) {
+		guard message.frameInfo.securityOrigin.host == "127.0.0.1", let view = message.webView,
+			let address = message.body as? String, let url = URL(string: address), SignIn.allows(url) else { return }
+		signIn = SignIn(url: url) { [weak self] result in
+			self?.signIn = nil
+			view.callAsyncJavaScript(
+				"window.signedIn(result)", arguments: ["result": result], in: nil, in: .page, completionHandler: nil)
+		}
+	}
+
+	/// Model sign-in pages belong in the user's own browser.
 	func webView(
 		_: WKWebView, createWebViewWith _: WKWebViewConfiguration, for action: WKNavigationAction,
 		windowFeatures _: WKWindowFeatures
