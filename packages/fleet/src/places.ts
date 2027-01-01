@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { version } from "../../cli/package.json";
 import { Fleet } from "./fleet";
-import { contextKubectl, KubeRuntime } from "./kube";
+import { contextKubectl, type KubeOwnershipStore, KubeRuntime } from "./kube";
+import { FileOwnership } from "./ownership";
 import { readJson, writeJson } from "./private-file";
 import { type CommandRunner, type GajaeRuntime, mustRun, runCommand } from "./runtime";
 import setupServerScript from "./setup-server.sh" with { type: "text" };
@@ -44,9 +45,9 @@ function isStored(value: unknown): value is StoredPlace {
 	);
 }
 
-function runtimeOf(spec: PlaceSpec, run: CommandRunner): GajaeRuntime {
+function runtimeOf(spec: PlaceSpec, run: CommandRunner, ownership: KubeOwnershipStore): GajaeRuntime {
 	const kubectl = spec.kind === "kube" ? contextKubectl(spec.target) : serverKubectl(spec.target);
-	return new KubeRuntime({ kubectl, namespace: NAMESPACE, image: spec.image ?? DEFAULT_IMAGE }, run);
+	return new KubeRuntime({ kubectl, namespace: NAMESPACE, image: spec.image ?? DEFAULT_IMAGE, ownership }, run);
 }
 
 /** Makes a place able to hold gajaes: installs k3s on a server, creates the namespace on a cluster. */
@@ -70,6 +71,7 @@ async function preparePlace(spec: PlaceSpec, run: CommandRunner): Promise<void> 
 export class Places {
 	readonly #fleets = new Map<string, Fleet>();
 	readonly #pending = new Map<string, { readonly spec: PlaceSpec; readonly error?: string }>();
+	readonly #ownership: FileOwnership;
 	#queue: Promise<unknown> = Promise.resolve();
 
 	constructor(
@@ -78,6 +80,7 @@ export class Places {
 		local: GajaeRuntime | undefined,
 		readonly run: CommandRunner = runCommand,
 	) {
+		this.#ownership = new FileOwnership(path);
 		if (local) this.#fleets.set(LOCAL, new Fleet(local));
 	}
 
@@ -102,7 +105,7 @@ export class Places {
 		if (known) return known;
 		const place = (await this.#stored()).find((candidate) => candidate.id === id);
 		if (!place) throw new Error(`no such place: ${id}`);
-		const fleet = new Fleet(runtimeOf(place, this.run));
+		const fleet = new Fleet(runtimeOf(place, this.run, this.#ownership.forPlace(`${place.kind}:${place.target}`)));
 		this.#fleets.set(id, fleet);
 		return fleet;
 	}

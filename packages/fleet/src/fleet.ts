@@ -37,11 +37,11 @@ export class Fleet {
 	async issue(name: string, engine: Engine, size: GajaeSize = DEFAULT_SIZE): Promise<void> {
 		if ((await this.list()).some((gajae) => gajae.name === name)) throw new Error(`${name} already exists`);
 		// Until this returns the name may belong to somebody else's gajae, so nothing is deleted.
-		await this.runtime.create(name, size);
+		const identity = await this.runtime.create(name, size);
 		try {
 			await this.#must(name, "bootstrap", ["sh", "-s", engine, name], servicesScript + bootstrapScript);
 		} catch (error) {
-			throw await discardFailed(this.runtime, name, error as Error);
+			throw await discardFailed(this.runtime, name, error as Error, identity);
 		}
 	}
 

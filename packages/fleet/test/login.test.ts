@@ -4,7 +4,7 @@ import type { GajaeRuntime } from "../src/runtime";
 
 /** Runs `script` on the host in place of the engine CLI inside a gajae. */
 function fakeRuntime(script: string): GajaeRuntime {
-	return { hostCommand: () => ["sh", "-c", script] } as unknown as GajaeRuntime;
+	return { hostCommand: () => ["sh", "-c", script], verify: async () => {} } as unknown as GajaeRuntime;
 }
 
 test("codex output yields the link and the device code", () => {
@@ -60,6 +60,21 @@ test("a refused code rejects without repeating it", async () => {
 	);
 	expect(error?.message).toContain("exit 1");
 	expect(error?.message).not.toContain("private-code");
+});
+
+test("startLogin verifies ownership before spawning", async () => {
+	let spawned = 0;
+	const runtime = {
+		verify: async () => {
+			throw new Error("not owned");
+		},
+		hostCommand: () => {
+			spawned += 1;
+			return ["sh", "-c", "true"];
+		},
+	} as unknown as GajaeRuntime;
+	await expect(startLogin(runtime, "red", "agy")).rejects.toThrow("not owned");
+	expect(spawned).toBe(0);
 });
 
 test("a CLI that never prints a link fails instead of hanging", async () => {

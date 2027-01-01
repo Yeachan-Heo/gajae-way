@@ -76,6 +76,7 @@ export async function startLogin(
 	method: LoginMethod,
 	options: LoginOptions = {},
 ): Promise<LoginSession> {
+	await runtime.verify(name);
 	const timeoutMs = options.timeoutMs ?? 15 * 60_000;
 	// The guest-side timeout also ends the CLI when the host connection is cut.
 	const script = `${GUEST_PATH}exec timeout ${Math.ceil(timeoutMs / 1000)} ${COMMANDS[method]} 2>&1`;

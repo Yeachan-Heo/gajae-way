@@ -7,7 +7,7 @@ import { COPY_ENGINES, type CopyEngine, installLogin, readLocalLogin } from "./c
 import type { ChatCredential, Fleet } from "./fleet";
 import { ENGINES, LOGIN_METHODS, type LoginSession, startLogin } from "./login";
 import type { Places } from "./places";
-import { assertGajaeName, LeftoverGajaeError } from "./runtime";
+import { assertGajaeName, IdentityMismatchError, LeftoverGajaeError } from "./runtime";
 import page from "./ui.html" with { type: "text" };
 import { CREDENTIAL_KINDS, type CredentialKind, type Vault } from "./vault";
 
@@ -77,7 +77,10 @@ export function startFleetServer(options: FleetServerOptions) {
 	const readLocal = options.readLocal ?? ((engine) => readLocalLogin(engine));
 	const token = randomBytes(32).toString("base64url");
 	/** Gajaes being issued, or whose issue failed and has not been dismissed. Keys are `place/name`. */
-	const issuing = new Map<string, { readonly error?: string; readonly leftover?: boolean }>();
+	const issuing = new Map<
+		string,
+		{ readonly error?: string; readonly leftover?: boolean; readonly identity?: string }
+	>();
 	const logins = new Map<string, LoginSession>();
 
 	function authorized(request: Request): boolean {
@@ -88,15 +91,33 @@ export function startFleetServer(options: FleetServerOptions) {
 
 	/** Asked per place, so an unreachable server never hides the others. */
 	async function gajaesAt(place: string, fleet: Fleet): Promise<object> {
-		const gajaes = await fleet.list();
-		const pending = [...issuing]
-			.filter(([key]) => key.startsWith(`${place}/`))
-			.map(([key, { error }]) => ({
-				name: key.slice(place.length + 1),
-				state: error === undefined ? "issuing" : "failed",
-				...(error === undefined ? {} : { error }),
-			}));
-		return { gajaes: [...gajaes.filter(({ name }) => !issuing.has(`${place}/${name}`)), ...pending] };
+		const listed = await fleet.list();
+		const pending: { readonly name: string; readonly state: string; readonly error?: string }[] = [];
+		const hidden = new Set<string>();
+		for (const [key, record] of [...issuing]) {
+			if (!key.startsWith(`${place}/`)) continue;
+			const name = key.slice(place.length + 1);
+			const current = listed.find((gajae) => gajae.name === name);
+			if (record.error === undefined) {
+				pending.push({ name, state: "issuing" });
+				hidden.add(name);
+				continue;
+			}
+			if (record.leftover) {
+				if (current && !(record.identity !== undefined && current.identity === record.identity)) {
+					// The name now holds a machine that cannot be proven to be our leftover.
+					issuing.delete(key);
+					continue;
+				}
+				pending.push({ name, state: "failed", error: record.error });
+				if (current) hidden.add(name);
+				continue;
+			}
+			pending.push({ name, state: "failed", error: record.error });
+			hidden.add(name);
+		}
+		const visible = listed.filter(({ name }) => !hidden.has(name)).map(({ name, state }) => ({ name, state }));
+		return { gajaes: [...visible, ...pending] };
 	}
 
 	async function issue(place: string, fleet: Fleet, body: Body): Promise<object> {
@@ -113,7 +134,12 @@ export function startFleetServer(options: FleetServerOptions) {
 			(error: Error) =>
 				issuing.set(key, {
 					error: error.message,
-					...(error instanceof LeftoverGajaeError ? { leftover: true } : {}),
+					...(error instanceof LeftoverGajaeError
+						? {
+								leftover: true,
+								...(error.identity === undefined ? {} : { identity: error.identity }),
+							}
+						: {}),
 				}),
 		);
 		return {};
@@ -141,7 +167,14 @@ export function startFleetServer(options: FleetServerOptions) {
 			case "delete": {
 				const pending = issuing.get(key);
 				if (pending?.error !== undefined) {
-					if (pending.leftover) await fleet.runtime.delete(name);
+					if (pending.leftover && pending.identity !== undefined) {
+						try {
+							await fleet.runtime.delete(name, pending.identity);
+						} catch (error) {
+							// A different machine now holds the name; never delete it from a failed row.
+							if (!(error instanceof IdentityMismatchError)) throw error;
+						}
+					}
 					issuing.delete(key);
 					return {};
 				}

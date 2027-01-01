@@ -8,6 +8,7 @@ import {
 	type GajaeRuntime,
 	type GajaeSize,
 	type GajaeState,
+	IdentityMismatchError,
 	mustRun,
 	runCommand,
 } from "./runtime";
@@ -85,7 +86,7 @@ export class LimaRuntime implements GajaeRuntime {
 		}
 	}
 
-	async create(name: string, size: GajaeSize): Promise<void> {
+	async create(name: string, size: GajaeSize): Promise<string | undefined> {
 		await this.prepare();
 		const target = instance(name);
 		await mustRun(this.run, [
@@ -105,6 +106,13 @@ export class LimaRuntime implements GajaeRuntime {
 		} catch (error) {
 			throw await discardFailed(this, name, error as Error);
 		}
+		// Lima VMs have no cheap identity independent of their name; retry cleanup
+		// stays behind the ordinary confirmed delete flow.
+		return undefined;
+	}
+
+	async verify(name: string): Promise<void> {
+		assertGajaeName(name);
 	}
 
 	async start(name: string): Promise<void> {
@@ -115,7 +123,10 @@ export class LimaRuntime implements GajaeRuntime {
 		await mustRun(this.run, [this.limactl, "stop", instance(name)]);
 	}
 
-	async delete(name: string): Promise<void> {
+	async delete(name: string, identity?: string): Promise<void> {
+		// Visitors cannot prove which VM owns this name, so identity-scoped retry
+		// removal is refused; the confirmed flow deletes by name.
+		if (identity !== undefined) throw new IdentityMismatchError(`${name} cannot be verified by this runtime`);
 		// --force also stops a running or broken VM.
 		await mustRun(this.run, [this.limactl, "delete", "--force", instance(name)]);
 	}
