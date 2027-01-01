@@ -19,7 +19,7 @@ import {
 	retainedReportReason,
 } from "@gajae-gateway/subsession";
 import { buildDeliveryPayload } from "../../delivery/delivery";
-import { reclassifyLegacyWorkReportText } from "../../work-output";
+import { reclassifyLegacyWorkReportText, utf8Prefix } from "../../work-output";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { OpenWorkRows, OpenWorkScope } from "../open-work";
@@ -626,7 +626,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	workAssert(Buffer.byteLength(JSON.stringify(value), "utf8") <= 16384);
 }
 
-/** Current per-part policy reclassifies a stale whole-text silent reply as available while keeping its bounded raw excerpt. */
+/** Current per-part policy reclassifies a stale whole-text silent reply as available, dropping any clipped tail. */
 function reclassifiedVisibleOutput(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {
 	if (
 		current.output.disposition !== "silent" ||
@@ -651,7 +651,8 @@ function reclassifiedVisibleOutput(current: WorkAttemptRuntime, next: WorkAttemp
 		(part, index) => (!clipped || index < parts.length - 1 || trailingDelimiter) && !isSilentOutput(part),
 	);
 	if (visibleParts.length === 0) return false;
-	return next.output.excerpt === current.output.excerpt;
+	const expectedExcerpt = clipped ? utf8Prefix(visibleParts.join("\n[BREAK]\n")) : current.output.excerpt;
+	return next.output.excerpt === expectedExcerpt;
 }
 
 function lateReceiptReconciled(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {

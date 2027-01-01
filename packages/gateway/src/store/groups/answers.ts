@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import {
 	isChatPlatform,
-	isSilentOutput,
 	type OriginRef,
 	originKey,
 	ProtocolError,
 	type RequesterAnswer,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
+import { visibleReplyText } from "../../delivery/delivery";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 import { editedOriginalId } from "./inbox";
@@ -233,13 +233,12 @@ export class AnswersGroup {
 			originKey(validateOriginRef(payload.origin as Parameters<typeof validateOriginRef>[0])) !== delivery.origin_key
 		)
 			throw new ProtocolError("invalid_params", "answer delivery origin evidence is inconsistent");
-		const answerOriginKey = originKey(
-			answerDeliveryOrigin(validateOriginRef(payload.origin as OriginRef), payload.replyToMessageId),
-		);
+		const answerOrigin = answerDeliveryOrigin(validateOriginRef(payload.origin as OriginRef), payload.replyToMessageId);
+		const answerOriginKey = originKey(answerOrigin);
 		if (
 			typeof payload.text !== "string" ||
 			!payload.text.trim() ||
-			isSilentOutput(payload.text) ||
+			visibleReplyText(payload.text, answerOrigin.platform) === undefined ||
 			payload.reaction !== undefined
 		)
 			throw new ProtocolError("invalid_params", "answer delivery must contain a coordinator response");

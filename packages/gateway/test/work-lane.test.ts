@@ -7356,6 +7356,50 @@ test("restart recovery reclassifies base-era stale whole-text silence of a compl
 	expect(f.db.outbox.rows()).toHaveLength(0);
 });
 
+test("restart recovery promotes only complete visible parts of a clipped base-era silent work result", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const fullText = `visible answer\n[BREAK]\n${"private narration ".repeat(150)}\n[SILENT]`;
+	const clippedExcerpt = utf8Prefix(fullText);
+	expect(clippedExcerpt).toContain("private narration");
+	expect(clippedExcerpt).not.toContain("[SILENT]");
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, fullText);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof!;
+	expect(proof.byteLength).toBe(Buffer.byteLength(fullText, "utf8"));
+	// Simulate base-era persistence: complete result classified silent with raw utf8Prefix excerpt.
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "silent", excerpt: clippedExcerpt, proof, knownSilence: proof },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe("visible answer");
+	expect(settled.decision).toBe("reported");
+	const reportBody = f.db.inbox.pendingOldest(originKey(origin))?.body ?? "";
+	expect(reportBody).toBe("[lane a] completed: visible answer");
+	expect(reportBody).not.toContain("private narration");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
 test("restart recovery suppresses a settled base-era lane report after formatting hides its leading marker", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));

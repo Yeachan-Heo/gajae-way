@@ -96,12 +96,15 @@ export function reclassifyWorkOutput<T extends WorkOutputShot>(output: T): T {
 	if (output.disposition === "silent") {
 		if (output.proof === null) return output;
 		// A complete mixed reply can carry earlier visible parts even when the
-		// stale whole-text classification was silent; a clipped tail is ignored.
+		// stale whole-text classification was silent; when the excerpt is clipped,
+		// replace it with only the complete visible projection so a clipped tail
+		// whose closing silence marker fell past the excerpt boundary can never leak.
 		const completeVisible = completeVisibleWorkOutput(output.excerpt, clipped);
 		if (completeVisible === undefined) return output;
 		return {
 			...output,
 			disposition: "available",
+			...(clipped ? { excerpt: utf8Prefix(completeVisible) } : {}),
 			knownSilence: null,
 		} as T;
 	}

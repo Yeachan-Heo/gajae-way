@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -682,6 +683,75 @@ test("suppressing a legacy silent requester answer with a handoff fence keeps th
 		blocker: "delivery_unconfirmed",
 		nextAction: "reconcile_delivery",
 	});
+});
+
+test("same-text retry of a base-era mixed requester answer preserves its durable delivery ID across upgrade", async () => {
+	const f = await fixture();
+	await f.start();
+	const rawText = "[SILENT] internal note\n[BREAK]\nvisible answer";
+	const hmacKey = "11".repeat(32);
+	const legacyId = `requester-answer-${createHmac("sha256", hmacKey)
+		.update(JSON.stringify([key, ["request-1"], rawText]))
+		.digest("hex")}`;
+	const answer = required(f.db.answers.get("request-1"));
+	f.db.core.metaSet("requester-answer-hmac-key", hmacKey);
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId: legacyId,
+			turnId: legacyId,
+			originKey: key,
+			coordinatorOriginKey: key,
+			payloadJson: JSON.stringify({
+				deliveryId: legacyId,
+				turnId: legacyId,
+				origin,
+				role: "assistant",
+				text: rawText,
+				final: true,
+			}),
+		});
+		f.db.answers.put(tx, {
+			...answer,
+			deliveryId: legacyId,
+			blocker: "delivery_unconfirmed",
+			nextAction: "reconcile_delivery",
+		});
+	});
+	await f.restart();
+	// Retry before startup sweep rewrites the legacy payload: preserves legacyId without duplicating outbox rows.
+	const beforeSweep = f.answers({ action: "resolve", requestIds: ["request-1"], text: rawText });
+	expect(beforeSweep.answers.find((row) => row.requestId === "request-1")).toMatchObject({
+		state: "open",
+		deliveryId: legacyId,
+	});
+	expect(f.db.outbox.rows().map((row) => row.delivery_id)).toEqual([legacyId]);
+	expect(f.sent).toHaveLength(0);
+	// Startup sweep sanitizes the pending payload in place while keeping the same legacyId.
+	const sweep = new DeliveryService(f.db).sweep(Date.now() + 1_000, false, true);
+	expect(sweep.payloads).toHaveLength(1);
+	expect(sweep.payloads[0]).toMatchObject({ deliveryId: legacyId, text: "visible answer" });
+	// Retry after sweep still preserves legacyId and stays idempotent.
+	const afterSweep = f.answers({ action: "resolve", requestIds: ["request-1"], text: rawText });
+	expect(afterSweep.answers.find((row) => row.requestId === "request-1")).toMatchObject({
+		state: "open",
+		deliveryId: legacyId,
+	});
+	expect(f.db.outbox.rows().map((row) => row.delivery_id)).toEqual([legacyId]);
+	expect(f.sent).toHaveLength(0);
+	// Confirm + retain outbox row, then restart and retry the same raw text: must stay idempotent without resending.
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, legacyId));
+	const future = new Date(Date.now() + 90 * 86400_000);
+	f.db.sweep(future);
+	expect(f.db.outbox.get(legacyId)).toBeUndefined();
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "delivered", deliveryId: legacyId });
+	await f.restart();
+	const afterRetention = f.answers({ action: "resolve", requestIds: ["request-1"], text: rawText });
+	expect(afterRetention.answers.find((row) => row.requestId === "request-1")).toMatchObject({
+		state: "delivered",
+		deliveryId: legacyId,
+	});
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.sent).toHaveLength(0);
 });
 
 test("ambiguous correlated delivery stays open and is not blindly retried", async () => {

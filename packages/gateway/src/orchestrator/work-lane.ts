@@ -6943,7 +6943,7 @@ export class WorkLaneManager {
 					if (!first || first.originKey !== owner)
 						throw new ProtocolError("unauthorized", "request is not owned by caller");
 					const answerOrigin = validateOriginRef(JSON.parse(first.originRefJson));
-					// Keep the speakable [BREAK] parts, as an ordinary reply does, before validating or hashing.
+					// Keep the speakable [BREAK] parts, as an ordinary reply does, before validating or delivering.
 					const answerText = visibleReplyText(input.text, answerOrigin.platform);
 					if (answerText === undefined || answerText.length > 16000) invalid("text");
 					// Preserve retry identity across restarts without publishing a guessable hash of unredacted text.
@@ -6953,12 +6953,26 @@ export class WorkLaneManager {
 						key = randomBytes(32).toString("hex");
 						this.#db.core.metaSet(keyName, key);
 					}
-					const answerId = `requester-answer-${createHmac("sha256", key)
+					const projectedId = `requester-answer-${createHmac("sha256", key)
 						.update(JSON.stringify([owner, requestIds, answerText]))
 						.digest("hex")}`;
+					// Base hashed raw mixed replies before per-[BREAK] projection; keep that
+					// retry identity when a linked legacy answer already correlates to it.
+					const legacyId =
+						answerText === input.text
+							? undefined
+							: `requester-answer-${createHmac("sha256", key)
+									.update(JSON.stringify([owner, requestIds, input.text]))
+									.digest("hex")}`;
+					const legacyLinked =
+						legacyId !== undefined && requestIds.some((id) => this.#db.answers.get(id)?.deliveryId === legacyId);
+					const answerId = legacyLinked ? legacyId : projectedId;
 					deliveryId = answerId;
 					// A retry only reconciles its durable receipt, including after receipt retention.
+					// A linked legacy delivery already exists under its base-era ID and raw payload
+					// (which startup sweep sanitizes in place), so reconcile it directly without re-enqueuing.
 					if (
+						!legacyLinked &&
 						!requestIds.every((id) => {
 							const answer = this.#db.answers.get(id);
 							return answer?.deliveryId === answerId && answer.state === "delivered";
