@@ -65,6 +65,7 @@ import {
 	isDeliverableReply,
 	isPermanentBindFailure,
 	isPermanentRefusal,
+	isSpeechGatedDeliverableReply,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
 	modelRefusalCode,
@@ -158,6 +159,16 @@ function isLegacyDiscordThreadRoot(row: InboundMessageRow): boolean {
 		engagement !== null &&
 		(engagement as { readonly mentioned?: unknown }).mentioned === true
 	);
+}
+
+/** True when intake marked this trigger as speech-gated (#260). */
+function isSpeechGated(row: { readonly engagement_json: string | null } | null | undefined): boolean {
+	if (!row?.engagement_json) return false;
+	try {
+		return (JSON.parse(row.engagement_json) as { readonly speechGated?: unknown } | null)?.speechGated === true;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -7893,6 +7904,9 @@ class OriginActor {
 			input.notAfterMs <= 0
 		)
 			return undefined;
+		// A row that delivery would drop must not hide an earlier answer.
+		const trigger = this.#manager.database.inbox.turnRow(input.opRef);
+		const deliverable = isSpeechGated(trigger) ? isSpeechGatedDeliverableReply : isDeliverableReply;
 		try {
 			const found = await port.fetchAssistantSince({
 				sessionId: input.sessionId,
@@ -7901,10 +7915,11 @@ class OriginActor {
 				notAfterMs: input.notAfterMs,
 				preferSpoken: true,
 				strictLowerBound: true,
+				deliverable,
 				...(input.relay ? { relay: input.relay } : {}),
 			});
 			const text = found?.text;
-			if (typeof text !== "string" || !isDeliverableReply(text)) return undefined;
+			if (typeof text !== "string" || !deliverable(text)) return undefined;
 			this.#manager.log(
 				`terminal_text_transcript_recovered origin=${this.originKey} epoch=${input.epoch} opRef=${input.opRef} chars=${text.length}`,
 			);

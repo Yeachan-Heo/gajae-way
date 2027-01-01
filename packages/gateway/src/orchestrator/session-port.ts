@@ -2,7 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import {
 	containsSilenceToken,
+	isShutupToken,
 	isSilenceToken,
+	isSilentOutput,
 	markdownCodeRanges,
 	type PromptImage,
 	parseFileReply,
@@ -379,6 +381,24 @@ export function isDeliverableReply(text: string): boolean {
 	return splitBreakParts(text)
 		.map((part) => part.trim())
 		.some((part) => part.length > 0 && (parseFileReply(part)?.paths.length ?? 0) > 0);
+}
+
+/**
+ * `isDeliverableReply` for a speech-gated turn, where delivery drops the files of a
+ * silent part with its prose and sends a file-only part only beside other prose or
+ * when nothing was dropped. The gate model's own verdict is not known here.
+ */
+export function isSpeechGatedDeliverableReply(text: string): boolean {
+	let dropped = false;
+	let hasFiles = false;
+	for (const part of splitBreakParts(text).map((part) => part.trim())) {
+		if (part.length === 0) continue;
+		const body = stripReplyTargets(parseFileReply(part)?.body ?? part).trim();
+		if ([part, body].some((value) => isSilentOutput(value) || isShutupToken(value))) dropped = true;
+		else if (body.length > 0) return true;
+		else if (parseFileReply(part)) hasFiles = true;
+	}
+	return hasFiles && !dropped;
 }
 
 export interface SessionPort {

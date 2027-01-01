@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -4759,6 +4760,33 @@ test("a lost output_pending result recovers a silent transcript reply that carri
 	expect(holds).toEqual([]);
 	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
 	expect(logs.some((line) => line.startsWith("terminal_text_transcript_recovered"))).toBe(true);
+});
+
+test.each(
+	[
+		"[SILENT] routine note\nMEDIA:/absolute/report.txt",
+		"MEDIA:/absolute/report.txt\n[SILENT] routine note",
+		"[SILENT] routine note\n[BREAK]\nMEDIA:/absolute/report.txt",
+		"[SHUTUP]\nMEDIA:/absolute/report.txt",
+	].flatMap((late) => [
+		{ late, speechGated: true },
+		{ late, speechGated: false },
+	]),
+)("transcript recovery skips a later row only when the speech gate drops it: %j", async ({ late, speechGated }) => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, terminal, first } = await caseB(port);
+	const raw = new Database(join(home, "gateway.db"));
+	raw
+		.query("UPDATE inbound_messages SET engagement_json = ? WHERE turn_op_ref = ?")
+		.run(JSON.stringify({ group: true, mentioned: false, speechGated }), first.opRef);
+	raw.close();
+	const report = await port.status({ sessionId: first.sessionId, repo: join(home, "workspace"), opRef: first.opRef });
+	port.appendAssistant(first.sessionId, "earlier answer", report.status.terminalAt!, "stop");
+	port.appendAssistant(first.sessionId, late, report.status.terminalAt!, "stop");
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(terminal).toEqual([speechGated ? "earlier answer" : late]);
 });
 
 test("a late watch reads the transcript before posting the final lost notice", async () => {
