@@ -1051,6 +1051,87 @@ describe("ImageOutbox", () => {
 		});
 	});
 
+	test("channel-specific spill reserves shared context-only capacity against other channels", async () => {
+		const at = Date.now() - 60_000;
+		const contextOnlyLimit = 1024 * 1024;
+		const fences = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: recentSnowflake(index, at),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+		}));
+		const noisyId = recentSnowflake(30_001, at);
+		const sharedBase = Array.from({ length: 6_000 }, (_, index) => ({
+			messageId: recentSnowflake(10_000 + index, at),
+			channelId: `shared-${index % 5}`,
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			contextOnly: true,
+		}));
+		const noiseProjection = Buffer.byteLength(
+			JSON.stringify({
+				messageId: noisyId,
+				channelId: "noisy",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+				adapterDeclined: true,
+				contextOnly: true,
+			}),
+			"utf8",
+		);
+		const baseBytes = sharedBase.reduce((total, entry) => total + Buffer.byteLength(JSON.stringify(entry), "utf8"), 0);
+		const padRow = sharedBase[0];
+		if (padRow === undefined) throw new Error("expected shared context-only base row");
+		const paddingOverhead =
+			Buffer.byteLength(JSON.stringify({ ...padRow, sourceText: "" }), "utf8") -
+			Buffer.byteLength(JSON.stringify(padRow), "utf8");
+		const padding = contextOnlyLimit - noiseProjection - baseBytes - paddingOverhead;
+		expect(padding).toBeGreaterThan(0);
+		const sharedContextOnly = sharedBase.map((entry, index) =>
+			index === 0 ? { ...entry, sourceText: "x".repeat(padding) } : entry,
+		);
+		await writeFile(path, JSON.stringify([...fences, ...sharedContextOnly]));
+		const outbox = new ImageOutbox(path);
+		// The full per-channel fence quota makes this authorized row spill to a
+		// context-only slot even though the global declined budget still has room.
+		await expect(
+			outbox.put({ messageId: noisyId, channelId: "noisy", request: { image: "prepared" } }, { authorized: true }),
+		).resolves.toBeUndefined();
+		// Another channel cannot consume the last shared context-only byte slot while
+		// the noisy spill is reserved; otherwise its decline fallback would fail later.
+		await expect(
+			outbox.put({
+				messageId: recentSnowflake(30_002, at),
+				channelId: "other",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+				contextOnly: true,
+			}),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		await expect(
+			outbox.put({
+				messageId: noisyId,
+				channelId: "noisy",
+				completed: true,
+				completedAt: Date.now(),
+				declined: true,
+				adapterDeclined: true,
+				contextOnly: true,
+			}),
+		).resolves.toBeUndefined();
+		const loaded = await outbox.load();
+		expect(loaded.filter((entry) => entry.contextOnly === true)).toHaveLength(6_001);
+		expect(loaded.find((entry) => entry.messageId === noisyId)).toMatchObject({
+			completed: true,
+			declined: true,
+			contextOnly: true,
+		});
+	});
+
 	test("pending-to-authorized promotions enforce the bounded per-channel preflight reserve", async () => {
 		const at = Date.now() - 60_000;
 		const fences = Array.from({ length: 2_000 }, (_, index) => ({

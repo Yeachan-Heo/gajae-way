@@ -371,11 +371,11 @@ test("retention receipt cleanup sweeps stale pending gate markers", async () => 
 			"discord/channel/chan-1",
 			NOW.getTime() - 86_400_000,
 		);
-		expect(database.inbox.chatGatePending("discord", "old-gate")).toBe(true);
-		expect(database.inbox.chatGatePending("discord", "recent-gate")).toBe(true);
+		expect(database.inbox.chatGatePending("discord", "old-gate", "discord/channel/chan-1")).toBe(true);
+		expect(database.inbox.chatGatePending("discord", "recent-gate", "discord/channel/chan-1")).toBe(true);
 		database.sweep(NOW, 500);
-		expect(database.inbox.chatGatePending("discord", "old-gate")).toBe(false);
-		expect(database.inbox.chatGatePending("discord", "recent-gate")).toBe(true);
+		expect(database.inbox.chatGatePending("discord", "old-gate", "discord/channel/chan-1")).toBe(false);
+		expect(database.inbox.chatGatePending("discord", "recent-gate", "discord/channel/chan-1")).toBe(true);
 	});
 });
 

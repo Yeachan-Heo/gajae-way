@@ -1976,7 +1976,13 @@ test("chat.preflight checks allowed and denied Slack DMs without recording or di
 });
 
 test("session-scoped connections cannot read cross-origin inbound disposition metadata", async () => {
-	const f = await workSocketFixture();
+	const f = await workSocketFixture({
+		autoRespond: true,
+		channels: {
+			"session-owned": { engagement: "open" },
+			"other-owned": { engagement: "open" },
+		},
+	});
 	const sessionOrigin = { platform: "discord", kind: "channel", conversationId: "session-owned" } as const;
 	const otherOrigin = { platform: "discord", kind: "channel", conversationId: "other-owned" } as const;
 	const sessionKey = originKey(sessionOrigin);
@@ -1985,6 +1991,11 @@ test("session-scoped connections cannot read cross-origin inbound disposition me
 	const ownAccepted = "100000000000000011";
 	const otherAccepted = "100000000000000012";
 	const otherDeclined = "100000000000000013";
+	const otherSwept = "100000000000000014";
+	const controlMessage = "100000000000000015";
+	const otherPending = "100000000000000016";
+	const otherLegacy = "100000000000000017";
+	const crossAccepted = "100000000000000018";
 	f.database.transaction((tx) => {
 		f.database.inbox.enqueue(tx, {
 			messageId: ownAccepted,
@@ -1998,8 +2009,85 @@ test("session-scoped connections cannot read cross-origin inbound disposition me
 			originRefJson: JSON.stringify(otherOrigin),
 			body: "other accepted",
 		});
+		f.database.inbox.enqueue(tx, {
+			messageId: crossAccepted,
+			originKey: sessionKey,
+			originRefJson: JSON.stringify(sessionOrigin),
+			body: "session accepted",
+		});
+		f.database.inbox.contextRecord(tx, {
+			messageId: otherLegacy,
+			originKey: otherKey,
+			body: "other legacy context",
+		});
 	});
 	f.database.inbox.recordChatDeclinedReceipt("discord", otherDeclined, otherKey);
+	f.database.inbox.recordChatDeclinedReceipt("discord", crossAccepted, otherKey);
+	f.database.inbox.recordChatGatePending("discord", otherPending, otherKey);
+	f.database.core.metaSet("discord-swept:" + otherSwept, otherKey);
+	f.database.core.metaSet("chat-legacy-context-floor", "1000");
+	expect(f.database.inbox.inboundDisposition("discord", otherAccepted, otherKey)).toBe("accepted");
+	expect(f.database.inbox.inboundDisposition("discord", otherAccepted, sessionKey)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", otherDeclined, otherKey)).toBe("declined");
+	expect(f.database.inbox.inboundDisposition("discord", otherDeclined, sessionKey)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", otherSwept, otherKey)).toBe("accepted");
+	expect(f.database.inbox.inboundDisposition("discord", otherSwept, sessionKey)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", crossAccepted, otherKey)).toBe("declined");
+	expect(f.database.inbox.inboundDisposition("discord", crossAccepted, sessionKey)).toBe("accepted");
+	expect(f.database.inbox.chatDeclinedReceipt("discord", crossAccepted)).toBe(otherKey);
+	expect(f.database.inbox.chatGatePending("discord", otherPending, otherKey)).toBe(true);
+	expect(f.database.inbox.chatGatePending("discord", otherPending, sessionKey)).toBe(false);
+	expect(f.database.inbox.legacyContextMessage("discord", otherLegacy, otherKey)).toBe(true);
+	expect(f.database.inbox.legacyContextMessage("discord", otherLegacy, sessionKey)).toBe(false);
+	// Discord thread starters belong to their parent channel and their own thread origin.
+	const rootChannelOrigin = { platform: "discord", kind: "channel", conversationId: "root-channel" } as const;
+	const rootMessageId = "100000000000000019";
+	const rootThreadOrigin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: rootMessageId,
+		parentId: "root-channel",
+	} as const;
+	const rootChannelKey = originKey(rootChannelOrigin);
+	const rootThreadKey = originKey(rootThreadOrigin);
+	const threadAcceptedId = "100000000000000020";
+	const threadAcceptedOrigin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: threadAcceptedId,
+		parentId: "root-channel",
+	} as const;
+	const threadAcceptedKey = originKey(threadAcceptedOrigin);
+	f.database.transaction((tx) => {
+		f.database.inbox.enqueue(tx, {
+			messageId: rootMessageId,
+			originKey: rootChannelKey,
+			originRefJson: JSON.stringify(rootChannelOrigin),
+			body: "root accepted",
+		});
+		f.database.inbox.enqueue(tx, {
+			messageId: threadAcceptedId,
+			originKey: threadAcceptedKey,
+			originRefJson: JSON.stringify(threadAcceptedOrigin),
+			body: "thread root accepted",
+		});
+	});
+	f.database.inbox.recordChatDeclinedReceipt("discord", threadAcceptedId, rootChannelKey);
+	expect(f.database.inbox.chatDeclinedReceipt("discord", threadAcceptedId)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", rootMessageId, rootThreadKey)).toBe("accepted");
+	expect(f.database.inbox.inboundDisposition("discord", rootMessageId, sessionKey)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", threadAcceptedId, rootChannelKey)).toBe("accepted");
+	expect(f.database.inbox.inboundDisposition("discord", threadAcceptedId, threadAcceptedKey)).toBe("accepted");
+	const rootDeclinedId = "100000000000000021";
+	const rootDeclinedThreadKey = originKey({
+		platform: "discord",
+		kind: "thread",
+		conversationId: rootDeclinedId,
+		parentId: "root-channel",
+	});
+	f.database.inbox.recordChatDeclinedReceipt("discord", rootDeclinedId, rootChannelKey);
+	expect(f.database.inbox.inboundDisposition("discord", rootDeclinedId, rootDeclinedThreadKey)).toBe("declined");
+	expect(f.database.inbox.inboundDisposition("discord", rootDeclinedId, sessionKey)).toBeUndefined();
 	let sequence = 0;
 	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
 		const id = `disposition-scope-${sequence++}`;
@@ -2058,6 +2146,88 @@ test("session-scoped connections cannot read cross-origin inbound disposition me
 			engagement,
 		});
 		expect(adapterPreflight).toMatchObject({ result: { engaged: true, duplicate: true } });
+		const control = await request(sessionClient, "chat.preflight", {
+			origin: sessionOrigin,
+			messageId: controlMessage,
+			engagement,
+		});
+		expect(control?.result).toEqual({ engaged: true });
+		// A cross-origin messageId must not disclose accepted, declined, swept, pending-gate,
+		// or legacy-context evidence through the caller's own origin, for either a session
+		// principal or an adapter.
+		for (const messageId of [otherAccepted, otherDeclined, otherSwept, otherPending, otherLegacy]) {
+			const sessionCross = await request(sessionClient, "chat.preflight", {
+				origin: sessionOrigin,
+				messageId,
+				engagement,
+			});
+			expect(sessionCross?.result).toEqual({ engaged: true });
+			const adapterCross = await request(adapterClient, "chat.preflight", {
+				origin: sessionOrigin,
+				messageId,
+				engagement,
+			});
+			expect(adapterCross?.result).toEqual({ engaged: true });
+		}
+		const adapterCrossOrigin = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: ownAccepted,
+			engagement,
+		});
+		expect(adapterCrossOrigin?.result).toEqual({ engaged: true });
+		const adapterDeclined = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherDeclined,
+			engagement,
+		});
+		expect(adapterDeclined?.result).toEqual({ engaged: false });
+		const adapterSwept = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherSwept,
+			engagement,
+		});
+		expect(adapterSwept).toMatchObject({ result: { engaged: true, duplicate: true } });
+		const adapterPending = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherPending,
+			engagement,
+		});
+		expect(adapterPending?.result).toEqual({ engaged: false });
+		const adapterLegacy = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherLegacy,
+			engagement,
+		});
+		expect(adapterLegacy?.result).toEqual({ engaged: false });
+		expect(f.database.inbox.chatGatePending("discord", otherPending, otherKey)).toBe(true);
+		// chat.send must also ignore another origin's disposition evidence instead of
+		// returning its declined/gate/legacy outcome or clearing its pending marker.
+		const crossPendingSend = await request(sessionClient, "chat.send", {
+			origin: sessionOrigin,
+			messageId: otherPending,
+			text: "cross pending",
+			engagement,
+		});
+		expect(crossPendingSend?.result).toMatchObject({ engaged: true, turnId: expect.any(String) });
+		expect(f.database.inbox.chatGatePending("discord", otherPending, otherKey)).toBe(true);
+		const crossDeclinedSend = await request(sessionClient, "chat.send", {
+			origin: sessionOrigin,
+			messageId: otherDeclined,
+			text: "cross declined",
+			engagement,
+		});
+		expect(crossDeclinedSend?.result).toMatchObject({ engaged: true, turnId: expect.any(String) });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", otherDeclined)).toBe(otherKey);
+		const crossLegacyImage = await request(sessionClient, "chat.send", {
+			origin: sessionOrigin,
+			messageId: otherLegacy,
+			text: "cross legacy image",
+			images: [await makePromptImage()],
+			engagement,
+		});
+		expect(crossLegacyImage?.result).toMatchObject({ engaged: true, turnId: expect.any(String) });
+		expect(f.database.inbox.contextRowByMessage(otherKey, otherLegacy)).toBeDefined();
+		expect(f.database.inbox.chatDeclinedReceipt("discord", otherLegacy)).toBeUndefined();
 	} finally {
 		sessionClient.close();
 		adapterClient.close();
@@ -6710,7 +6880,9 @@ test("control tokens never leak: a silence token inside a preamble silences, and
 	expect(messages.map((m: any) => m.text)).toEqual(["This is a real bug report. 알겠고 인정"]);
 	expect(messages[0].replyToMessageId).toBe("1544704223634260038");
 });
-async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
+async function workSocketFixture(
+	options: { secretGuard?: SecretGuard; channels?: GatewayConfig["channels"]; autoRespond?: boolean } = {},
+) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-async-socket-"));
 	const target = { platform: "discord" as const, kind: "channel" as const, conversationId: "results" };
 	const config: GatewayConfig = {
@@ -6723,9 +6895,13 @@ async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
 		logVerbosity: "info",
 		work: { maxLanes: 2 },
 		ownerTarget: { origin: target },
+		...(options.channels ? { channels: options.channels } : {}),
 	};
 	const database = await Store.open(config.dbPath);
-	const port = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	const port = new ScriptedSessionPort({
+		onBind: (input) => bindWorkFixture(input.originKey, input.epoch),
+		...(options.autoRespond ? { onSend: (input, port) => port.complete(input.opRef, "ok") } : {}),
+	});
 	attachTestBrokerOwnership(database, port, join(directory, "agent"));
 	let openAtShutdown = -1;
 	server = await startUnixServer({

@@ -471,12 +471,12 @@ test("an engaged image gate persists a pending marker before awaiting and settle
 	const room = await openChannel(ANSWER);
 	const pending = room.start("look at this screenshot", { authorId: "human-1" }, "msg-gate-image", images);
 	await bounded(started);
-	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image")).toBe(true);
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image", "discord/channel/chan-1")).toBe(true);
 	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-image")).toBeUndefined();
 	releaseGate();
 	valueGate = undefined;
 	expect((await room.response(pending)).result).toEqual({ turnId: null, engaged: false });
-	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image")).toBe(false);
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image", "discord/channel/chan-1")).toBe(false);
 	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-image")).toBe("discord/channel/chan-1");
 	expect(messages(room.frames)).toEqual([]);
 	expect(room.database.inbox.admissionMessage("msg-gate-image")).toBeUndefined();
@@ -497,11 +497,11 @@ test("an admitted image gate clears its pending marker", async () => {
 	const room = await openChannel(ANSWER);
 	const pending = room.start("look at this screenshot", { authorId: "human-1" }, "msg-gate-image-admit", images);
 	await bounded(started);
-	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image-admit")).toBe(true);
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image-admit", "discord/channel/chan-1")).toBe(true);
 	releaseGate();
 	valueGate = undefined;
 	expect((await room.response(pending)).result).toMatchObject({ engaged: true, turnId: expect.any(String) });
-	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image-admit")).toBe(false);
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-image-admit", "discord/channel/chan-1")).toBe(false);
 	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-image-admit")).toBeUndefined();
 	expect(room.database.inbox.admissionMessage("msg-gate-image-admit")).toBeDefined();
 });
@@ -521,7 +521,7 @@ test("an unresolved pending image gate cannot promote the message on replay", as
 	});
 	const replay = room.start("look at this screenshot", { authorId: "human-1" }, "msg-gate-crash", images);
 	expect((await room.response(replay)).result).toEqual({ turnId: null, engaged: false });
-	expect(room.database.inbox.chatGatePending("discord", "msg-gate-crash")).toBe(false);
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-crash", "discord/channel/chan-1")).toBe(false);
 	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-crash")).toBe("discord/channel/chan-1");
 	expect(messages(room.frames)).toEqual([]);
 	expect(room.database.inbox.admissionMessage("msg-gate-crash")).toBeUndefined();
@@ -578,6 +578,6 @@ test("a duplicate request during a live image gate does not decline the message"
 	expect((await room.response(first)).result).toMatchObject({ engaged: true });
 	expect((await room.response(second)).result).toMatchObject({ engaged: true });
 	expect(room.database.inbox.chatDeclinedReceipt("discord", "msg-gate-twin")).toBeUndefined();
-	expect(room.database.inbox.chatGatePending("discord", "msg-gate-twin")).toBe(false);
+	expect(room.database.inbox.chatGatePending("discord", "msg-gate-twin", "discord/channel/chan-1")).toBe(false);
 	expect(room.database.inbox.admissionMessage("msg-gate-twin")).toBeDefined();
 });

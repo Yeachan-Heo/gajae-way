@@ -134,6 +134,39 @@ function parseChatDeclinedReceipt(
 	}
 }
 
+/**
+ * Origin keys whose evidence describes the same platform message as `originKey`.
+ * Discord thread starters are visible as their parent-channel root and as the
+ * thread origin whose conversation id is the starter's message id.
+ */
+function dispositionOriginKeys(originKey: string, messageId: string): readonly string[] {
+	const keys = [originKey];
+	let origin: ReturnType<typeof parseOriginKey>;
+	try {
+		origin = parseOriginKey(originKey);
+	} catch {
+		return keys;
+	}
+	if (origin.platform !== "discord") return keys;
+	if (origin.kind === "thread" && origin.parentId && origin.conversationId === messageId) {
+		try {
+			keys.push(formatOriginKey({ platform: "discord", kind: "channel", conversationId: origin.parentId }));
+		} catch {}
+	} else if (origin.kind === "channel") {
+		try {
+			keys.push(
+				formatOriginKey({
+					platform: "discord",
+					kind: "thread",
+					conversationId: messageId,
+					parentId: origin.conversationId,
+				}),
+			);
+		} catch {}
+	}
+	return keys;
+}
+
 export interface ConversationContextRow {
 	readonly message_id: string;
 	readonly author_id: string | null;
@@ -216,29 +249,47 @@ export class InboxGroup {
 
 	/**
 	 * True when the id already has durable accepted inbound or swept identity evidence
-	 * for this platform. A later context-only decline receipt must never supersede it.
+	 * for this origin (including a Discord thread-root alias). A later context-only
+	 * decline receipt must never supersede it.
 	 */
-	acceptedInboundEvidence(platform: string, messageId: string): boolean {
+	acceptedInboundEvidence(platform: string, messageId: string, originKey: string): boolean {
+		const keys = dispositionOriginKeys(originKey, messageId).filter((key) => key.startsWith(`${platform}/`));
+		if (keys.length === 0) return false;
+		const placeholders = keys.map(() => "?").join(", ");
 		const row = this.#db
 			.prepare(
-				"SELECT 1 FROM inbound_messages WHERE message_id = ? AND source = 'platform' AND origin_key LIKE ? LIMIT 1",
+				`SELECT 1 FROM inbound_messages WHERE message_id = ? AND source = 'platform' AND origin_key IN (${placeholders}) LIMIT 1`,
 			)
-			.get(messageId, `${platform}/%`);
+			.get(messageId, ...keys);
 		if (row !== null) return true;
-		if (platform === "discord") return this.discordSweptOrigin(messageId) !== undefined;
-		if (platform === "slack") return this.slackSweptOrigin(messageId) !== undefined;
+		if (platform === "discord") {
+			const swept = this.discordSweptOrigin(messageId);
+			return swept !== undefined && keys.includes(swept);
+		}
+		if (platform === "slack") return this.slackSweptOrigin(messageId) === originKey;
 		return false;
 	}
 
-	/** Single-id classification authority: accepted identity outranks a decline receipt. */
-	inboundDisposition(platform: string, messageId: string): "accepted" | "declined" | undefined {
-		if (this.acceptedInboundEvidence(platform, messageId)) return "accepted";
-		if (this.chatDeclinedReceipt(platform, messageId) !== undefined) return "declined";
+	/**
+	 * Single-id classification authority scoped to one origin (including Discord
+	 * thread-root aliases): accepted identity outranks a decline receipt, and evidence
+	 * belonging to another origin is never disclosed.
+	 */
+	inboundDisposition(platform: string, messageId: string, originKey: string): "accepted" | "declined" | undefined {
+		if (this.acceptedInboundEvidence(platform, messageId, originKey)) return "accepted";
+		const receipt = this.chatDeclinedReceipt(platform, messageId);
+		if (
+			receipt !== undefined &&
+			dispositionOriginKeys(originKey, messageId)
+				.filter((key) => key.startsWith(`${platform}/`))
+				.includes(receipt)
+		)
+			return "declined";
 		return undefined;
 	}
 
 	recordChatDeclinedReceipt(platform: string, messageId: string, originKey: string, now = Date.now()): void {
-		if (this.acceptedInboundEvidence(platform, messageId)) return;
+		if (this.acceptedInboundEvidence(platform, messageId, originKey)) return;
 		this.#core.metaSet(
 			`${CHAT_DECLINED_RECEIPT_PREFIX}${platform}:${messageId}`,
 			JSON.stringify({ originKey, recordedAt: now }),
@@ -249,8 +300,12 @@ export class InboxGroup {
 	 * Fail-closed per-message marker held while the pre-turn gate judges an engaged
 	 * image. One left behind by a crash keeps replay from promoting the id.
 	 */
-	chatGatePending(platform: string, messageId: string): boolean {
-		return this.#core.metaGet(`${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`) !== undefined;
+	chatGatePending(platform: string, messageId: string, originKey: string): boolean {
+		const raw = this.#core.metaGet(`${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`);
+		if (raw === undefined) return false;
+		const parsed = parseChatDeclinedReceipt(raw);
+		if (parsed === undefined) return true;
+		return dispositionOriginKeys(originKey, messageId).includes(parsed.originKey);
 	}
 
 	recordChatGatePending(platform: string, messageId: string, originKey: string, now = Date.now()): void {
@@ -260,8 +315,12 @@ export class InboxGroup {
 		);
 	}
 
-	clearChatGatePending(platform: string, messageId: string): void {
-		this.#core.metaDelete(`${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`);
+	clearChatGatePending(platform: string, messageId: string, originKey: string): void {
+		const key = `${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`;
+		const parsed = parseChatDeclinedReceipt(this.#core.metaGet(key));
+		if (parsed === undefined) return;
+		if (!dispositionOriginKeys(originKey, messageId).includes(parsed.originKey)) return;
+		this.#core.metaDelete(key);
 	}
 
 	/**
@@ -280,14 +339,17 @@ export class InboxGroup {
 	 * may be a declined image whose acknowledgement was lost, so an image replay must not
 	 * promote it. Check accepted and declined evidence first.
 	 */
-	legacyContextMessage(platform: string, messageId: string): boolean {
+	legacyContextMessage(platform: string, messageId: string, originKey: string): boolean {
 		const floor = Number(this.#core.metaGet(LEGACY_CONTEXT_FLOOR_KEY) ?? 0);
+		const keys = dispositionOriginKeys(originKey, messageId).filter((key) => key.startsWith(`${platform}/`));
+		if (keys.length === 0) return false;
+		const placeholders = keys.map(() => "?").join(", ");
 		return (
 			this.#db
 				.prepare(
-					"SELECT 1 FROM conversation_context WHERE message_id = ? AND origin_key LIKE ? AND context_row_id <= ? LIMIT 1",
+					`SELECT 1 FROM conversation_context WHERE message_id = ? AND origin_key IN (${placeholders}) AND context_row_id <= ? LIMIT 1`,
 				)
-				.get(messageId, `${platform}/%`, floor) !== null
+				.get(messageId, ...keys, floor) !== null
 		);
 	}
 

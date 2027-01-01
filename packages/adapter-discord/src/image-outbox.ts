@@ -354,12 +354,33 @@ function spillForBudget(
 	return { count: spillCount, bytes: spillCount * uMaxCompactBytes };
 }
 
+type DeclinedBudgetStats = {
+	dCount: number;
+	dBytes: number;
+	uCount: number;
+	uProjectedBytes: number;
+	uMaxProjectedBytes: number;
+	uMaxCompactBytes: number;
+};
+
+function emptyDeclinedBudgetStats(): DeclinedBudgetStats {
+	return {
+		dCount: 0,
+		dBytes: 0,
+		uCount: 0,
+		uProjectedBytes: 0,
+		uMaxProjectedBytes: 0,
+		uMaxCompactBytes: 0,
+	};
+}
+
 /**
  * Context-only capacity reserved by in-flight authorized intents whose declined
  * completion cannot fit inside the ordinary declined-fence budget. Keeping this
  * spillover reserved guarantees that neither concurrent unengaged declines nor
  * other authorized promotions can steal the fallback slot before the intent
- * records a durable disposition.
+ * records a durable disposition. Channel-specific spill is included in the
+ * shared total so the reservation protects the global context-only budget too.
  */
 function reservedContextOnlySpill(
 	entries: readonly PendingImage[],
@@ -369,61 +390,91 @@ function reservedContextOnlySpill(
 	readonly total: { readonly count: number; readonly bytes: number };
 	readonly channel: { readonly count: number; readonly bytes: number };
 } {
-	let dTotalCount = 0;
-	let dTotalBytes = 0;
-	let dChanCount = 0;
-	let dChanBytes = 0;
-	let uTotalCount = 0;
-	let uTotalProjectedBytes = 0;
-	let uTotalMaxProjectedBytes = 0;
-	let uTotalMaxCompactBytes = 0;
-	let uChanCount = 0;
-	let uChanProjectedBytes = 0;
-	let uChanMaxProjectedBytes = 0;
-	let uChanMaxCompactBytes = 0;
+	const globalStats = emptyDeclinedBudgetStats();
+	const channels = new Map<string, DeclinedBudgetStats>();
+	const statsFor = (id: string): DeclinedBudgetStats => {
+		let stats = channels.get(id);
+		if (stats === undefined) {
+			stats = emptyDeclinedBudgetStats();
+			channels.set(id, stats);
+		}
+		return stats;
+	};
 	for (const entry of entries) {
 		if (entry.contextOnly === true) continue;
 		if (entry.completed) {
 			if (!entry.declined) continue;
 			const bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
-			dTotalCount++;
-			dTotalBytes += bytes;
-			if (entry.channelId === channelId) {
-				dChanCount++;
-				dChanBytes += bytes;
-			}
+			globalStats.dCount++;
+			globalStats.dBytes += bytes;
+			const chan = statsFor(entry.channelId);
+			chan.dCount++;
+			chan.dBytes += bytes;
 		} else if (holdsDeclinedReservation(entry)) {
 			const projected = projectedDeclinedBytes(entry, now);
 			const compact = projectedCompactContextOnlyBytes(entry, now);
-			uTotalCount++;
-			uTotalProjectedBytes += projected;
-			if (projected > uTotalMaxProjectedBytes) uTotalMaxProjectedBytes = projected;
-			if (compact > uTotalMaxCompactBytes) uTotalMaxCompactBytes = compact;
-			if (entry.channelId === channelId) {
-				uChanCount++;
-				uChanProjectedBytes += projected;
-				if (projected > uChanMaxProjectedBytes) uChanMaxProjectedBytes = projected;
-				if (compact > uChanMaxCompactBytes) uChanMaxCompactBytes = compact;
-			}
+			globalStats.uCount++;
+			globalStats.uProjectedBytes += projected;
+			if (projected > globalStats.uMaxProjectedBytes) globalStats.uMaxProjectedBytes = projected;
+			if (compact > globalStats.uMaxCompactBytes) globalStats.uMaxCompactBytes = compact;
+			const chan = statsFor(entry.channelId);
+			chan.uCount++;
+			chan.uProjectedBytes += projected;
+			if (projected > chan.uMaxProjectedBytes) chan.uMaxProjectedBytes = projected;
+			if (compact > chan.uMaxCompactBytes) chan.uMaxCompactBytes = compact;
 		}
 	}
-	const total = spillForBudget(
-		dTotalCount,
-		dTotalBytes,
+	const globalSpill = spillForBudget(
+		globalStats.dCount,
+		globalStats.dBytes,
 		MAX_DECLINED_IMAGES,
 		MAX_DECLINED_BYTES,
-		uTotalCount,
-		uTotalProjectedBytes,
-		uTotalMaxProjectedBytes,
-		uTotalMaxCompactBytes,
+		globalStats.uCount,
+		globalStats.uProjectedBytes,
+		globalStats.uMaxProjectedBytes,
+		globalStats.uMaxCompactBytes,
 	);
+	// Channel-specific spill also consumes the shared context-only budget. The
+	// worst-case shared demand is the larger of the global overflow and the sum of
+	// per-channel overflows: when global overflow dominates it already contains the
+	// channel spill, so the two must not be added together.
+	let channelSpillCount = 0;
+	let channelSpillBytes = 0;
+	for (const stats of channels.values()) {
+		const spill = spillForBudget(
+			stats.dCount,
+			stats.dBytes,
+			MAX_DECLINED_IMAGES_PER_CHANNEL,
+			MAX_DECLINED_BYTES_PER_CHANNEL,
+			stats.uCount,
+			stats.uProjectedBytes,
+			stats.uMaxProjectedBytes,
+			stats.uMaxCompactBytes,
+		);
+		channelSpillCount += spill.count;
+		channelSpillBytes += spill.bytes;
+	}
+	const total = {
+		count: Math.max(globalSpill.count, channelSpillCount),
+		bytes: Math.max(globalSpill.bytes, channelSpillBytes),
+	};
+	const chanStats = channels.get(channelId);
+	const dChanCount = chanStats?.dCount ?? 0;
+	const dChanBytes = chanStats?.dBytes ?? 0;
+	const uChanCount = chanStats?.uCount ?? 0;
+	const uChanProjectedBytes = chanStats?.uProjectedBytes ?? 0;
+	const uChanMaxProjectedBytes = chanStats?.uMaxProjectedBytes ?? 0;
+	const uChanMaxCompactBytes = chanStats?.uMaxCompactBytes ?? 0;
 	// A row in `channelId` can only land in the ordinary declined budget when both
 	// its channel share and the global budget (after other channels' in-flight
 	// reservations) have room; otherwise it must spill into `channelId`'s context-only pool.
-	const globalRemainingCountForChan = Math.max(0, MAX_DECLINED_IMAGES - dTotalCount - (uTotalCount - uChanCount));
+	const globalRemainingCountForChan = Math.max(
+		0,
+		MAX_DECLINED_IMAGES - globalStats.dCount - (globalStats.uCount - uChanCount),
+	);
 	const globalRemainingBytesForChan = Math.max(
 		0,
-		MAX_DECLINED_BYTES - dTotalBytes - (uTotalProjectedBytes - uChanProjectedBytes),
+		MAX_DECLINED_BYTES - globalStats.dBytes - (globalStats.uProjectedBytes - uChanProjectedBytes),
 	);
 	const chanEffectiveMaxCount =
 		dChanCount + Math.min(Math.max(0, MAX_DECLINED_IMAGES_PER_CHANNEL - dChanCount), globalRemainingCountForChan);

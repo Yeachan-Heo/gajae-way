@@ -2251,10 +2251,16 @@ function imageGateKey(platform: string, messageId: string): string {
 }
 
 /** Whether a crash left this image's pre-turn gate undecided; a gate still being awaited does not count. */
-function interruptedImageGate(database: Store, runtime: Runtime, platform: string, messageId: string): boolean {
+function interruptedImageGate(
+	database: Store,
+	runtime: Runtime,
+	platform: string,
+	messageId: string,
+	originKey: string,
+): boolean {
 	return (
 		!runtime.liveImageGates.has(imageGateKey(platform, messageId)) &&
-		database.inbox.chatGatePending(platform, messageId)
+		database.inbox.chatGatePending(platform, messageId, originKey)
 	);
 }
 
@@ -3974,8 +3980,11 @@ async function handleRequest(
 					);
 				// Accepted identity outranks a policy decline: this id already opened its turn
 				// (or finished before being swept), so a later policy cannot reclassify it as
-				// declined and the adapter must not persist a declined outbox fence.
-				const disposition = options.database.inbox.inboundDisposition(origin.platform, params.messageId);
+				// declined and the adapter must not persist a declined outbox fence. The lookup
+				// is scoped to the supplied origin so it cannot disclose another conversation's
+				// message disposition.
+				const key = originKey(origin);
+				const disposition = options.database.inbox.inboundDisposition(origin.platform, params.messageId, key);
 				if (disposition === "accepted") {
 					connection.write({
 						v: PROFILE_VERSION,
@@ -3990,8 +3999,8 @@ async function handleRequest(
 					return;
 				}
 				if (
-					interruptedImageGate(options.database, runtime, origin.platform, params.messageId) ||
-					options.database.inbox.legacyContextMessage(origin.platform, params.messageId)
+					interruptedImageGate(options.database, runtime, origin.platform, params.messageId, key) ||
+					options.database.inbox.legacyContextMessage(origin.platform, params.messageId, key)
 				) {
 					connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
 					return;
@@ -4157,8 +4166,8 @@ async function sendChat(
 				options.database.transaction((tx) => {
 					// Context-only ingestion must not turn a previously accepted id into a
 					// declined one: report the accepted duplicate and leave its identity intact.
-					if (options.database.inbox.acceptedInboundEvidence(origin.platform, contextMessageId)) {
-						options.database.inbox.clearChatGatePending(origin.platform, contextMessageId);
+					if (options.database.inbox.acceptedInboundEvidence(origin.platform, contextMessageId, key)) {
+						options.database.inbox.clearChatGatePending(origin.platform, contextMessageId, key);
 						return true;
 					}
 					options.database.inbox.contextRecord(tx, {
@@ -4173,7 +4182,7 @@ async function sendChat(
 					// Context-only ingestion is a permanent never-turn disposition: persist its
 					// receipt atomically so a later policy change cannot promote the id.
 					options.database.inbox.recordChatDeclinedReceipt(origin.platform, contextMessageId, key);
-					options.database.inbox.clearChatGatePending(origin.platform, contextMessageId);
+					options.database.inbox.clearChatGatePending(origin.platform, contextMessageId, key);
 					return false;
 				}),
 			);
@@ -4633,7 +4642,7 @@ async function sendChat(
 	// Accepted inbound or swept identity outranks any later decline classification.
 	const inboundDisposition =
 		nonLoopback && inboundMessageId !== undefined
-			? options.database.inbox.inboundDisposition(origin.platform, inboundMessageId)
+			? options.database.inbox.inboundDisposition(origin.platform, inboundMessageId, key)
 			: undefined;
 	const acceptedInbound = inboundDisposition === "accepted";
 	// A message already declined (or ingested as context-only) has a durable receipt: a
@@ -4647,12 +4656,12 @@ async function sendChat(
 		inboundMessageId !== undefined &&
 		!acceptedInbound &&
 		!declinedByReceipt &&
-		interruptedImageGate(options.database, runtime, origin.platform, inboundMessageId);
+		interruptedImageGate(options.database, runtime, origin.platform, inboundMessageId, key);
 	if (inboundMessageId !== undefined && unresolvedGatePending) {
 		if (declineReceiptOriginAuthorized(connection, origin)) {
 			options.database.transaction(() => {
 				options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
-				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
+				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
 			});
 		}
 		connection.write({
@@ -4703,7 +4712,7 @@ async function sendChat(
 		// The id was already accepted under an earlier policy; a later decline must not
 		// erase that accepted identity by writing a declined receipt over it.
 		if (nonLoopback && inboundMessageId !== undefined)
-			options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
+			options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
 		connection.write({
 			v: PROFILE_VERSION,
 			type: "response",
@@ -4730,7 +4739,7 @@ async function sendChat(
 		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId, true));
 	if (origin.platform === "discord" && inboundMessageId) {
 		if (duplicate(inboundMessageId)) {
-			options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
+			options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -4749,12 +4758,12 @@ async function sendChat(
 		!acceptedInbound &&
 		!declinedByReceipt &&
 		promptImages.length > 0 &&
-		options.database.inbox.legacyContextMessage(origin.platform, inboundMessageId);
+		options.database.inbox.legacyContextMessage(origin.platform, inboundMessageId, key);
 	if (inboundMessageId !== undefined && unresolvedLegacyContext) {
 		if (declineReceiptOriginAuthorized(connection, origin)) {
 			options.database.transaction(() => {
 				options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
-				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
+				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
 			});
 		}
 		connection.write({
@@ -4884,7 +4893,7 @@ async function sendChat(
 				runtime.liveImageGates.delete(gate);
 				// Only an undecided gate may fence replay: once it lets the image through, a
 				// failed admission must stay retryable. A skip clears it with its receipt.
-				if (!skip) options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId);
+				if (!skip) options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
 			}
 		};
 		if (!speechGated) void recordKevShadow(shadowInput);
@@ -4895,15 +4904,15 @@ async function sendChat(
 				if (promptImages.length > 0) {
 					acceptedDuringGate = false;
 					options.database.transaction(() => {
-						acceptedDuringGate = options.database.inbox.acceptedInboundEvidence(origin.platform, gateMessageId);
+						acceptedDuringGate = options.database.inbox.acceptedInboundEvidence(origin.platform, gateMessageId, key);
 						if (!acceptedDuringGate)
 							options.database.inbox.recordChatDeclinedReceipt(origin.platform, gateMessageId, key);
 						// Settle the pending marker atomically with the receipt so a crash between
 						// the gate verdict and ledger settlement cannot later promote this id.
-						if (pendingImageGate) options.database.inbox.clearChatGatePending(origin.platform, gateMessageId);
+						if (pendingImageGate) options.database.inbox.clearChatGatePending(origin.platform, gateMessageId, key);
 					});
 				} else {
-					acceptedDuringGate = options.database.inbox.acceptedInboundEvidence(origin.platform, gateMessageId);
+					acceptedDuringGate = options.database.inbox.acceptedInboundEvidence(origin.platform, gateMessageId, key);
 				}
 				if (acceptedDuringGate) {
 					// Another request accepted this id while the pre-turn gate awaited; do not
@@ -4934,14 +4943,13 @@ async function sendChat(
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
 			// Another request for this same id can persist a context-only decline receipt
-			// while the pre-turn gate is awaited. Re-read the durable receipt inside the
-			// serialized admission transaction so the cached pre-await snapshot cannot
-			// enqueue a turn the gateway already declined.
+			// while the pre-turn gate is awaited. Re-read the origin-scoped durable
+			// disposition inside the serialized admission transaction so the cached
+			// pre-await snapshot cannot enqueue a turn the gateway already declined.
 			if (
 				nonLoopback &&
 				inboundMessageId !== undefined &&
-				options.database.inbox.chatDeclinedReceipt(origin.platform, inboundMessageId) !== undefined &&
-				!options.database.inbox.acceptedInboundEvidence(origin.platform, inboundMessageId)
+				options.database.inbox.inboundDisposition(origin.platform, inboundMessageId, key) === "declined"
 			)
 				return {
 					accepted: false,
