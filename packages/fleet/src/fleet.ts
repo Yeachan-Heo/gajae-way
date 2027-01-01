@@ -48,7 +48,7 @@ export class Fleet {
 	}
 
 	async inspect(name: string): Promise<GajaeDetail> {
-		const script = `${servicesScript}\njq -c '{engine, model}' "$HOME/.gajaeway/config.json"; gajaeway setup --status; gajaeway status --ready >/dev/null 2>&1 && echo ready || echo waiting`;
+		const script = `${servicesScript}\n[ -f "$HOME/.gajaeway/config.json" ] || { echo "this gajae was never finished" >&2; exit 1; }\njq -c '{engine, model}' "$HOME/.gajaeway/config.json"; gajaeway setup --status; gajaeway status --ready >/dev/null 2>&1 && echo ready || echo waiting`;
 		const output = await this.#must(name, "inspect", ["sh", "-c", script]);
 		const [config = "", platforms = "", readiness = ""] = output.split("\n");
 		const { engine, model } = JSON.parse(config) as { engine: Engine; model: unknown };

@@ -10,6 +10,10 @@ restart_services() {
 		pkill -TERM -u "$(id -u)" -f '/gajaeway-(gateway|slack|discord|telegram)( |$)' || true
 		return 0
 	fi
+	# agy reads its saved login from a file only when it believes it runs over ssh; otherwise
+	# it wants a desktop keyring. Services have neither, so they would never be signed in.
+	mkdir -p "$HOME/.config/environment.d"
+	echo 'SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22' > "$HOME/.config/environment.d/50-gajae.conf"
 	gajaeway services install --bin-dir "$(dirname "$(command -v gajaeway)")"
 	systemctl --user daemon-reload
 	if [ -f "$HOME/.config/systemd/user/gajaeway-broker.service" ]; then

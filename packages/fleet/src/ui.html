@@ -81,6 +81,8 @@ const asking = new Set();
 /** The engine each gajae was asked for, to make a failed one again, and since when one is not ready. */
 const engines = new Map();
 const waitingSince = new Map();
+/** Why a running gajae could not be asked how it is. */
+const failures = new Map();
 const pathOf = (gajae) => `gajaes/${gajae.place}/${gajae.name}`;
 const placeName = (place) => place.target ? `${PLACES[place.kind]} · ${place.target}` : PLACES[place.kind];
 const all = () => state.places.flatMap(({ id }) => homes.get(id) ?? []);
@@ -128,6 +130,8 @@ const PROBLEMS = [
 	[/already added/, "이미 추가한 곳이에요."],
 	[/ssh-copy-id (\S+)/, (found) => `서버가 이 컴퓨터의 SSH 키를 받지 않았어요. 터미널에서 ssh-copy-id ${found[1]} 를 실행한 뒤 다시 추가해 주세요.`],
 	[/passwordless sudo/, "서버 계정이 비밀번호 없이 sudo를 쓸 수 있어야 해요."],
+	[/never finished/, "만드는 도중에 멈췄어요. 다시 만들어 주세요."],
+	[/inspect failed/, "가재의 상태를 확인하지 못했어요. 계속 이러면 껐다 켜 보세요."],
 	[/limactl/, "가재의 VM을 시작하지 못했어요. 잠시 뒤 다시 시도해 주세요."],
 	[/Failed to fetch|Load failed|NetworkError/, "앱과 연결이 끊겼어요. 앱을 다시 열어 주세요."],
 ];
@@ -241,15 +245,16 @@ function gajaeView(gajae) {
 	const remove = button("삭제", () => (gajae.state === "failed" || confirm(`${gajae.name}을(를) 삭제할까요? 기억과 파일이 모두 사라지고 되돌릴 수 없어요.`)) && run(path, "삭제하는 중…", () => api(`${path}/delete`, {})), "quiet");
 	const power = gajae.state === "running" ? button("끄기", () => run(path, "끄는 중…", () => api(`${path}/stop`, {})))
 		: gajae.state === "stopped" ? button("켜기", () => run(path, "켜는 중…", () => api(`${path}/start`, {})), "primary") : undefined;
-	const remake = gajae.state === "failed" && button("다시 만들기", () => run(path, "다시 만드는 중…", async () => { await api(`${path}/delete`, {}); await api(`gajaes/${gajae.place}`, { name: gajae.name, engine: engines.get(path) ?? "gjc" }); }), "primary");
+	const failure = gajae.state === "running" ? failures.get(path) : undefined;
+	const remake = (gajae.state === "failed" || failure?.includes("never finished")) && button("다시 만들기", () => run(path, "다시 만드는 중…", async () => { await api(`${path}/delete`, {}); await api(`gajaes/${gajae.place}`, { name: gajae.name, engine: engines.get(path) ?? "gjc" }); }), "primary");
 	if (!detail || detail.ready) waitingSince.delete(path);
 	else if (!waitingSince.has(path)) waitingSince.set(path, Date.now());
 	const slow = Date.now() - waitingSince.get(path) > 90_000;
 	const status = detail && !detail.ready ? (slow ? "준비가 오래 걸려요. 껐다 켜 보세요" : "일할 준비를 하는 중…") : STATES[gajae.state];
 	const view = [el("div", { className: "hero" }, mascot(gajae.name, 104), el("div", {}, text("h1", gajae.name), text("p", working ?? [status, detail && ENGINES[detail.engine], state.places.length > 1 && place && placeName(place)].filter(Boolean).join(" · "), "dim")), gajae.state !== "issuing" && remove, remake, power)];
-	if (gajae.error) view.push(problem(gajae.error));
+	if (gajae.error ?? failure) view.push(problem(gajae.error ?? failure));
 	if (detail) view.push(...brain(path, detail), ...messengers(path, gajae.name, detail), ...(place?.kind === "local" ? browser(detail) : []));
-	else if (gajae.state === "running" && !working) view.push(text("p", "상태를 확인하는 중…", "dim"));
+	else if (gajae.state === "running" && !working && !failure) view.push(text("p", "상태를 확인하는 중…", "dim"));
 	if (working) for (const node of view) for (const control of node.querySelectorAll?.("button") ?? []) control.disabled = true;
 	return view;
 }
@@ -429,7 +434,7 @@ async function addPlace(node, kind = "server") {
 let painted;
 function paint() {
 	if (panel) return panel.check?.();
-	const news = JSON.stringify([state, loaded, notice, [...homes], [...details], [...unreachable], [...waitingSince].map(([, since]) => Date.now() - since > 90_000)]);
+	const news = JSON.stringify([state, loaded, notice, [...homes], [...details], [...failures], [...unreachable], [...waitingSince].map(([, since]) => Date.now() - since > 90_000)]);
 	if (news === painted) return;
 	painted = news;
 	render();
@@ -444,7 +449,7 @@ async function ask({ id }) {
 		unreachable.delete(id);
 		paint();
 		await Promise.all(homes.get(id).filter((gajae) => gajae.state === "running" && !busy.has(pathOf(gajae))).map(async (gajae) => {
-			try { details.set(pathOf(gajae), await api(`${pathOf(gajae)}/inspect`, {})); } catch { details.delete(pathOf(gajae)); }
+			try { details.set(pathOf(gajae), await api(`${pathOf(gajae)}/inspect`, {})); failures.delete(pathOf(gajae)); } catch (error) { details.delete(pathOf(gajae)); failures.set(pathOf(gajae), error.message); }
 		}));
 	} catch (error) {
 		homes.delete(id);
