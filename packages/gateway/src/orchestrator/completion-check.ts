@@ -10,6 +10,8 @@ const STDERR_LIMIT_BYTES = 4_096;
 const PS_LIST_TIMEOUT_MS = 5_000;
 /** Bound on the procfs fallback used when the process listing cannot complete. */
 const PROC_LIST_TIMEOUT_MS = 1_000;
+/** Minimum remaining termination budget worth a reconciling descendant scan. */
+const MIN_DESCENDANT_RECONCILE_MS = 100;
 
 export interface CompletionCheckInput {
 	/** Lane name, as given to `work.start`. */
@@ -39,6 +41,8 @@ export type CompletionCheckOutcome =
 			readonly cause: "timeout" | "spawn_failed" | "abnormal_exit" | "aborted";
 			readonly exitCode?: number;
 			readonly detail?: string;
+			/** Termination could not confirm that every descendant was killed. */
+			readonly containment?: "incomplete";
 	  };
 
 export interface CompletionCheckClient {
@@ -113,18 +117,30 @@ export function commandCompletionCheck(
 			try {
 				result = await Promise.race([completed, interrupted]);
 			} catch (error) {
-				await terminate(child, options.processListing);
+				const containment = await terminate(child, options.processListing);
 				await child.exited;
-				return { kind: "unavailable", cause: "abnormal_exit", detail: errorMessage(error) };
+				const incomplete = containment.complete ? undefined : containmentDetail(containment);
+				return {
+					kind: "unavailable",
+					cause: "abnormal_exit",
+					detail: incomplete ? `${errorMessage(error)}; ${incomplete}` : errorMessage(error),
+					...(incomplete ? { containment: "incomplete" as const } : {}),
+				};
 			} finally {
 				clear();
 			}
 			if (result === "timeout" || result === "aborted") {
-				await terminate(child, options.processListing);
+				const containment = await terminate(child, options.processListing);
 				// SIGKILL cannot be ignored: reap the command so nothing outlives the call.
 				await child.exited;
 				completed.catch(() => undefined);
-				return { kind: "unavailable", cause: result };
+				return {
+					kind: "unavailable",
+					cause: result,
+					...(containment.complete
+						? {}
+						: { detail: containmentDetail(containment), containment: "incomplete" as const }),
+				};
 			}
 			const { exitCode, stdout, stderr } = result;
 			if (exitCode === 0) return { kind: "passed" };
@@ -173,48 +189,77 @@ function checkEnvironment(input: CompletionCheckInput): Record<string, string> {
 	return env;
 }
 
+interface ContainmentStatus {
+	/** True when a scan covered the whole descendant tree. */
+	readonly complete: boolean;
+	/** Descendants found, including a partial list when the scan did not complete. */
+	readonly found: number;
+}
+
 /**
  * SIGKILLs the command's process group and every process descending from it.
  * The descendant list is taken first: a child that called `setsid` leaves the
  * group but is still parented to the command until the group kill lands.
  * A descendant that both detaches and is reparented before this snapshot
  * escapes; closing that needs the containment scope in the PR discussion.
+ * An incomplete snapshot is reconciled while the command is alive, then every
+ * descendant found is killed and the incomplete containment is reported.
  */
-async function terminate(child: { readonly pid: number }, listing: DescendantListOptions = {}): Promise<void> {
-	const descendants = await allDescendants(child.pid, listing);
-	// The command and its group die even when the tree is unknown; an unknown
-	// tree is logged because a detached child may have survived.
-	killGroup(child.pid);
-	if (descendants === undefined) {
-		console.error(`completion_check_descendants_unknown pid=${child.pid}`);
-		return;
+async function terminate(
+	child: { readonly pid: number },
+	listing: DescendantListOptions = {},
+): Promise<ContainmentStatus> {
+	// One shared budget bounds termination even when an incomplete snapshot is
+	// reconciled: a timed-out command must not stay alive through two full
+	// listing/deadline windows.
+	const procTimeoutMs = listing.procTimeoutMs ?? PROC_LIST_TIMEOUT_MS;
+	const scanDeadline = Date.now() + (listing.timeoutMs ?? PS_LIST_TIMEOUT_MS) + procTimeoutMs;
+	const first = await allDescendants(child.pid, listing, scanDeadline);
+	const complete = first.complete;
+	let selected = first;
+	if (!complete && scanDeadline - Date.now() >= MIN_DESCENDANT_RECONCILE_MS) {
+		// A truncated or unreadable scan is not a confirmed containment snapshot,
+		// and killing the command first would reparent missed descendants out of
+		// reach. Reconcile once while the tree is intact, selecting only the fresh
+		// snapshot so no stale PID from an earlier scan is signalled.
+		selected = await allDescendants(child.pid, listing, scanDeadline);
 	}
-	for (const pid of descendants) {
+	// The command and its group die even when the tree is incomplete; every
+	// descendant in the selected snapshot is still killed, and incomplete
+	// containment is logged because a detached child may have survived.
+	killGroup(child.pid);
+	for (const pid of selected.pids) {
 		try {
 			process.kill(pid, "SIGKILL");
 		} catch {
 			/* Already gone. */
 		}
 	}
+	if (!complete) {
+		console.error(`completion_check_descendants_incomplete pid=${child.pid} found=${selected.pids.length}`);
+	}
+	return { complete, found: selected.pids.length };
 }
 
 /**
- * Complete descendant list, or undefined when neither the process listing nor
- * a platform fallback can determine it.
+ * Descendant snapshot, with `complete: false` when neither the process listing
+ * nor a platform fallback could read the whole tree.
  */
 async function allDescendants(
 	root: number,
 	options: DescendantListOptions = {},
-): Promise<readonly number[] | undefined> {
-	const snapshot = await snapshotDescendants(root, options);
-	if (snapshot.complete) return snapshot.pids;
-	const deadline = Date.now() + (options.procTimeoutMs ?? PROC_LIST_TIMEOUT_MS);
-	if (process.platform === "linux") return procDescendants(root, deadline, options.procRoot ?? "/proc");
-	if (process.platform === "darwin") return darwinDescendants(root, deadline);
-	return undefined;
+	deadline = Number.POSITIVE_INFINITY,
+): Promise<DescendantSnapshot> {
+	const snapshot = await snapshotDescendants(root, options, deadline);
+	if (snapshot.complete) return snapshot;
+	const fallbackDeadline = Math.min(deadline, Date.now() + (options.procTimeoutMs ?? PROC_LIST_TIMEOUT_MS));
+	if (Date.now() >= fallbackDeadline) return { pids: [], complete: false };
+	if (process.platform === "linux") return procDescendants(root, fallbackDeadline, options.procRoot ?? "/proc");
+	if (process.platform === "darwin") return darwinDescendants(root, fallbackDeadline);
+	return { pids: [], complete: false };
 }
 
-interface DescendantSnapshot {
+export interface DescendantSnapshot {
 	readonly pids: readonly number[];
 	/** False when the process table could not be read completely. */
 	readonly complete: boolean;
@@ -224,9 +269,14 @@ interface DescendantSnapshot {
  * Reads the process tree asynchronously under a hard deadline so a contended
  * process table can never park the gateway's main event loop (#1047).
  */
-async function snapshotDescendants(root: number, options: DescendantListOptions = {}): Promise<DescendantSnapshot> {
+async function snapshotDescendants(
+	root: number,
+	options: DescendantListOptions = {},
+	deadline = Number.POSITIVE_INFINITY,
+): Promise<DescendantSnapshot> {
 	const argv = options.argv ?? ["ps", "-A", "-o", "pid=,ppid="];
-	const timeoutMs = options.timeoutMs ?? PS_LIST_TIMEOUT_MS;
+	const timeoutMs = Math.min(options.timeoutMs ?? PS_LIST_TIMEOUT_MS, Math.max(0, deadline - Date.now()));
+	if (timeoutMs <= 0) return { pids: [], complete: false };
 	let child: ReturnType<typeof Bun.spawn>;
 	try {
 		child = Bun.spawn([...argv], {
@@ -260,15 +310,20 @@ async function snapshotDescendants(root: number, options: DescendantListOptions 
 	}
 	if (outcome.exitCode !== 0) return { pids: [], complete: false };
 	const children = new Map<number, number[]>();
+	const listed = new Set<number>();
 	for (const line of outcome.stdout.split("\n")) {
 		const [pidText, ppidText] = line.trim().split(/\s+/);
 		const pid = Number(pidText);
 		const ppid = Number(ppidText);
 		if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
+		listed.add(pid);
 		const siblings = children.get(ppid);
 		if (siblings) siblings.push(pid);
 		else children.set(ppid, [pid]);
 	}
+	// A listing that omits the root cannot prove its descendants; the root may
+	// have exited and reparented a detached child beyond this traversal.
+	if (!listed.has(root)) return { pids: [], complete: false };
 	const found: number[] = [];
 	const queue = [root];
 	for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
@@ -284,21 +339,29 @@ async function snapshotDescendants(root: number, options: DescendantListOptions 
 /**
  * Linux procfs fallback for an incomplete process listing. Reading each
  * process's direct children avoids scanning the whole uncontended process
- * table. At the deadline the descendants found so far are returned.
+ * table. Returns the descendants found so far with `complete: false` when the
+ * walk stops at its deadline or cannot read a process entry.
  */
-async function procDescendants(root: number, deadline: number, procRoot: string): Promise<number[]> {
+async function procDescendants(root: number, deadline: number, procRoot: string): Promise<DescendantSnapshot> {
 	const seen = new Set<number>([root]);
 	const queue = [root];
 	const found: number[] = [];
-	for (let next = queue.shift(); next !== undefined && Date.now() < deadline; next = queue.shift()) {
-		for (const pid of await procChildrenOf(next, deadline, procRoot)) {
+	let complete = true;
+	for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+		if (Date.now() >= deadline) {
+			complete = false;
+			break;
+		}
+		const children = await procChildrenOf(next, deadline, procRoot);
+		if (!children.complete) complete = false;
+		for (const pid of children.pids) {
 			if (seen.has(pid)) continue;
 			seen.add(pid);
 			found.push(pid);
 			queue.push(pid);
 		}
 	}
-	return found;
+	return { pids: found, complete };
 }
 
 /** Runs one filesystem read, abandoning it at `deadline` so one slow read cannot exceed the walk. */
@@ -327,16 +390,25 @@ type DeadlineRead<T> =
 	| { readonly kind: "failed" }
 	| { readonly kind: "timeout" };
 
-async function procChildrenOf(pid: number, deadline: number, procRoot: string): Promise<readonly number[]> {
+async function procChildrenOf(pid: number, deadline: number, procRoot: string): Promise<DescendantSnapshot> {
 	const tasks = await readBeforeDeadline(readdir(`${procRoot}/${pid}/task`), deadline);
-	if (tasks.kind !== "value") return [];
+	if (tasks.kind !== "value") return { pids: [], complete: false };
 	const children = new Set<number>();
+	let complete = true;
 	for (const tid of [...tasks.value].sort()) {
-		if (Date.now() >= deadline) break;
+		if (Date.now() >= deadline) {
+			complete = false;
+			break;
+		}
 		const read = await readBeforeDeadline(readFile(`${procRoot}/${pid}/task/${tid}/children`, "utf8"), deadline);
-		if (read.kind === "timeout") break;
+		if (read.kind === "timeout") {
+			complete = false;
+			break;
+		}
 		if (read.kind === "failed") {
-			/* The task exited mid-scan; sibling threads may still list children. */
+			// An unreadable task entry may hide children, and the task may have
+			// exited mid-scan, reparenting its children beyond this tree.
+			complete = false;
 			continue;
 		}
 		for (const token of read.value.trim().split(/\s+/)) {
@@ -345,17 +417,25 @@ async function procChildrenOf(pid: number, deadline: number, procRoot: string): 
 			if (Number.isSafeInteger(child) && child > 0) children.add(child);
 		}
 	}
-	return [...children];
+	return { pids: [...children], complete };
 }
 
-/** Darwin fallback: libproc direct children, returning undefined when it cannot answer. */
-function darwinDescendants(root: number, deadline: number): readonly number[] | undefined {
+/** Darwin fallback: libproc direct children, incomplete when any lookup cannot answer. */
+function darwinDescendants(root: number, deadline: number): DescendantSnapshot {
 	const seen = new Set<number>([root]);
 	const queue = [root];
 	const found: number[] = [];
-	for (let next = queue.shift(); next !== undefined && Date.now() < deadline; next = queue.shift()) {
+	let complete = true;
+	for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+		if (Date.now() >= deadline) {
+			complete = false;
+			break;
+		}
 		const children = listDarwinChildPids(next);
-		if (children === undefined) return undefined;
+		if (children === undefined) {
+			complete = false;
+			break;
+		}
 		for (const pid of children) {
 			if (seen.has(pid)) continue;
 			seen.add(pid);
@@ -363,13 +443,31 @@ function darwinDescendants(root: number, deadline: number): readonly number[] | 
 			queue.push(pid);
 		}
 	}
-	return found;
+	return { pids: found, complete };
 }
 
+/**
+ * Descendant snapshot, with `complete: false` when the listing or fallback
+ * cannot read the whole tree.
+ */
+export async function descendantSnapshot(
+	root: number,
+	options: DescendantListOptions = {},
+): Promise<DescendantSnapshot> {
+	return await allDescendants(root, options);
+}
+
+/**
+ * Descendants found by one scan, including a partial list when the listing or
+ * fallback cannot read the whole tree. Callers that need containment must use
+ * `descendantSnapshot` instead of treating this list as complete.
+ */
 export async function descendantsOf(root: number, options: DescendantListOptions = {}): Promise<number[]> {
-	const descendants = await allDescendants(root, options);
-	if (descendants === undefined) throw new Error("cannot determine descendant processes");
-	return [...descendants];
+	return [...(await descendantSnapshot(root, options)).pids];
+}
+
+function containmentDetail(containment: ContainmentStatus): string {
+	return `descendant containment incomplete found=${containment.found}`;
 }
 
 function errorMessage(error: unknown): string {

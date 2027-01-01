@@ -7572,6 +7572,32 @@ test("legacy report revalidation preserves facts suffix for mixed and reported-s
 	).toBe(
 		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_error exit=unknown",
 	);
+	expect(
+		reclassifyLegacyWorkReportText(
+			`[lane a] completed: ${silent} head=1234567890ab pushed=true completion_check_timeout_containment_incomplete`,
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+		),
+	).toBe(
+		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_timeout_containment_incomplete",
+	);
+	for (const token of [
+		"completion_check_timeout_containment_incomplete",
+		"completion_check_error exit=2_containment_incomplete",
+	]) {
+		expect(
+			reclassifyLegacyWorkReportText(`[lane a] completed: ${silent} head=1234567890ab pushed=true ${token}`, {
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: null,
+				reportedSilence: true,
+			}),
+		).toBe(`[lane a] completed: lane ended with no text ${token}`);
+	}
 	const clippedPrefix = `HEAD:${Array.from({ length: 1000 }, () => "가").join("")}`;
 	const status = " head=1234567890ab pushed=true completion_check_waiting";
 	expect(
@@ -19322,7 +19348,19 @@ test("completion check: a waiting verdict settles with completion_check_waiting 
 
 for (const [outcome, token] of [
 	[{ kind: "unavailable", cause: "timeout" }, "completion_check_timeout"],
+	[
+		{ kind: "unavailable", cause: "timeout", containment: "incomplete" },
+		"completion_check_timeout_containment_incomplete",
+	],
 	[{ kind: "unavailable", cause: "abnormal_exit", exitCode: 2, detail: "usage" }, "completion_check_error exit=2"],
+	[
+		{ kind: "unavailable", cause: "abnormal_exit", exitCode: 2, containment: "incomplete" },
+		"completion_check_error exit=2_containment_incomplete",
+	],
+	[
+		{ kind: "unavailable", cause: "abnormal_exit", containment: "incomplete" },
+		"completion_check_error exit=unknown_containment_incomplete",
+	],
 	[{ kind: "unavailable", cause: "spawn_failed", detail: "ENOENT" }, "completion_check_spawn_failed"],
 ] as const) {
 	test(`completion check: ${outcome.cause} fails open and marks the report with ${token}`, async () => {

@@ -5428,13 +5428,14 @@ export class WorkLaneManager {
 			if (outcome.cause === "aborted") return undefined;
 			// The check's own failure never holds the lane: settle as if it had not run.
 			const detail = outcome.detail ? ` reason=${logDetail(outcome.detail)}` : "";
+			const containment = outcome.containment === "incomplete" ? "_containment_incomplete" : "";
 			if (outcome.cause === "abnormal_exit") {
 				const exit = outcome.exitCode ?? "unknown";
 				console.error(`completion_check_error ${subject} exit=${exit}${detail}`);
-				return { kind: "settle", token: `completion_check_error exit=${exit}` };
+				return { kind: "settle", token: `completion_check_error exit=${exit}${containment}` };
 			}
 			console.error(`completion_check_${outcome.cause} ${subject}${detail}`);
-			return { kind: "settle", token: `completion_check_${outcome.cause}` };
+			return { kind: "settle", token: `completion_check_${outcome.cause}${containment}` };
 		}
 		let retries: number;
 		try {
