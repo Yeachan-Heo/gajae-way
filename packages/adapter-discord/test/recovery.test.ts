@@ -5639,6 +5639,112 @@ test("a legacy ACK-only context message is not promoted when policy now admits i
 	}
 });
 
+test("positive legacy context-only evidence resolves a base ACK to context repair", async () => {
+	const directory = join(home, "ack-only-legacy-context-evidence");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	const recent = snowflakeFromTimestamp(Date.now() - 60_000);
+	const sent: Array<{ messageId?: string; contextOnly?: boolean; images?: unknown }> = [];
+	await mkdir(directory, { recursive: true });
+	await writeFile(join(directory, "image-outbox.json"), "[]");
+	await saveRecoveryCursors(cursorPath, {
+		...cursorState({}),
+		acknowledged: { [recent]: { seq: 1 } },
+		gatewayDbIdentity: undefined,
+	});
+	const gateway = wiredGateway(
+		fakeChannel([message(recent)]),
+		{
+			negotiatedCapabilities: ["gateway.adapterRecovery.inboundEvidence"],
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.adapterRecovery") {
+					const ids = (params as { messageIds: string[] }).messageIds;
+					return {
+						recorded: true,
+						acceptedMessageIds: [],
+						declinedMessageIds: [],
+						legacyContextMessageIds: ids.filter((id) => id === recent),
+					};
+				}
+				if (verb === "chat.send") {
+					const payload = params as {
+						messageId?: string;
+						engagement?: { contextOnly?: boolean };
+						images?: unknown;
+					};
+					sent.push({
+						messageId: payload.messageId,
+						contextOnly: payload.engagement?.contextOnly === true,
+						images: payload.images,
+					});
+					return { engaged: false, turnId: null };
+				}
+				return {};
+			},
+		},
+		cursorPath,
+	);
+	try {
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		const state = await loadRecoveryCursors(cursorPath);
+		expect(state.gatewayDbIdentity).toBe("test-db");
+		expect(state.acknowledged[recent]).toMatchObject({ seq: 1, declined: true, contextRepair: true });
+		expect(state.acknowledged[recent]?.legacyUnresolved).toBeUndefined();
+		expect(sent).toEqual([{ messageId: recent, contextOnly: true, images: undefined }]);
+		// Non-image context repair uses only the gateway receipt, not the bounded image fences.
+		expect(JSON.parse(await readFile(join(directory, "image-outbox.json"), "utf8"))).toEqual([]);
+	} finally {
+		cleanupTimers();
+	}
+});
+
+test("accepted evidence outranks overlapping legacy context evidence for a base ACK", async () => {
+	const directory = join(home, "ack-only-legacy-context-accepted-precedence");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const cleanupTimers = trackTimers();
+	const recent = snowflakeFromTimestamp(Date.now() - 60_000);
+	const sent: string[] = [];
+	await mkdir(directory, { recursive: true });
+	await writeFile(join(directory, "image-outbox.json"), "[]");
+	await saveRecoveryCursors(cursorPath, {
+		...cursorState({}),
+		acknowledged: { [recent]: { seq: 1 } },
+		gatewayDbIdentity: undefined,
+	});
+	const gateway = wiredGateway(
+		fakeChannel([]),
+		{
+			negotiatedCapabilities: ["gateway.adapterRecovery.inboundEvidence"],
+			request: async (verb: string, params: unknown) => {
+				if (verb === "gateway.adapterRecovery") {
+					const ids = (params as { messageIds: string[] }).messageIds;
+					return {
+						recorded: true,
+						acceptedMessageIds: ids.filter((id) => id === recent),
+						declinedMessageIds: [],
+						legacyContextMessageIds: ids.filter((id) => id === recent),
+					};
+				}
+				if (verb === "chat.send") sent.push((params as { messageId: string }).messageId);
+				return { engaged: true, turnId: "turn" };
+			},
+		},
+		cursorPath,
+	);
+	try {
+		await gateway.recoverMissedMessages();
+		await gateway.cursorsFlushed;
+		const state = await loadRecoveryCursors(cursorPath);
+		expect(state.acknowledged[recent]).toMatchObject({ seq: 1 });
+		expect(state.acknowledged[recent]?.declined).toBeUndefined();
+		expect(state.acknowledged[recent]?.contextRepair).toBeUndefined();
+		expect(sent).toEqual([]);
+	} finally {
+		cleanupTimers();
+	}
+});
+
 test("legacy ACK-only ids stay unresolved when the gateway lacks evidence capability", async () => {
 	const directory = join(home, "ack-only-legacy-no-capability");
 	const cursorPath = join(directory, "recovery-cursor.json");

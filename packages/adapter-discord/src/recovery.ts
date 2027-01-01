@@ -90,7 +90,10 @@ export interface RecoveryAcknowledgedEntry {
 	readonly originKey?: string;
 	/** The gateway explicitly declined this id; recovery must preserve that disposition. */
 	readonly declined?: boolean;
-	/** The declined id was preserved through a gateway database restore and its context row must be rebuilt. */
+	/**
+	 * The declined id must rebuild its context row: it survived a gateway database
+	 * restore, or a base-era ACK was classified from pre-receipt legacy context evidence.
+	 */
 	readonly contextRepair?: boolean;
 	/**
 	 * Accepted image source identity captured with the acknowledgement. Only a

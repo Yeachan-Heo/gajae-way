@@ -3607,6 +3607,51 @@ export class ReconnectingGateway {
 	}
 
 	/**
+	 * Rebuild a declined context row for a non-image message through context-only
+	 * ingestion. The gateway receipt written atomically with that row is its durable
+	 * never-turn fence, so no bounded image-outbox fence is needed.
+	 */
+	private async repairDeclinedMessageContext(
+		message: DiscordInboundMessage,
+		origin: OriginRef,
+		engagement: EngagementContext,
+	): Promise<RecoveryDelivery> {
+		const recorded = await this.recordDeclinedImageContext(message, origin, engagement);
+		if (recorded === "recorded") {
+			this.forgetAttempts(message.id);
+			this.#acceptThreadRoot(message.id);
+			this.#joinedThreadHistory.delete(message.id);
+			return "acked";
+		}
+		if (recorded === "accepted") {
+			this.markAccepted(message.id, origin);
+			await this.cursorsFlushed;
+			this.forgetAttempts(message.id);
+			this.#acceptThreadRoot(message.id);
+			this.#joinedThreadHistory.delete(message.id);
+			return "skip";
+		}
+		const ledger = this.#cursors?.attempts[message.id];
+		const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+		if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+			const current = this.#cursors;
+			const acknowledged = current?.acknowledged[message.id];
+			if (current && acknowledged?.declined === true && acknowledged.contextRepair === true) {
+				const { contextRepair: _repair, ...declined } = acknowledged;
+				console.error(
+					`Discord declined context repair refused message=${message.id} channel=${origin.conversationId}: ${ledger?.summary ?? "terminal rejection"}; keeping the declined fence without retrying.`,
+				);
+				this.persist({ ...current, acknowledged: { ...current.acknowledged, [message.id]: declined } });
+			}
+			this.forgetAttempts(message.id);
+			this.#acceptThreadRoot(message.id);
+			this.#joinedThreadHistory.delete(message.id);
+			return "skip";
+		}
+		return "unavailable";
+	}
+
+	/**
 	 * A context-only send discovered the id was already accepted in the gateway.
 	 * Replace any pending declined fence with accepted restore evidence so a later
 	 * database restore replays this image instead of keeping it context-only forever.
@@ -6210,8 +6255,12 @@ export class ReconnectingGateway {
 			return "skip";
 		}
 		if (engagement && savedAck?.declined === true) {
-			if (!pendingImage && selectNativeImageAttachments(message).length > 0)
-				return await this.finishDeclinedImage(undefined, message, origin, engagement, RESOLVED_TURN, false);
+			if (!pendingImage) {
+				if (selectNativeImageAttachments(message).length > 0)
+					return await this.finishDeclinedImage(undefined, message, origin, engagement, RESOLVED_TURN, false);
+				if (savedAck.contextRepair === true)
+					return await this.repairDeclinedMessageContext(message, origin, engagement);
+			}
 			if (
 				pendingImage &&
 				pendingImage.completed !== true &&
@@ -7007,10 +7056,11 @@ export class ReconnectingGateway {
 				// Legacy ACK-only ids never recorded whether the gateway accepted a turn
 				// or only context. Reconcile them with durable inbound evidence in the
 				// current gateway database. Accepted rows and swept markers resolve to an
-				// accepted acknowledgement; decline receipts and local declined fences
-				// resolve to context-only. Absent evidence stays explicitly unresolved
-				// instead of fabricating a decline, so it is neither replayed as a turn nor
-				// completed as context-only until later recovery finds evidence.
+				// accepted acknowledgement; decline receipts, pre-receipt context-only rows,
+				// and local declined fences resolve to context-repair-only. Absent evidence
+				// stays explicitly unresolved instead of fabricating a decline, so it is
+				// neither replayed as a turn nor completed as context-only until later
+				// recovery finds evidence.
 				latest = this.#cursors ?? state;
 				const legacySnapshotAcknowledged = latest.acknowledged;
 				const evidenceEntries = Object.fromEntries(
@@ -7063,6 +7113,14 @@ export class ReconnectingGateway {
 							// stale ACK so recovery replays the accepted image instead of holding it
 							// as unresolved or resolving it to context-only.
 							return [];
+						}
+						if (legacyEvidence?.legacyContext.has(id)) {
+							// Accepted/swept evidence was excluded above, so a pre-receipt context row
+							// shows the base gateway handled this id as context-only. Persist that as a
+							// context-repair fence so a later restore can rebuild the row without ever
+							// promoting it into an engaged turn.
+							const { legacyUnresolved: _unresolved, ...declined } = entry;
+							return [[id, { ...declined, declined: true, contextRepair: true }] as const];
 						}
 						if (!legacy && entry.legacyUnresolved !== true) {
 							// The restored database may lack an accepted row (or its payload), so
@@ -7246,20 +7304,36 @@ export class ReconnectingGateway {
 	private async legacyAcknowledgementEvidence(
 		client: GajaewayClient,
 		acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>,
-	): Promise<{ readonly accepted: ReadonlySet<string>; readonly declined: ReadonlySet<string> } | undefined> {
+	): Promise<
+		| {
+				readonly accepted: ReadonlySet<string>;
+				readonly declined: ReadonlySet<string>;
+				readonly legacyContext: ReadonlySet<string>;
+		  }
+		| undefined
+	> {
 		const candidates = Object.entries(acknowledged).flatMap(([id]) => (!isPlatformMessageId(id) ? [] : [id]));
-		if (candidates.length === 0) return { accepted: new Set<string>(), declined: new Set<string>() };
+		if (candidates.length === 0)
+			return { accepted: new Set<string>(), declined: new Set<string>(), legacyContext: new Set<string>() };
 		const capabilities = (client as { readonly negotiatedCapabilities?: readonly string[] }).negotiatedCapabilities;
 		if (!capabilities?.includes(LEGACY_ACK_EVIDENCE_CAPABILITY)) return undefined;
 		const accepted = new Set<string>();
 		const declined = new Set<string>();
+		const legacyContext = new Set<string>();
 		for (let offset = 0; offset < candidates.length; offset += ADAPTER_RECOVERY_EVIDENCE_MAX_IDS) {
 			const batch = candidates.slice(offset, offset + ADAPTER_RECOVERY_EVIDENCE_MAX_IDS);
-			let result: { readonly acceptedMessageIds?: unknown; readonly declinedMessageIds?: unknown } | undefined;
+			let result:
+				| {
+						readonly acceptedMessageIds?: unknown;
+						readonly declinedMessageIds?: unknown;
+						readonly legacyContextMessageIds?: unknown;
+				  }
+				| undefined;
 			try {
 				result = await client.request<{
 					readonly acceptedMessageIds?: unknown;
 					readonly declinedMessageIds?: unknown;
+					readonly legacyContextMessageIds?: unknown;
 				}>("gateway.adapterRecovery", {
 					platform: "discord",
 					complete: false,
@@ -7273,7 +7347,8 @@ export class ReconnectingGateway {
 			}
 			if (
 				!Array.isArray(result?.acceptedMessageIds) ||
-				(result?.declinedMessageIds !== undefined && !Array.isArray(result?.declinedMessageIds))
+				(result?.declinedMessageIds !== undefined && !Array.isArray(result.declinedMessageIds)) ||
+				(result?.legacyContextMessageIds !== undefined && !Array.isArray(result.legacyContextMessageIds))
 			) {
 				const error = new Error("Discord legacy acknowledgement evidence query returned an invalid result");
 				console.error(`${error.message}; holding rewind for retry.`);
@@ -7288,8 +7363,13 @@ export class ReconnectingGateway {
 				// Accepted inbound or swept identity outranks an overlapping decline receipt.
 				declined.add(id);
 			}
+			for (const id of result.legacyContextMessageIds ?? []) {
+				if (typeof id !== "string" || !batchIds.has(id) || accepted.has(id) || declined.has(id)) continue;
+				// Legacy context-only evidence must not supersede accepted/swept identity.
+				legacyContext.add(id);
+			}
 		}
-		return { accepted, declined };
+		return { accepted, declined, legacyContext };
 	}
 
 	/**
@@ -7344,7 +7424,13 @@ export class ReconnectingGateway {
 			),
 		);
 		if (Object.keys(relevant).length === 0) return;
-		let evidence: { readonly accepted: ReadonlySet<string>; readonly declined: ReadonlySet<string> } | undefined;
+		let evidence:
+			| {
+					readonly accepted: ReadonlySet<string>;
+					readonly declined: ReadonlySet<string>;
+					readonly legacyContext: ReadonlySet<string>;
+			  }
+			| undefined;
 		try {
 			evidence = await this.legacyAcknowledgementEvidence(client, relevant);
 		} catch {
@@ -7382,7 +7468,7 @@ export class ReconnectingGateway {
 				// stale ack: retain the replay intent so recovery re-sends the image.
 				delete acknowledged[id];
 				changed = true;
-			} else if (local?.declined.has(id)) {
+			} else if (local?.declined.has(id) || evidence?.legacyContext.has(id)) {
 				const { legacyUnresolved: _unresolved, ...resolved } = entry;
 				acknowledged[id] = { ...resolved, declined: true, contextRepair: true };
 				changed = true;

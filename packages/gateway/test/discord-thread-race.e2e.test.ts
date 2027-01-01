@@ -2957,6 +2957,7 @@ test("gateway.adapterRecovery pages pending legacy roots within one frame and re
 		readonly recorded: true;
 		readonly acceptedMessageIds?: readonly string[];
 		readonly declinedMessageIds?: readonly string[];
+		readonly legacyContextMessageIds?: readonly string[];
 		readonly pendingThreadRoots?: unknown;
 		readonly nextCursor?: unknown;
 	};
@@ -2964,6 +2965,7 @@ test("gateway.adapterRecovery pages pending legacy roots within one frame and re
 		recorded: true,
 		acceptedMessageIds: rootIds.slice(0, 500),
 		declinedMessageIds: [],
+		legacyContextMessageIds: [],
 	});
 	expect(evidence.pendingThreadRoots).toBeUndefined();
 	expect(evidence.nextCursor).toBeUndefined();

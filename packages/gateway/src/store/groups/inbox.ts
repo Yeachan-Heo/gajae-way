@@ -428,13 +428,19 @@ export class InboxGroup {
 	 * Durable legacy-acknowledgement evidence for candidate ids in this database:
 	 * accepted inbound rows or completion identity markers left when a completed
 	 * platform row was swept are accepted evidence; declined receipts are reported
-	 * separately. Context-only rows and ids with no evidence belong to neither set.
+	 * separately. Pre-receipt context rows are positive context-only evidence too,
+	 * but accepted identity outranks them and an explicit decline receipt is reported
+	 * instead so the three sets stay disjoint. Ids with no evidence belong to none.
 	 */
 	inboundEvidence(
 		platform: string,
 		messageIds: readonly string[],
-	): { readonly acceptedMessageIds: string[]; readonly declinedMessageIds: string[] } {
-		if (messageIds.length === 0) return { acceptedMessageIds: [], declinedMessageIds: [] };
+	): {
+		readonly acceptedMessageIds: string[];
+		readonly declinedMessageIds: string[];
+		readonly legacyContextMessageIds: string[];
+	} {
+		if (messageIds.length === 0) return { acceptedMessageIds: [], declinedMessageIds: [], legacyContextMessageIds: [] };
 		const placeholders = messageIds.map(() => "?").join(", ");
 		const rows = this.#db
 			.prepare(
@@ -442,8 +448,19 @@ export class InboxGroup {
 			)
 			.all(...messageIds, `${platform}/%`) as Array<{ message_id: string }>;
 		const accepted = new Set(rows.map((row) => row.message_id));
+		const legacyFloor = Number(this.#core.metaGet(LEGACY_CONTEXT_FLOOR_KEY) ?? 0);
+		const legacyContext = new Set<string>();
+		if (Number.isFinite(legacyFloor) && legacyFloor > 0) {
+			const contextRows = this.#db
+				.prepare(
+					`SELECT DISTINCT message_id FROM conversation_context WHERE message_id IN (${placeholders}) AND origin_key LIKE ? AND context_row_id <= ?`,
+				)
+				.all(...messageIds, `${platform}/%`, legacyFloor) as Array<{ message_id: string }>;
+			for (const row of contextRows) legacyContext.add(row.message_id);
+		}
 		const acceptedMessageIds: string[] = [];
 		const declinedMessageIds: string[] = [];
+		const legacyContextMessageIds: string[] = [];
 		for (const messageId of messageIds) {
 			const swept =
 				platform === "discord"
@@ -457,9 +474,13 @@ export class InboxGroup {
 				acceptedMessageIds.push(messageId);
 				continue;
 			}
-			if (this.chatDeclinedReceipt(platform, messageId) !== undefined) declinedMessageIds.push(messageId);
+			if (this.chatDeclinedReceipt(platform, messageId) !== undefined) {
+				declinedMessageIds.push(messageId);
+				continue;
+			}
+			if (legacyContext.has(messageId)) legacyContextMessageIds.push(messageId);
 		}
-		return { acceptedMessageIds, declinedMessageIds };
+		return { acceptedMessageIds, declinedMessageIds, legacyContextMessageIds };
 	}
 
 	/** One inbound row by global message id, including the claim fences a retry must respect. */

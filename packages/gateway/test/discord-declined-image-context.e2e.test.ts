@@ -369,6 +369,62 @@ test("accepted inbound evidence excludes context-only and declined ids", async (
 		expect(database.inbox.inboundEvidence("discord", candidates)).toEqual({
 			acceptedMessageIds: ["accepted-record", "conflict-record", "swept-record"],
 			declinedMessageIds: ["declined-record"],
+			legacyContextMessageIds: [],
+		});
+	} finally {
+		database.close();
+	}
+});
+
+test("legacy context-only evidence respects accepted and declined precedence and the floor", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-legacy-context-evidence-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	const originRefJson = JSON.stringify({ platform: "discord", kind: "channel", conversationId: "chan-1" });
+	try {
+		database.transaction((tx) => {
+			database.inbox.enqueue(tx, {
+				messageId: "accepted-overlap",
+				originKey: ORIGIN_KEY,
+				originRefJson,
+				body: "accepted then context",
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: "accepted-overlap",
+				originKey: ORIGIN_KEY,
+				body: "accepted then context",
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: "context-only-legacy",
+				originKey: ORIGIN_KEY,
+				body: "base context only",
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: "declined-legacy",
+				originKey: ORIGIN_KEY,
+				body: "declined with receipt and context",
+			});
+		});
+		database.inbox.markLegacyContextFloor();
+		database.transaction((tx) => {
+			database.inbox.contextRecord(tx, {
+				messageId: "context-after-floor",
+				originKey: ORIGIN_KEY,
+				body: "current receipt era context",
+			});
+		});
+		database.inbox.recordChatDeclinedReceipt("discord", "declined-legacy", ORIGIN_KEY);
+		expect(
+			database.inbox.inboundEvidence("discord", [
+				"accepted-overlap",
+				"context-only-legacy",
+				"declined-legacy",
+				"context-after-floor",
+				"missing-record",
+			]),
+		).toEqual({
+			acceptedMessageIds: ["accepted-overlap"],
+			declinedMessageIds: ["declined-legacy"],
+			legacyContextMessageIds: ["context-only-legacy"],
 		});
 	} finally {
 		database.close();
@@ -455,6 +511,7 @@ test("base-era accepted image identity outranks a post-upgrade decline policy", 
 	expect(database.inbox.inboundEvidence("discord", [messageId])).toEqual({
 		acceptedMessageIds: [messageId],
 		declinedMessageIds: [],
+		legacyContextMessageIds: [],
 	});
 });
 

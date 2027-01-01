@@ -2481,10 +2481,12 @@ async function handleRequest(
 			let nextCursor: string | undefined;
 			let acceptedMessageIds: readonly string[] | undefined;
 			let declinedMessageIds: readonly string[] | undefined;
+			let legacyContextMessageIds: readonly string[] | undefined;
 			if (params.messageIds !== undefined) {
 				const evidence = options.database.inbox.inboundEvidence(params.platform, params.messageIds);
 				acceptedMessageIds = evidence.acceptedMessageIds;
 				declinedMessageIds = evidence.declinedMessageIds;
+				legacyContextMessageIds = evidence.legacyContextMessageIds;
 			} else if (params.platform === "discord" && connection.adapterThreadRootReconciliation && !params.complete) {
 				const remaining = runtime.personaSessions.pendingLegacyDiscordRoots(params.cursor);
 				const page: PendingLegacyThreadRoot[] = [];
@@ -2510,6 +2512,7 @@ async function handleRequest(
 				...(nextCursor !== undefined ? { nextCursor } : {}),
 				...(acceptedMessageIds !== undefined ? { acceptedMessageIds } : {}),
 				...(declinedMessageIds !== undefined ? { declinedMessageIds } : {}),
+				...(legacyContextMessageIds !== undefined ? { legacyContextMessageIds } : {}),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;

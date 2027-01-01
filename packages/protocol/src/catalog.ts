@@ -72,11 +72,12 @@ export interface AdapterOwnersResult {
  * roots; pass the previous result's `nextCursor` back as `cursor` until
  * `nextCursor` is absent. A failed or replaced query page is not completion.
  *
- * An adapter may also query durable accepted-inbound evidence for a bounded
- * batch of legacy platform message ids (`messageIds`) when reconciling a
- * cursor written before accepted/context-only dispositions were recorded.
- * Only ids with an accepted inbound row or completion identity marker in this
- * gateway database are returned in `acceptedMessageIds`.
+ * An adapter may also query durable legacy-acknowledgement evidence for a bounded
+ * batch of platform message ids (`messageIds`) when reconciling a cursor written
+ * before accepted/context-only dispositions were recorded. Ids with an accepted
+ * inbound row or completion identity marker are returned in `acceptedMessageIds`;
+ * pre-receipt context-only rows are reported in `legacyContextMessageIds` after
+ * accepted and declined evidence.
  */
 export interface AdapterRecoveryParams {
 	readonly platform: string;
@@ -87,10 +88,11 @@ export interface AdapterRecoveryParams {
 	 */
 	readonly cursor?: string;
 	/**
-	 * Candidate legacy acknowledgement ids to classify against durable accepted-inbound
-	 * evidence. At most ADAPTER_RECOVERY_EVIDENCE_MAX_IDS; read-only query mode, so it
-	 * requires `complete: false` and cannot be combined with `cursor`. No pending-root
-	 * page or completion hold is returned/released for this mode.
+	 * Candidate legacy acknowledgement ids to classify against durable accepted,
+	 * declined, and pre-receipt context evidence in precedence order. At most
+	 * ADAPTER_RECOVERY_EVIDENCE_MAX_IDS; read-only query mode, so it requires
+	 * `complete: false` and cannot be combined with `cursor`. No pending-root page
+	 * or completion hold is returned/released for this mode.
 	 */
 	readonly messageIds?: readonly string[];
 }
@@ -127,6 +129,13 @@ export interface AdapterRecoveryResult {
 	 * when `messageIds` was queried.
 	 */
 	readonly declinedMessageIds?: readonly string[];
+	/**
+	 * Subset of `messageIds` with a pre-decline-receipt context row in this gateway
+	 * database and no durable accepted/swept or declined evidence (accepted identity
+	 * outranks legacy context, and an explicit decline receipt is reported instead,
+	 * so the evidence sets stay disjoint). Present only when `messageIds` was queried.
+	 */
+	readonly legacyContextMessageIds?: readonly string[];
 }
 
 /**

@@ -40,7 +40,7 @@ export const CAPABILITIES = [
 	"work.retire.preserve",
 	/** chat.send reconciles an existing Discord thread root across its parent-channel and thread origins, preserving joined-thread history. */
 	"chat.thread-root-reconcile",
-	/** gateway.adapterRecovery classifies candidate legacy acknowledgement ids against durable accepted-inbound evidence. */
+	/** gateway.adapterRecovery classifies candidate legacy acknowledgement ids against durable accepted, declined, and legacy context evidence. */
 	"gateway.adapterRecovery.inboundEvidence",
 ] as const;
 

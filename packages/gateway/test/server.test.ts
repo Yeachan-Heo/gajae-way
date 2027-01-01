@@ -2135,10 +2135,15 @@ test("session-scoped connections cannot read cross-origin inbound disposition me
 		const adapterEvidence = await request(adapterClient, "gateway.adapterRecovery", {
 			platform: "discord",
 			complete: false,
-			messageIds: [otherAccepted, otherDeclined],
+			messageIds: [otherAccepted, otherDeclined, otherLegacy],
 		});
 		expect(adapterEvidence).toMatchObject({
-			result: { recorded: true, acceptedMessageIds: [otherAccepted], declinedMessageIds: [otherDeclined] },
+			result: {
+				recorded: true,
+				acceptedMessageIds: [otherAccepted],
+				declinedMessageIds: [otherDeclined],
+				legacyContextMessageIds: [otherLegacy],
+			},
 		});
 		const adapterPreflight = await request(adapterClient, "chat.preflight", {
 			origin: otherOrigin,
@@ -2275,6 +2280,7 @@ test("chat.send cannot persist a declined receipt for an origin outside the conn
 		expect(f.database.inbox.inboundEvidence("discord", [crossMessage])).toEqual({
 			acceptedMessageIds: [],
 			declinedMessageIds: [],
+			legacyContextMessageIds: [],
 		});
 		// A declined image writes the same receipt without contextOnly.
 		const crossImage = await request(sessionClient, "chat.send", {
@@ -2346,6 +2352,7 @@ test("tokenless untyped callers cannot persist non-loopback decline receipts", a
 	expect(f.database.inbox.inboundEvidence("discord", [contextOnlyMessage])).toEqual({
 		acceptedMessageIds: [],
 		declinedMessageIds: [],
+		legacyContextMessageIds: [],
 	});
 	const imageMessage = "100000000000000032";
 	const image = await makePromptImage();
@@ -2362,6 +2369,7 @@ test("tokenless untyped callers cannot persist non-loopback decline receipts", a
 	expect(f.database.inbox.inboundEvidence("discord", [imageMessage])).toEqual({
 		acceptedMessageIds: [],
 		declinedMessageIds: [],
+		legacyContextMessageIds: [],
 	});
 });
 
