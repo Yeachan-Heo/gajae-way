@@ -29,6 +29,15 @@ function text(body: Body, key: string): string {
 	return value.trim();
 }
 
+function gajaeName(value: string): string {
+	try {
+		assertGajaeName(value);
+	} catch (error) {
+		throw new BadRequest((error as Error).message);
+	}
+	return value;
+}
+
 function oneOf<T extends string>(allowed: readonly T[], body: Body, key: string): T {
 	const value = text(body, key);
 	if (!(allowed as readonly string[]).includes(value)) throw new BadRequest(`unknown ${key}: ${value}`);
@@ -91,9 +100,8 @@ export function startFleetServer(options: FleetServerOptions) {
 	}
 
 	async function issue(place: string, fleet: Fleet, body: Body): Promise<object> {
-		const name = text(body, "name");
+		const name = gajaeName(text(body, "name"));
 		const engine = oneOf(ENGINES, body, "engine");
-		assertGajaeName(name);
 		const key = `${place}/${name}`;
 		if (issuing.has(key) && issuing.get(key)?.error === undefined) throw new BadRequest(`${name} is being issued`);
 		issuing.set(key, {});
@@ -113,7 +121,7 @@ export function startFleetServer(options: FleetServerOptions) {
 		body: Body,
 		signal: AbortSignal,
 	): Promise<object> {
-		assertGajaeName(name);
+		gajaeName(name);
 		const key = `${place}/${name}`;
 		switch (action) {
 			case "inspect":

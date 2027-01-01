@@ -97,7 +97,7 @@ test("vault secrets go to the gajae on stdin and never back to the UI", async ()
 
 test("bad input is a 400, not a command", async () => {
 	const { call, execs } = start();
-	expect((await call("gajaes/local", { name: "../x", engine: "codex" })).status).toBe(500);
+	expect((await call("gajaes/local", { name: "../x", engine: "codex" })).status).toBe(400);
 	expect((await call("gajaes/local", { name: "red", engine: "gpt" })).status).toBe(400);
 	expect((await call("gajaes/local/red/copy-login", { engine: "codex" })).body.error).toContain("not signed in");
 	expect((await call("discord-invite", { appId: "1&scope=x" })).status).toBe(400);
