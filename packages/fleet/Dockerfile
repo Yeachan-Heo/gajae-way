@@ -18,4 +18,6 @@ COPY entrypoint.sh /usr/local/bin/gajae-entrypoint
 
 USER 1001
 ENV HOME=/data/home PATH=/opt/gajae/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# For agy; services.sh explains it. Set here so that kubectl exec sees it as well.
+ENV SSH_CONNECTION="127.0.0.1 1 127.0.0.1 22"
 ENTRYPOINT ["tini", "--", "sh", "/usr/local/bin/gajae-entrypoint"]
