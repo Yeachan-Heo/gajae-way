@@ -6369,7 +6369,7 @@ export class ReconnectingGateway {
 		// unreadable journal, which cannot prove ordering — keeps this conversation's cursor
 		// behind the message. This pass never awaits settlement: unrelated conversations
 		// keep recovering and the image's own replay/retry path resolves the predecessor.
-		const predecessors = await this.unresolvedImagePredecessors(message.id, channelId, origin.conversationId, false);
+		const predecessors = await this.unresolvedImagePredecessors(message.id, channelId, origin.conversationId);
 		if (predecessors === undefined) {
 			console.error(
 				`Discord recovery could not read the image outbox for channel=${channelId}; holding message=${message.id} instead of dispatching without ordering evidence.`,

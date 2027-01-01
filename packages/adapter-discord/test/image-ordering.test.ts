@@ -8824,6 +8824,110 @@ test("a retry stays behind a cross-source durable image targeting this thread, t
 	}
 });
 
+test("recovered thread text waits for a restored declined parent image's context repair", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-restored-thread-text-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const parentId = "channel-restored-declined-parent";
+	const threadId = "thread-restored-declined-text";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 150_000);
+	const watermark = snowflakeFromTimestamp(now - 100_000);
+	const textId = snowflakeFromTimestamp(now - 60_000);
+	const origin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: threadId,
+		parentId,
+		threadVisibility: "public",
+	};
+	const imageSource = {
+		id: imageId,
+		content: "from the parent channel",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: parentId, isDMBased: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const threadText = {
+		id: textId,
+		content: "what about the picture?",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: threadId, parentId, type: 11, isDMBased: () => false, isThread: () => true },
+		attachments: [],
+	};
+	let parentReadable = false;
+	const sent: Array<{ messageId: string; contextOnly: boolean }> = [];
+	const channelById: Record<string, unknown> = {
+		[parentId]: {
+			messages: {
+				fetch: async (query: unknown) => {
+					if (!parentReadable) throw new Error("Discord API temporarily unavailable");
+					if (singleFetchId(query) !== undefined) return imageSource;
+					const after = historyAfter(query);
+					return !after || BigInt(after) < BigInt(imageId) ? [imageSource] : [];
+				},
+			},
+		},
+		[threadId]: {
+			messages: {
+				fetch: async (query: unknown) => {
+					const after = historyAfter(query);
+					return !after || BigInt(after) < BigInt(textId) ? [threadText] : [];
+				},
+			},
+		},
+	};
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [parentId]: watermark, [threadId]: watermark },
+			knownDms: { [threadId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await writeFile(
+			join(home, "image-outbox.json"),
+			JSON.stringify([
+				{
+					messageId: imageId,
+					channelId: parentId,
+					completed: true,
+					completedAt: now - 140_000,
+					declined: true,
+					origin,
+				},
+			]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async (id) => channelById[id],
+			[],
+			{ [parentId]: { engagement: "open" } },
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "new-db" } };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const { messageId, engagement } = params as { messageId: string; engagement?: { contextOnly?: boolean } };
+				const contextOnly = engagement?.contextOnly === true;
+				sent.push({ messageId, contextOnly });
+				return contextOnly ? { engaged: false, turnId: null } : { engaged: true, turnId: `turn-${messageId}` };
+			},
+		);
+		await bounded(adapter.recoverMissedMessages());
+		// The repair source is unreadable, so the newer thread text must not open a turn yet.
+		expect(sent).toEqual([]);
+		parentReadable = true;
+		await bounded(adapter.recoverMissedMessages());
+		await bounded(adapter.recoverMissedMessages());
+		expect(sent).toEqual([
+			{ messageId: imageId, contextOnly: true },
+			{ messageId: textId, contextOnly: false },
+		]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("recovered thread text cannot overtake an older parent-channel image targeting that thread", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-recovered-thread-text-"));
 	const cleanupTimers = trackTimers();
