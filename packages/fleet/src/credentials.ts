@@ -19,7 +19,7 @@ interface EngineLogin {
 }
 
 /** A custom API counts as well: it needs no login. */
-const GJC_STATUS = `test -s "$HOME/.gajaeway/secrets/custom-api-key" || bun -e 'import { Database } from "bun:sqlite"; const db = new Database(process.env.HOME + "/.gajaeway/broker/agent/agent.db", { readonly: true }); process.exit(db.query("SELECT 1 FROM auth_credentials WHERE disabled_cause IS NULL").get() ? 0 : 1)'`;
+const GJC_STATUS = `test -s "$HOME/.gajaeway/secrets/custom-api-key" || GJC_CODING_AGENT_DIR="$HOME/.gajaeway/broker/agent" "$HOME/.gajaeway/gjc/current/bin/gjc" accounts list --json | jq -e 'any(.accounts[]; .source != "env" and (.disabled | not))'`;
 
 const LOGINS: Readonly<Record<CopyEngine, EngineLogin>> = {
 	claude: { file: ".claude/.credentials.json", status: "claude auth status | jq -e .loggedIn" },
