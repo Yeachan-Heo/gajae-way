@@ -157,6 +157,12 @@ interface StatefulSet {
 			readonly metadata?: { readonly labels?: Readonly<Record<string, string>> };
 			readonly spec?: PodSpec;
 		};
+		readonly volumeClaimTemplates?: readonly {
+			readonly metadata?: {
+				readonly name?: string;
+				readonly labels?: Readonly<Record<string, string>>;
+			};
+		}[];
 	};
 	readonly status?: { readonly readyReplicas?: number };
 }
@@ -219,8 +225,12 @@ function expectedUid(name: string, identity: string): string {
 /** Names a create whose server-assigned uid is still unknown. */
 const ATTEMPT_IDENTITY = "attempt:";
 
-function claimNameOf(name: string): string {
-	return `${CLAIM}-${PREFIX}${name}-0`;
+function claimTemplateNameOf(attempt: string): string {
+	return `${CLAIM}-${attempt}`;
+}
+
+function claimNameOf(name: string, attempt: string): string {
+	return `${claimTemplateNameOf(attempt)}-${PREFIX}${name}-0`;
 }
 
 const CONTAINER_KEYS = new Set([
@@ -267,7 +277,11 @@ const POD_SECURITY_KEYS = new Set([
 	"seccompProfile",
 ]);
 
-function validContainer(container: ContainerSpec | undefined, image: string | undefined): boolean {
+function validContainer(
+	container: ContainerSpec | undefined,
+	image: string | undefined,
+	claimTemplate: string,
+): boolean {
 	if (container?.name !== CONTAINER || container.image !== image) return false;
 	if (Object.keys(container).some((key) => !CONTAINER_KEYS.has(key))) return false;
 	if (
@@ -303,7 +317,7 @@ function validContainer(container: ContainerSpec | undefined, image: string | un
 		capabilities.drop[0] === "ALL" &&
 		(capabilities.add?.length ?? 0) === 0 &&
 		mounts?.length === 1 &&
-		mounts[0]?.name === CLAIM &&
+		mounts[0]?.name === claimTemplate &&
 		mounts[0]?.mountPath === "/data"
 	);
 }
@@ -322,15 +336,15 @@ function validSecurity(security: SecurityContext | undefined): boolean {
 	return true;
 }
 
-function validVolumes(volumes: readonly VolumeSpec[] | undefined, name: string): boolean {
+function validVolumes(volumes: readonly VolumeSpec[] | undefined, name: string, attempt: string): boolean {
 	if (volumes === undefined || volumes.length === 0) return true;
 	if (volumes.length !== 1) return false;
 	const volume = volumes[0];
-	if (volume?.name !== CLAIM) return false;
+	if (volume?.name !== claimTemplateNameOf(attempt)) return false;
 	const keys = Object.keys(volume);
 	return (
 		keys.every((key) => key === "name" || key === "persistentVolumeClaim") &&
-		volume.persistentVolumeClaim?.claimName === claimNameOf(name)
+		volume.persistentVolumeClaim?.claimName === claimNameOf(name, attempt)
 	);
 }
 
@@ -339,6 +353,7 @@ function validPodSpec(
 	name: string,
 	image: string | undefined,
 	requireVolumesHome: boolean,
+	attempt: string,
 ): boolean {
 	if (
 		spec?.automountServiceAccountToken !== false ||
@@ -354,10 +369,10 @@ function validPodSpec(
 		(spec.ephemeralContainers?.length ?? 0) > 0 ||
 		!validSecurity(spec.securityContext) ||
 		(spec.containers?.length ?? 0) !== 1 ||
-		!validContainer(spec.containers?.[0], image)
+		!validContainer(spec.containers?.[0], image, claimTemplateNameOf(attempt))
 	)
 		return false;
-	if (!validVolumes(spec.volumes, name)) return false;
+	if (!validVolumes(spec.volumes, name, attempt)) return false;
 	if (requireVolumesHome && (spec.volumes?.length ?? 0) !== 1) return false;
 	return true;
 }
@@ -379,7 +394,8 @@ export class KubeRuntime implements GajaeRuntime {
 		for (const set of parseJson<{ items?: StatefulSet[] }>(output)?.items ?? []) {
 			const name = this.#nameOf(set);
 			if (name === undefined) continue;
-			const record = await this.ownership.get(name);
+			let record = await this.ownership.get(name);
+			if (record && record.uid === undefined) record = await this.#settleProvisional(name, set, record);
 			if (!record || record.uid === undefined || !this.#matches(set, name, record)) continue;
 			gajaes.push({
 				name,
@@ -391,6 +407,7 @@ export class KubeRuntime implements GajaeRuntime {
 	}
 
 	async create(name: string, size: GajaeSize): Promise<string> {
+		await this.#reconcileProvisionalByName(name);
 		const attempt = randomUUID();
 		const manifest = this.manifest(name, size, attempt);
 		// Remember the attempt and image before the API server can accept the object,
@@ -504,8 +521,10 @@ export class KubeRuntime implements GajaeRuntime {
 		}
 		const expected = identity === undefined ? undefined : expectedUid(name, identity);
 		const set = await this.#getStatefulSet(name);
-		const record = await this.ownership.get(name);
+		let record = await this.ownership.get(name);
+		if (record && record.uid === undefined && set) record = await this.#settleProvisional(name, set, record);
 		let verified: OwnedGajae;
+		let setUid: string | undefined;
 		if (set) {
 			const valid = this.#validSet(set, name) && set.metadata.uid !== undefined;
 			const attempt = set.metadata.labels[ATTEMPT_LABEL];
@@ -522,10 +541,12 @@ export class KubeRuntime implements GajaeRuntime {
 					...(record?.image === undefined ? {} : { image: record.image }),
 					...(record?.claimUid === undefined ? {} : { claimUid: record.claimUid }),
 				};
+				setUid = expected;
 			} else {
 				if (!valid || !record || record.uid === undefined || !this.#matches(set, name, record))
 					throw new Error(`${name} is not owned by this fleet`);
 				verified = record;
+				setUid = record.uid;
 			}
 		} else {
 			if (expected !== undefined) {
@@ -537,26 +558,24 @@ export class KubeRuntime implements GajaeRuntime {
 				verified = record;
 			} else return;
 		}
-		const claim = await this.#readClaim(name);
+		const claim = await this.#readClaim(name, verified.attempt);
 		if (claim && !this.#claimMatches(claim, name, verified, false)) {
-			if (expected !== undefined && set !== undefined) {
+			if (expected !== undefined && setUid !== undefined) {
 				// The StatefulSet is proven to be ours, but its volume is not: remove
 				// only the owned StatefulSet and leave the unproven claim untouched.
-				await mustRun(this.run, this.#kubectl("delete", `statefulset/${PREFIX}${name}`, "--ignore-not-found"));
+				await this.#deleteStatefulSet(name, setUid);
 				await this.#forgetVerified(name, verified);
 				return;
 			}
 			throw new Error(`${name}'s volume is not owned by this fleet`);
 		}
-		await mustRun(
-			this.run,
-			this.#kubectl(
-				"delete",
-				`statefulset/${PREFIX}${name}`,
-				`persistentvolumeclaim/${claimNameOf(name)}`,
-				"--ignore-not-found",
-			),
-		);
+		let claimUid: string | undefined;
+		if (claim !== undefined) {
+			claimUid = claim.metadata.uid;
+			if (claimUid === undefined) throw new Error(`${name}'s volume identity could not be verified`);
+		}
+		if (setUid !== undefined) await this.#deleteStatefulSet(name, setUid);
+		if (claimUid !== undefined) await this.#deleteClaim(name, verified.attempt, claimUid);
 		await this.#forgetVerified(name, verified);
 	}
 
@@ -577,6 +596,7 @@ export class KubeRuntime implements GajaeRuntime {
 			[INSTANCE_LABEL]: name,
 			[ATTEMPT_LABEL]: attempt,
 		};
+		const claimTemplate = claimTemplateNameOf(attempt);
 		return {
 			apiVersion: "apps/v1",
 			kind: "StatefulSet",
@@ -610,14 +630,14 @@ export class KubeRuntime implements GajaeRuntime {
 									limits: { cpu: String(size.cpus), memory: `${size.memoryGiB}Gi` },
 								},
 								// The whole home persists: gateway state and the CLIs' own logins.
-								volumeMounts: [{ name: CLAIM, mountPath: "/data" }],
+								volumeMounts: [{ name: claimTemplate, mountPath: "/data" }],
 							},
 						],
 					},
 				},
 				volumeClaimTemplates: [
 					{
-						metadata: { name: CLAIM, labels },
+						metadata: { name: claimTemplate, labels },
 						spec: {
 							accessModes: ["ReadWriteOnce"],
 							...(this.options.storageClass ? { storageClassName: this.options.storageClass } : {}),
@@ -636,7 +656,14 @@ export class KubeRuntime implements GajaeRuntime {
 		const uid = set.metadata.uid;
 		if (!this.#validSet(set, name) || set.metadata.labels[ATTEMPT_LABEL] !== attempt || uid === undefined)
 			throw new IdentityMismatchError(`${name} is not the issue that failed`);
-		await this.ownership.set(name, { attempt, uid, image: this.options.image });
+		let settled = false;
+		await this.ownership.update(name, (current) => {
+			if (current !== undefined && current.attempt !== attempt) return current;
+			if (current?.uid !== undefined && current.uid !== uid) return current;
+			settled = true;
+			return { attempt, uid, image: current?.image ?? this.options.image };
+		});
+		if (!settled) throw new IdentityMismatchError(`${name} is not the issue that failed`);
 		return `uid:${uid}`;
 	}
 
@@ -721,10 +748,41 @@ export class KubeRuntime implements GajaeRuntime {
 		assertGajaeName(name);
 		const set = await this.#getStatefulSet(name);
 		if (!set) throw new Error(`${name} does not exist`);
-		const record = await this.ownership.get(name);
+		let record = await this.ownership.get(name);
+		if (record && record.uid === undefined) record = await this.#settleProvisional(name, set, record);
 		if (!record || record.uid === undefined || !this.#matches(set, name, record))
 			throw new Error(`${name} is not owned by this fleet`);
 		return { set, record };
+	}
+
+	/** Settles a provisional record only when the live StatefulSet proves the same attempt. */
+	async #settleProvisional(name: string, set: StatefulSet, record: OwnedGajae): Promise<OwnedGajae | undefined> {
+		if (
+			!this.#validSet(set, name) ||
+			set.metadata.uid === undefined ||
+			set.metadata.labels[ATTEMPT_LABEL] !== record.attempt
+		)
+			return record;
+		const uid = set.metadata.uid;
+		const claim = await this.#readClaim(name, record.attempt);
+		const claimUid = claim && this.#claimMatches(claim, name, record, false) ? claim.metadata.uid : undefined;
+		await this.ownership.update(name, (current) => {
+			if (current?.attempt !== record.attempt || current.uid !== undefined) return current;
+			return {
+				attempt: record.attempt,
+				uid,
+				...(record.image === undefined ? {} : { image: record.image }),
+				...(claimUid === undefined ? {} : { claimUid }),
+			};
+		});
+		return await this.ownership.get(name);
+	}
+
+	async #reconcileProvisionalByName(name: string): Promise<void> {
+		const record = await this.ownership.get(name);
+		if (!record || record.uid !== undefined) return;
+		const set = await this.#getStatefulSet(name);
+		if (set) await this.#settleProvisional(name, set, record);
 	}
 
 	#nameOf(set: StatefulSet): string | undefined {
@@ -759,11 +817,18 @@ export class KubeRuntime implements GajaeRuntime {
 		const template = set.spec.template;
 		const labels = template?.metadata?.labels ?? {};
 		const image = record.image ?? this.options.image;
+		const claims = set.spec.volumeClaimTemplates;
+		const claimTemplate = claims?.length === 1 ? claims[0]?.metadata : undefined;
+		const claimLabels = claimTemplate?.labels ?? {};
 		if (
 			labels[MANAGED_KEY] !== MANAGED_VALUE ||
 			labels[INSTANCE_LABEL] !== set.metadata.labels[INSTANCE_LABEL] ||
 			labels[ATTEMPT_LABEL] !== record.attempt ||
-			!validPodSpec(template?.spec, set.metadata.labels[INSTANCE_LABEL] ?? "", image, false)
+			claimTemplate?.name !== claimTemplateNameOf(record.attempt) ||
+			claimLabels[MANAGED_KEY] !== MANAGED_VALUE ||
+			claimLabels[INSTANCE_LABEL] !== set.metadata.labels[INSTANCE_LABEL] ||
+			claimLabels[ATTEMPT_LABEL] !== record.attempt ||
+			!validPodSpec(template?.spec, set.metadata.labels[INSTANCE_LABEL] ?? "", image, false, record.attempt)
 		)
 			throw new Error("the gajae StatefulSet does not match the fleet template");
 	}
@@ -790,7 +855,7 @@ export class KubeRuntime implements GajaeRuntime {
 			labels[INSTANCE_LABEL] !== name ||
 			labels[ATTEMPT_LABEL] !== record.attempt ||
 			owner === undefined ||
-			!validPodSpec(pod.spec, name, image, true)
+			!validPodSpec(pod.spec, name, image, true, record.attempt)
 		)
 			throw new Error(`${name} is not running the pod this fleet created`);
 	}
@@ -807,8 +872,8 @@ export class KubeRuntime implements GajaeRuntime {
 		return set;
 	}
 
-	async #readClaim(name: string): Promise<PersistentVolumeClaim | undefined> {
-		const command = this.#kubectl("get", "persistentvolumeclaim", claimNameOf(name), "-o", "json");
+	async #readClaim(name: string, attempt: string): Promise<PersistentVolumeClaim | undefined> {
+		const command = this.#kubectl("get", "persistentvolumeclaim", claimNameOf(name, attempt), "-o", "json");
 		const result = await this.run(command);
 		if (result.exitCode !== 0) {
 			if (notFound(result)) return undefined;
@@ -824,7 +889,7 @@ export class KubeRuntime implements GajaeRuntime {
 		let lastError: Error | undefined;
 		for (let round = 0; round < RECONCILE_ATTEMPTS; round++) {
 			try {
-				claim = await this.#readClaim(name);
+				claim = await this.#readClaim(name, record.attempt);
 				lastError = undefined;
 			} catch (error) {
 				claim = undefined;
@@ -843,7 +908,7 @@ export class KubeRuntime implements GajaeRuntime {
 	}
 
 	async #requireOwnedClaim(name: string, record: OwnedGajae): Promise<void> {
-		const claim = await this.#readClaim(name);
+		const claim = await this.#readClaim(name, record.attempt);
 		if (!claim || !this.#claimMatches(claim, name, record))
 			throw new Error(`${name}'s volume is not owned by this fleet`);
 	}
@@ -851,12 +916,36 @@ export class KubeRuntime implements GajaeRuntime {
 	#claimMatches(claim: PersistentVolumeClaim, name: string, record: OwnedGajae, requireRecordedUid = true): boolean {
 		const labels = claim.metadata.labels ?? {};
 		return (
-			claim.metadata.name === claimNameOf(name) &&
+			claim.metadata.name === claimNameOf(name, record.attempt) &&
 			labels[MANAGED_KEY] === MANAGED_VALUE &&
 			labels[INSTANCE_LABEL] === name &&
 			labels[ATTEMPT_LABEL] === record.attempt &&
 			(record.claimUid !== undefined ? claim.metadata.uid === record.claimUid : !requireRecordedUid)
 		);
+	}
+
+	async #deleteStatefulSet(name: string, uid: string): Promise<void> {
+		const path = `/apis/apps/v1/namespaces/${encodeURIComponent(this.options.namespace)}/statefulsets/${PREFIX}${name}`;
+		await this.#deleteByUid(path, uid);
+	}
+
+	async #deleteClaim(name: string, attempt: string, uid: string): Promise<void> {
+		const claim = claimNameOf(name, attempt);
+		const path = `/api/v1/namespaces/${encodeURIComponent(this.options.namespace)}/persistentvolumeclaims/${encodeURIComponent(claim)}`;
+		await this.#deleteByUid(path, uid);
+	}
+
+	async #deleteByUid(path: string, uid: string): Promise<void> {
+		const command = this.#kubectl("delete", "--raw", path, "-f", "-");
+		const body = JSON.stringify({
+			apiVersion: "v1",
+			kind: "DeleteOptions",
+			propagationPolicy: "Background",
+			preconditions: { uid },
+		});
+		const result = await this.run(command, body);
+		if (result.exitCode === 0 || notFound(result)) return;
+		throw failure(command, result);
 	}
 
 	/** Waits until the pod accepts `exec`; pulling the image on a new node takes the longest. */

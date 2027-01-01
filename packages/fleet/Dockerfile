@@ -10,8 +10,11 @@ RUN apt-get update -o Acquire::Retries=5 -o APT::Update::Error-Mode=any \
 	&& apt-get install -y -o Acquire::Retries=5 --no-install-recommends sudo tini && rm -rf /var/lib/apt/lists/* \
 	&& useradd -u 1001 -d /data/home gajaeway
 COPY src/provision.sh /tmp/provision.sh
-RUN mkdir -p /opt/gajae && HOME=/opt/gajae GAJAEWAY_VERSION="$GAJAEWAY_VERSION" sh /tmp/provision.sh \
-	&& rm -rf /tmp/provision.sh /var/lib/apt/lists/* && chmod -R a+rX /opt/gajae
+COPY prebuilt /tmp/prebuilt
+RUN mkdir -p /opt/gajae \
+	&& if [ -x /tmp/prebuilt/gajaeway ]; then export GAJAEWAY_PREBUILT=/tmp/prebuilt; fi \
+	&& HOME=/opt/gajae GAJAEWAY_VERSION="$GAJAEWAY_VERSION" sh /tmp/provision.sh \
+	&& rm -rf /tmp/provision.sh /tmp/prebuilt /var/lib/apt/lists/* && chmod -R a+rX /opt/gajae
 # gjc needs a machine identity. It lives on the volume, so each gajae keeps its own.
 RUN ln -sf /data/home/.machine-id /etc/machine-id
 COPY entrypoint.sh /usr/local/bin/gajae-entrypoint

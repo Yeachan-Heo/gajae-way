@@ -198,7 +198,7 @@ async function addPlace(kind = "server") {
 	picker.querySelector("select").onchange = (event) => addPlace(event.target.value);
 	const fields = [picker];
 	if (kind === "server") fields.push(field("서버 주소", { name: "target", placeholder: "ubuntu@203.0.113.10" }),
-		el("p", { textContent: "리눅스 서버에 이 컴퓨터의 SSH 키로 접속해서 필요한 것을 모두 설치해요. 비밀번호 없이 sudo를 쓸 수 있는 계정이어야 해요." }));
+		el("p", { textContent: "리눅스 서버의 SSH 호스트 키를 먼저 터미널에서 ssh로 접속해 지문을 확인한 뒤 추가하세요. 이 컴퓨터의 SSH 키로 접속해서 필요한 것을 모두 설치해요. 비밀번호 없이 sudo를 쓸 수 있는 계정이어야 해요." }));
 	else {
 		const { contexts } = await api("contexts").catch(() => ({ contexts: [] }));
 		if (!contexts.length) return open("서버·클러스터 추가", picker, el("p", { textContent: "이 컴퓨터의 kubectl에 등록된 클러스터가 없어요. 클러스터 관리자에게 받은 kubeconfig를 먼저 등록하세요." }), button("닫기", close));

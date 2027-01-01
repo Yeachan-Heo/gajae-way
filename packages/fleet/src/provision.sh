@@ -27,7 +27,14 @@ retry-all-errors
 EOF
 export CURL_HOME="$WORK"
 
-curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
+if [ -n "${GAJAEWAY_PREBUILT:-}" ]; then
+	cp -p "$GAJAEWAY_PREBUILT"/gajaeway* "$HOME/.local/bin/"
+	if [ -f "$GAJAEWAY_PREBUILT/package.json" ]; then
+		cp -p "$GAJAEWAY_PREBUILT/package.json" "$HOME/.local/bin/"
+	fi
+else
+	curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install.sh | sh
+fi
 # `gajaeway services install` installs the pinned gjc through bun.
 curl -fsSL https://bun.sh/install | BUN_INSTALL="$HOME/.local" bash -s bun-v1.4.0
 curl -fsSL https://claude.ai/install.sh | bash

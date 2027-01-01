@@ -6,7 +6,7 @@ import { FileOwnership } from "./ownership";
 import { readJson, writeJson } from "./private-file";
 import { type CommandRunner, type GajaeRuntime, mustRun, runCommand } from "./runtime";
 import setupServerScript from "./setup-server.sh" with { type: "text" };
-import { assertSshTarget, serverKubectl, sshCommand } from "./ssh";
+import { assertSshTarget, hostKeyFailure, serverKubectl, sshCommand } from "./ssh";
 
 /** Published by the release workflow for every tag. */
 export const DEFAULT_IMAGE = `ghcr.io/yeachan-heo/gajae:${version}`;
@@ -56,8 +56,10 @@ async function preparePlace(spec: PlaceSpec, run: CommandRunner): Promise<void> 
 		try {
 			await mustRun(run, sshCommand(spec.target, ["sh", "-s", NAMESPACE]), setupServerScript);
 		} catch (error) {
-			const message = (error as Error).message;
-			if (!message.includes("Permission denied")) throw error;
+			const cause = error as Error;
+			const untrusted = hostKeyFailure(spec.target, cause);
+			if (untrusted) throw untrusted;
+			if (!cause.message.includes("Permission denied")) throw error;
 			throw new Error(`${spec.target} did not accept this computer's ssh key; run: ssh-copy-id ${spec.target}`);
 		}
 		return;

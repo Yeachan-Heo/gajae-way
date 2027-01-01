@@ -1,5 +1,19 @@
 import type { CommandRunner } from "../src/runtime";
 
+interface DeleteOptions {
+	readonly preconditions?: { readonly uid?: string };
+}
+
+function parseOptions(stdin?: string): DeleteOptions {
+	if (!stdin) return {};
+	try {
+		const value = JSON.parse(stdin) as unknown;
+		return value !== null && typeof value === "object" ? (value as DeleteOptions) : {};
+	} catch {
+		return {};
+	}
+}
+
 interface Manifest {
 	readonly metadata: { readonly name: string; readonly labels?: Readonly<Record<string, string>> };
 	readonly spec: {
@@ -11,7 +25,10 @@ interface Manifest {
 			};
 		};
 		readonly volumeClaimTemplates?: readonly {
-			readonly metadata: { readonly labels?: Readonly<Record<string, string>> };
+			readonly metadata: {
+				readonly name?: string;
+				readonly labels?: Readonly<Record<string, string>>;
+			};
 		}[];
 	};
 }
@@ -50,16 +67,7 @@ export class FakeKube {
 			if (this.failExec !== undefined) return { exitCode: 1, stdout: "", stderr: this.failExec };
 			return { exitCode: 0, stdout: "", stderr: "" };
 		}
-		if (verb === "delete") {
-			if (this.failDelete !== undefined) return { exitCode: 1, stdout: "", stderr: this.failDelete };
-			for (const target of args.slice(1)) {
-				if (target.startsWith("-")) continue;
-				const [kind, name] = target.split("/");
-				if (kind === "statefulset") this.sets.delete(name ?? "");
-				if (kind === "persistentvolumeclaim") this.claims.delete(name ?? "");
-			}
-			return { exitCode: 0, stdout: "", stderr: "" };
-		}
+		if (verb === "delete") return this.#delete(args, stdin);
 		if (verb === "scale") return { exitCode: 0, stdout: "", stderr: "" };
 		return { exitCode: 1, stdout: "", stderr: `unexpected kubectl ${args.join(" ")}` };
 	}
@@ -99,6 +107,48 @@ export class FakeKube {
 		return { exitCode: 1, stdout: "", stderr: `unexpected kubectl ${args.join(" ")}` };
 	}
 
+	#delete(args: readonly string[], stdin?: string) {
+		if (this.failDelete !== undefined) return { exitCode: 1, stdout: "", stderr: this.failDelete };
+		const rawIndex = args.indexOf("--raw");
+		if (rawIndex >= 0) {
+			const path = args[rawIndex + 1] ?? "";
+			const segments = path.split("/").filter(Boolean);
+			const resource = segments.at(-2);
+			const name = decodeURIComponent(segments.at(-1) ?? "");
+			const collection =
+				resource === "statefulsets" ? this.sets : resource === "persistentvolumeclaims" ? this.claims : undefined;
+			if (!collection) return { exitCode: 1, stdout: "", stderr: `unexpected raw delete ${path}` };
+			const object = collection.get(name);
+			if (!object) {
+				const kind = resource === "statefulsets" ? "statefulsets.apps" : "persistentvolumeclaims";
+				return { exitCode: 1, stdout: "", stderr: `Error from server (NotFound): ${kind} "${name}" not found` };
+			}
+			const options = parseOptions(stdin);
+			const actual = (object.metadata as { uid?: string }).uid;
+			const precondition = options.preconditions?.uid;
+			if (precondition !== undefined && precondition !== actual) {
+				return {
+					exitCode: 1,
+					stdout: "",
+					stderr: `Error from server (Conflict): Precondition failed: UID in precondition: ${precondition}, UID in object meta: ${actual}`,
+				};
+			}
+			collection.delete(name);
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({ apiVersion: "v1", kind: "Status", status: "Success" }),
+				stderr: "",
+			};
+		}
+		for (const target of args.slice(1)) {
+			if (target.startsWith("-")) continue;
+			const [kind, name] = target.split("/");
+			if (kind === "statefulset") this.sets.delete(name ?? "");
+			if (kind === "persistentvolumeclaim") this.claims.delete(name ?? "");
+		}
+		return { exitCode: 0, stdout: "", stderr: "" };
+	}
+
 	#create(_args: readonly string[], stdin?: string) {
 		const fail = this.failCreate;
 		let set: Record<string, unknown> | undefined;
@@ -123,6 +173,8 @@ export class FakeKube {
 		this.sets.set(name, set);
 		const labels = parsed.spec.template.metadata.labels ?? {};
 		const templateSpec = parsed.spec.template.spec;
+		const claimTemplate = parsed.spec.volumeClaimTemplates?.[0]?.metadata.name ?? "home";
+		const claimName = `${claimTemplate}-${name}-0`;
 		this.pods.set(`${name}-0`, {
 			metadata: {
 				name: `${name}-0`,
@@ -133,14 +185,16 @@ export class FakeKube {
 				automountServiceAccountToken: templateSpec.automountServiceAccountToken,
 				serviceAccountName: "default",
 				securityContext: templateSpec.securityContext,
-				volumes: [{ name: "home", persistentVolumeClaim: { claimName: `home-${name}-0` } }],
+				volumes: [{ name: claimTemplate, persistentVolumeClaim: { claimName } }],
 				containers: templateSpec.containers ?? [],
 			},
 		});
-		const claimLabels = parsed.spec.volumeClaimTemplates?.[0]?.metadata.labels ?? labels;
-		this.claims.set(`home-${name}-0`, {
-			metadata: { name: `home-${name}-0`, uid: claimUid, labels: claimLabels },
-		});
+		if (!this.claims.has(claimName)) {
+			const claimLabels = parsed.spec.volumeClaimTemplates?.[0]?.metadata.labels ?? labels;
+			this.claims.set(claimName, {
+				metadata: { name: claimName, uid: claimUid, labels: claimLabels },
+			});
+		}
 		return set;
 	}
 }

@@ -180,7 +180,7 @@ test("a pre-existing unowned volume blocks credentials and inspection", async ()
 	const fake = new FakeKube();
 	const runtime = kube(fake);
 	await runtime.create("red", SIZE);
-	const claim = fake.claims.get("home-gajae-red-0") as { metadata: { uid: string } };
+	const claim = [...fake.claims.values()][0] as { metadata: { uid: string } };
 	claim.metadata.uid = "attacker-volume";
 	await expect(runtime.exec("red", ["cat"], "s3cret")).rejects.toThrow("volume is not owned");
 	expect(fake.calls.some((call) => call[3] === "exec")).toBe(false);
@@ -196,7 +196,7 @@ test("delete removes a proven orphan volume when its statefulset is already gone
 	const identity = await runtime.create("red", SIZE);
 	fake.sets.delete("gajae-red");
 	fake.pods.delete("gajae-red-0");
-	const claim = fake.claims.get("home-gajae-red-0") as { metadata: { uid: string } };
+	const claim = [...fake.claims.values()][0] as { metadata: { uid: string } };
 	claim.metadata.uid = "replacement-volume";
 	await expect(runtime.delete("red", identity)).rejects.toThrow("volume is not owned");
 	expect(fake.claims.size).toBe(1);
@@ -209,7 +209,7 @@ test("cleanup of an owned statefulset with a mismatched volume leaves the volume
 	const fake = new FakeKube();
 	const runtime = kube(fake);
 	const identity = await runtime.create("red", SIZE);
-	const claim = fake.claims.get("home-gajae-red-0") as { metadata: { uid: string } };
+	const claim = [...fake.claims.values()][0] as { metadata: { uid: string } };
 	claim.metadata.uid = "old-volume";
 	await runtime.delete("red", identity);
 	expect(fake.sets.size).toBe(0);

@@ -51,6 +51,26 @@ test("a prepared server is saved and runs kubectl over ssh", async () => {
 	expect(await places.list()).toEqual([]);
 });
 
+test("ssh refuses unknown host keys and explains how to trust them first", async () => {
+	const command = sshCommand("ubuntu@vm", ["id"]);
+	expect(command).toContain("-oStrictHostKeyChecking=yes");
+	expect(command.join(" ")).not.toContain("accept-new");
+	const { places } = fixture(() => ({
+		exitCode: 255,
+		stderr:
+			"No ED25519 host key is known for vm and you have requested strict checking.\nHost key verification failed.",
+	}));
+	await places.add({ kind: "server", target: "ubuntu@vm" });
+	await Bun.sleep(20);
+	const [failed] = await places.list();
+	expect(failed?.state).toBe("failed");
+	expect(failed?.error).toContain("ssh ubuntu@vm");
+	expect(failed?.error).toContain("fingerprint");
+	expect(failed?.error).toContain("retry");
+	expect(failed?.error).not.toContain("ssh-copy-id");
+	await places.remove(failed?.id ?? "");
+});
+
 test("a server that refuses the key is not saved and says what to run", async () => {
 	const { places } = fixture(() => ({ exitCode: 255, stderr: "ubuntu@vm: Permission denied (publickey)." }));
 	await places.add({ kind: "server", target: "ubuntu@vm" });

@@ -19,9 +19,9 @@ export function sshCommand(target: string, command: readonly string[]): readonly
 	if (!destination) throw new Error("the server must look like user@host or user@host:port");
 	return [
 		"ssh",
-		// Nobody can answer a prompt here; a changed host key still fails.
+		// Nobody can answer a prompt here; an unknown or changed host key must already be trusted.
 		"-oBatchMode=yes",
-		"-oStrictHostKeyChecking=accept-new",
+		"-oStrictHostKeyChecking=yes",
 		"-oConnectTimeout=10",
 		"-oServerAliveInterval=15",
 		// The window polls, and a fresh handshake for every command would be slow.
@@ -32,6 +32,15 @@ export function sshCommand(target: string, command: readonly string[]): readonly
 		destination,
 		command.map(quote).join(" "),
 	];
+}
+
+/** Turns an OpenSSH host-key refusal into the out-of-band check the user has to do first. */
+export function hostKeyFailure(target: string, error: Error): Error | undefined {
+	if (!/host key verification failed|host key is known|remote host identification has changed/i.test(error.message))
+		return undefined;
+	return new Error(
+		`${target}: the ssh host key is not trusted; connect once with \`ssh ${target}\`, check the printed fingerprint, then retry`,
+	);
 }
 
 /** kubectl on a server prepared by setup-server.sh. */

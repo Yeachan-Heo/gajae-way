@@ -278,11 +278,13 @@ jobs:
           path: dist/Gajae-macos-arm64.zip
           if-no-files-found: error
 
-  # The image installs the released binaries, so it is built after the release exists.
+  # The image uses the workflow's own release binaries, so it can be published
+  # before the GitHub release exposes the app and binaries publicly.
   # Each architecture builds on its own runner; Bun does not run reliably under QEMU.
   build-image:
     name: build-image-${{ matrix.arch }}
-    needs: github-release
+    needs: build-binaries
+    if: github.ref_type == 'tag'
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -292,10 +294,20 @@ jobs:
         include:
           - os: ubuntu-24.04
             arch: amd64
+            platform: x64
           - os: ubuntu-24.04-arm
             arch: arm64
+            platform: arm64
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: gajaeway-linux-${{ matrix.platform }}
+          path: packages/fleet/prebuilt
+      - name: Unpack release binaries for the image context
+        run: |
+          tar -xzf packages/fleet/prebuilt/gajaeway-linux-${{ matrix.platform }}.tar.gz -C packages/fleet/prebuilt
+          rm packages/fleet/prebuilt/gajaeway-linux-${{ matrix.platform }}.tar.gz
       - name: Build and push
         env:
           TOKEN: ${{ github.token }}
@@ -309,6 +321,7 @@ jobs:
   publish-image:
     name: publish multi-arch image
     needs: build-image
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       packages: write
@@ -323,10 +336,10 @@ jobs:
 
   github-release:
     name: create GitHub release
-    needs: [publish-npm, build-binaries, build-app]
-    # A GitHub release needs a tag ref. Only the image jobs `need` this job, and they
-    # install the released binaries, so skipping all of them on a branch dispatch still
-    # lets the manual path publish and finish green.
+    needs: [publish-npm, build-binaries, build-app, publish-image]
+    # A GitHub release needs a tag ref. The image jobs are tag-gated too, so a branch
+    # dispatch skips the release and image together while the manual path still
+    # publishes npm, builds the binaries, and finishes green.
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
