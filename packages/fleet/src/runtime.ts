@@ -23,7 +23,10 @@ export type CommandRunner = (command: readonly string[], stdin?: string) => Prom
 /** One gajae is one isolated machine: a VM locally, a pod on Kubernetes. */
 export interface GajaeRuntime {
 	list(): Promise<readonly Gajae[]>;
-	/** Creates and starts the machine. */
+	/**
+	 * Creates and starts the machine. A rejection means this call left nothing it
+	 * made behind, or says so; a machine that already had the name is never touched.
+	 */
 	create(name: string, size: GajaeSize): Promise<void>;
 	start(name: string): Promise<void>;
 	stop(name: string): Promise<void>;
@@ -33,6 +36,21 @@ export interface GajaeRuntime {
 	exec(name: string, command: readonly string[], stdin?: string): Promise<CommandResult>;
 	/** The host command that `exec` runs, for callers that stream its output. Stdin is connected. */
 	hostCommand(name: string, command: readonly string[]): readonly string[];
+}
+
+/** Thrown when a failed issue left a machine behind because deleting it also failed. */
+export class LeftoverGajaeError extends Error {}
+
+/** Deletes a machine this process just made. The returned error also tells when that failed. */
+export async function discardFailed(runtime: GajaeRuntime, name: string, cause: Error): Promise<Error> {
+	try {
+		await runtime.delete(name);
+		return cause;
+	} catch (error) {
+		return new LeftoverGajaeError(
+			`${cause.message}\n${name} could not be removed and still exists: ${(error as Error).message}`,
+		);
+	}
 }
 
 /** Valid as both a Lima instance suffix and a Kubernetes object name. */

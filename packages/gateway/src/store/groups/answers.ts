@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import {
 	isChatPlatform,
-	isSilentOutput,
 	type OriginRef,
 	originKey,
 	ProtocolError,
 	type RequesterAnswer,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
+import { visibleReplyText } from "../../delivery/delivery";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 import { editedOriginalId } from "./inbox";
@@ -233,13 +233,12 @@ export class AnswersGroup {
 			originKey(validateOriginRef(payload.origin as Parameters<typeof validateOriginRef>[0])) !== delivery.origin_key
 		)
 			throw new ProtocolError("invalid_params", "answer delivery origin evidence is inconsistent");
-		const answerOriginKey = originKey(
-			answerDeliveryOrigin(validateOriginRef(payload.origin as OriginRef), payload.replyToMessageId),
-		);
+		const answerOrigin = answerDeliveryOrigin(validateOriginRef(payload.origin as OriginRef), payload.replyToMessageId);
+		const answerOriginKey = originKey(answerOrigin);
 		if (
 			typeof payload.text !== "string" ||
 			!payload.text.trim() ||
-			isSilentOutput(payload.text) ||
+			visibleReplyText(payload.text, answerOrigin.platform) === undefined ||
 			payload.reaction !== undefined
 		)
 			throw new ProtocolError("invalid_params", "answer delivery must contain a coordinator response");
@@ -304,6 +303,27 @@ export class AnswersGroup {
 			});
 		}
 		for (const oldDeliveryId of superseded) this.#outbox?.expireSuperseded(tx, oldDeliveryId);
+	}
+
+	/**
+	 * A replay-suppressed silent delivery never reached an adapter; detach it from
+	 * its open obligation so a corrected `work.answers.resolve --text` can link a
+	 * fresh delivery instead of failing against the expired one.
+	 */
+	releaseSilentDelivery(tx: WriteTx, deliveryId: string): void {
+		const rows = this.#db
+			.prepare("SELECT record_json FROM requester_answers WHERE delivery_id = ? AND state = 'open'")
+			.all(deliveryId) as Array<{ record_json: string }>;
+		for (const row of rows) {
+			const answer = decodeAnswer(row.record_json);
+			this.put(tx, {
+				...answer,
+				deliveryId: null,
+				deliveredAt: null,
+				blocker: "answer_unverified",
+				nextAction: "retrieve_result_or_blocker",
+			});
+		}
 	}
 
 	/** Receipt reconciliation never sends or requeues a delivery. Closure is persisted before retention can remove proof. */

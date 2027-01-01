@@ -1,6 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { containsSilenceToken, isSilenceToken, type PromptImage } from "@gajae-gateway/protocol";
+import {
+	containsSilenceToken,
+	isShutupToken,
+	isSilenceToken,
+	isSilentOutput,
+	markdownCodeRanges,
+	type PromptImage,
+	parseFileReply,
+	splitBreakParts,
+} from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -42,7 +51,6 @@ import {
 	type FailedTurnEvidence,
 	type FailedTurnEvidenceInput,
 	locateSavedTranscript,
-	readFailedTransportCause,
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
 import { gjcMaySupportSessionExitReceipts, isSessionGoneCode } from "./gjc-contract";
@@ -332,21 +340,65 @@ function isUnsupportedOperationFailure(error: unknown): boolean {
 
 /**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
- * `[REPLY:id]` markers stripped, and every part that is or carries a silence
- * token dropped whole.
+ * `[REPLY:id]` markers stripped, and every part that is or begins/ends with a
+ * silence marker dropped whole. A silence marker in one part never discards
+ * another part.
  */
 export function spokenParts(text: string): string[] {
-	return text
-		.split(/\n\s*\[BREAK\]\s*\n?/)
+	return splitBreakParts(text)
 		.map((part) => part.trim())
 		.filter((part) => part.length > 0 && !isSilenceToken(part) && !containsSilenceToken(part))
-		.map((part) => part.replace(/\[REPLY:[^\]\s]+\]/g, "").trim())
+		.map((part) => stripReplyTargets(part).trim())
 		.filter((part) => part.length > 0);
+}
+
+/** Remove [REPLY:<id>] routing tokens outside Markdown code; quoted examples stay intact. */
+function stripReplyTargets(text: string): string {
+	const code = markdownCodeRanges(text);
+	let out = "";
+	let cursor = 0;
+	for (const match of text.matchAll(/\[REPLY:[^\]\s]+\]/g)) {
+		if (code.some(([start, end]) => match.index >= start && match.index < end)) continue;
+		out += text.slice(cursor, match.index);
+		cursor = match.index + match[0].length;
+	}
+	return out + text.slice(cursor);
 }
 
 /** True when nothing in `text` would be posted. */
 export function isSilentReply(text: string): boolean {
 	return spokenParts(text).length === 0;
+}
+
+/**
+ * True when delivery would post something from `text`. A silent reply still
+ * carries a deliverable attachment when a `[BREAK]` part has a standalone
+ * `MEDIA:` directive: normal delivery drops the silent prose but preserves the
+ * file, so recovery and transcript selection must not discard the reply.
+ */
+export function isDeliverableReply(text: string): boolean {
+	if (!isSilentReply(text)) return true;
+	return splitBreakParts(text)
+		.map((part) => part.trim())
+		.some((part) => part.length > 0 && (parseFileReply(part)?.paths.length ?? 0) > 0);
+}
+
+/**
+ * `isDeliverableReply` for a speech-gated turn, where delivery drops the files of a
+ * silent part with its prose and sends a file-only part only beside other prose or
+ * when nothing was dropped. The gate model's own verdict is not known here.
+ */
+export function isSpeechGatedDeliverableReply(text: string): boolean {
+	let dropped = false;
+	let hasFiles = false;
+	for (const part of splitBreakParts(text).map((part) => part.trim())) {
+		if (part.length === 0) continue;
+		const body = stripReplyTargets(parseFileReply(part)?.body ?? part).trim();
+		if ([part, body].some((value) => isSilentOutput(value) || isShutupToken(value))) dropped = true;
+		else if (body.length > 0) return true;
+		else if (parseFileReply(part)) hasFiles = true;
+	}
+	return hasFiles && !dropped;
 }
 
 export interface SessionPort {
@@ -495,7 +547,9 @@ export interface SessionPort {
 	 * a silent row is returned only when no spoken row qualifies. The default
 	 * lower bound tolerates TURN_FLOOR_SKEW_MS of clock skew; callers attributing
 	 * a row to a specific turn from host-stamped bounds pass `strictLowerBound`
-	 * to exclude earlier-row answers stamped just before the floor.
+	 * to exclude earlier-row answers stamped just before the floor. Callers whose
+	 * downstream projection differs from ordinary delivery can pass `deliverable`
+	 * to decide which rows qualify as spoken.
 	 */
 	fetchAssistantSince?(input: {
 		sessionId: string;
@@ -505,6 +559,7 @@ export interface SessionPort {
 		relay?: TailHandle;
 		preferSpoken?: boolean;
 		strictLowerBound?: boolean;
+		deliverable?: (text: string) => boolean;
 	}): Promise<LastAssistantResult | undefined>;
 	attachTail(input: TailAttachInput): Promise<TailHandle>;
 	runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult>;
@@ -3052,13 +3107,20 @@ export class BrokerSessionPort implements SessionPort {
 		relay?: TailHandle;
 		preferSpoken?: boolean;
 		strictLowerBound?: boolean;
+		deliverable?: (text: string) => boolean;
 	}): Promise<LastAssistantResult | undefined> {
 		this.#assertOwned(input);
 		return await this.#overRelay(input, "transcript.list", async (sdk) => await this.#assistantSince(input, sdk));
 	}
 
 	async #assistantSince(
-		input: { notBeforeMs: number; notAfterMs?: number; preferSpoken?: boolean; strictLowerBound?: boolean },
+		input: {
+			notBeforeMs: number;
+			notAfterMs?: number;
+			preferSpoken?: boolean;
+			strictLowerBound?: boolean;
+			deliverable?: (text: string) => boolean;
+		},
 		sdk: SdkTransport,
 	): Promise<LastAssistantResult | undefined> {
 		let cursor: string | undefined;
@@ -3094,7 +3156,7 @@ export class BrokerSessionPort implements SessionPort {
 				if (input.notAfterMs !== undefined && at > input.notAfterMs) continue;
 				latest = row;
 				const text = rowText(row);
-				if (text.trim() && !isSilentReply(text)) latestSpoken = row;
+				if (text.trim() && (input.deliverable ?? isDeliverableReply)(text)) latestSpoken = row;
 			}
 			if (page.complete === true) {
 				const chosen = (input.preferSpoken ? latestSpoken : undefined) ?? latest;

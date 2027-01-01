@@ -1401,19 +1401,36 @@ export class InboxGroup {
 		);
 	}
 
-	/** Pending lane-report rows whose trigger or steer has not been sent and is not quarantined. */
-	pendingUnsubmittedLaneReportIds(): readonly string[] {
+	/** Pending lane-report rows with their persisted bodies for legacy replay revalidation. */
+	pendingUnsubmittedLaneReports(): readonly {
+		readonly messageId: string;
+		readonly body: string;
+		readonly receivedAt: string;
+	}[] {
 		return (
 			this.#db
 				.prepare(
-					`SELECT i.message_id FROM inbound_messages i
+					`SELECT i.message_id, i.body, i.received_at FROM inbound_messages i
 					WHERE i.source = 'lane_report' AND i.state = 'pending'
 						AND (i.turn_state IS NULL OR (i.turn_state = 'bound' AND i.send_attempted_at IS NULL))
 						AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
 					ORDER BY i.rowid`,
 				)
-				.all() as Array<{ message_id: string }>
-		).map((row) => row.message_id);
+				.all() as Array<{ message_id: string; body: string; received_at: string }>
+		).map((row) => ({ messageId: row.message_id, body: row.body, receivedAt: row.received_at }));
+	}
+
+	/** Refresh a pending lane-report trigger body after legacy silence reclassification. */
+	updatePendingLaneReportBody(tx: WriteTx, messageId: string, body: string): boolean {
+		if (Buffer.byteLength(body, "utf8") > 2048) return false;
+		if (this.cancelableLaneReportIds([messageId]).length === 0) return false;
+		return (
+			this.#db
+				.prepare(
+					"UPDATE inbound_messages SET body = ? WHERE message_id = ? AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))",
+				)
+				.run(tx, body, messageId).changes === 1
+		);
 	}
 
 	/**
@@ -1960,6 +1977,21 @@ export class InboxGroup {
 			});
 		}
 		return result;
+	}
+
+	/**
+	 * Remove a suppressed cross-post's context projection and any aliases that point
+	 * at it, so later prompt context selection and history cannot admit it.
+	 */
+	suppressPostContext(tx: WriteTx, originKey: string, deliveryId: string): number {
+		const messageId = `post/${deliveryId}`;
+		const removed = this.#db
+			.prepare("DELETE FROM conversation_context WHERE origin_key = ? AND message_id = ?")
+			.run(tx, originKey, messageId).changes;
+		this.#db
+			.prepare("DELETE FROM message_id_aliases WHERE origin_key = ? AND alias_target = ?")
+			.run(tx, originKey, messageId);
+		return removed;
 	}
 
 	contextConsume(tx: WriteTx, messageIds: readonly string[]): void {

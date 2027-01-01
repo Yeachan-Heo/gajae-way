@@ -26,7 +26,14 @@ mkdir -p "$DIR"
 
 # Staged beside the destination, so the final move is a rename on one filesystem.
 STAGE="$(mktemp -d "$DIR/.gajae-install-XXXXXX")"
-trap 'rm -rf "$STAGE"' EXIT
+cleanup() {
+	# An interrupted swap puts the previous app back before its copy is deleted.
+	if [ -e "$STAGE/previous.app" ] && [ ! -e "$DIR/Gajae.app" ]; then
+		mv "$STAGE/previous.app" "$DIR/Gajae.app" || { echo "the previous app is kept in $STAGE" >&2; return; }
+	fi
+	rm -rf "$STAGE"
+}
+trap cleanup EXIT
 trap 'exit 1' INT TERM
 
 echo "Downloading the gajae app..."

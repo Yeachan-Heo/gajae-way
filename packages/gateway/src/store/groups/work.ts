@@ -6,7 +6,9 @@ import {
 	type OriginRef,
 	originKey,
 	parseOriginKey,
+	splitBreakParts,
 	validateOriginRef,
+	WORK_REASON_CODES,
 } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
@@ -17,6 +19,7 @@ import {
 	retainedReportReason,
 } from "@gajae-gateway/subsession";
 import { buildDeliveryPayload } from "../../delivery/delivery";
+import { reclassifyLegacyWorkReportText, utf8Prefix } from "../../work-output";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { OpenWorkRows, OpenWorkScope } from "../open-work";
@@ -383,29 +386,6 @@ export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 	return runtime.sendPhase === "accepted" || runtime.output.proof !== null || runtime.output.knownSilence !== null;
 }
 
-const WORK_REASON_CODES = new Set([
-	"end_turn",
-	"prompt_deadline_exceeded",
-	"provider_transport",
-	"cancelled",
-	"max_tokens",
-	"max_turn_requests",
-	"refusal",
-	"stopped_incomplete",
-	"sdk_failed",
-	"send_rejected",
-	"send_undelivered",
-	"terminal_missing_receipt",
-	"terminal_uncertain",
-	"session_dead",
-	"session_disowned",
-	"host_lost",
-	"recovery_indeterminate",
-	"output_unavailable",
-	"operator_abandoned",
-	"held_wait_exceeded",
-]);
-
 export function workAssert(condition: unknown, assertion = "work attempt payload validation"): asserts condition {
 	if (!condition) throw new WorkAttemptStateError(undefined, assertion);
 }
@@ -646,6 +626,35 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	workAssert(Buffer.byteLength(JSON.stringify(value), "utf8") <= 16384);
 }
 
+/** Current per-part policy reclassifies a stale whole-text silent reply as available, dropping any clipped tail. */
+function reclassifiedVisibleOutput(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {
+	if (
+		current.output.disposition !== "silent" ||
+		current.output.knownSilence === null ||
+		next.output.knownSilence !== null
+	)
+		return false;
+	if (
+		current.output.excerpt === null ||
+		current.output.proof === null ||
+		next.output.proof === null ||
+		next.output.disposition !== "available" ||
+		next.output.excerpt === null ||
+		JSON.stringify(current.output.proof) !== JSON.stringify(next.output.proof)
+	)
+		return false;
+	const clipped = Buffer.byteLength(current.output.excerpt, "utf8") < current.output.proof.byteLength;
+	const rawParts = splitBreakParts(current.output.excerpt);
+	const trailingDelimiter = rawParts.length > 1 && (rawParts[rawParts.length - 1] ?? "").trim().length === 0;
+	const parts = rawParts.map((part) => part.trim()).filter((part) => part.length > 0);
+	const visibleParts = parts.filter(
+		(part, index) => (!clipped || index < parts.length - 1 || trailingDelimiter) && !isSilentOutput(part),
+	);
+	if (visibleParts.length === 0) return false;
+	const expectedExcerpt = clipped ? utf8Prefix(visibleParts.join("\n[BREAK]\n")) : current.output.excerpt;
+	return next.output.excerpt === expectedExcerpt;
+}
+
 function lateReceiptReconciled(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {
 	const before = current.terminal;
 	const after = next.terminal;
@@ -835,6 +844,135 @@ export class WorkGroup {
 				opRef,
 				error instanceof WorkAttemptStateError ? error.assertion : "runtime record parsing",
 			);
+		}
+	}
+
+	/** Distinguish an absent runtime from a corrupt record so replay can fail closed. */
+	workAttemptLookup(opRef: string): WorkAttemptRuntime | null | undefined {
+		try {
+			return this.workAttemptGet(opRef);
+		} catch {
+			return null;
+		}
+	}
+
+	#settledLookup(lookup: WorkAttemptRuntime | null | undefined): WorkAttemptRuntime | null {
+		if (!lookup || lookup.settledAt === null) return null;
+		return lookup;
+	}
+
+	#attemptAtOrBefore(runtimes: readonly WorkAttemptRuntime[], at?: string): WorkAttemptRuntime | undefined {
+		if (at === undefined) return runtimes.at(-1);
+		for (let index = runtimes.length - 1; index >= 0; index--) {
+			const runtime = runtimes[index];
+			if (runtime && runtime.settledAt !== null && runtime.settledAt <= at) return runtime;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Resolve a persisted report id to its settled attempt for legacy replay
+	 * reclassification. Undefined means absent, null means corrupt/inconsistent,
+	 * and a runtime means settled source output. Synthetic checks/completion/hold
+	 * reports map to the latest attempt settled at or before the report timestamp.
+	 */
+	workAttemptForReportId(reportId: string, jobId?: string, at?: string): WorkAttemptRuntime | null | undefined {
+		let corrupt = false;
+		let fallback: WorkAttemptRuntime | undefined;
+		if (jobId !== undefined) {
+			const json = this.laneJobJson(jobId);
+			if (json !== undefined) {
+				try {
+					const record = parseLaneJobRecord(json);
+					const settled: WorkAttemptRuntime[] = [];
+					for (const attempt of record.attempts) {
+						const lookup = this.workAttemptLookup(attempt.opRef);
+						const matched = workAttemptReportId(this.instanceId, jobId, attempt.opRef) === reportId;
+						if (matched) {
+							// A pending runtime is still the right source: its null proof keeps
+							// revalidation conservative for hidden silent prose.
+							return lookup ?? null;
+						}
+						if (!lookup) corrupt = true;
+						else if (lookup.settledAt !== null) settled.push(lookup);
+					}
+					if (corrupt) return null;
+					fallback = this.#attemptAtOrBefore(settled, at);
+				} catch {
+					corrupt = true;
+				}
+			}
+		}
+		const row = this.#db
+			.prepare(
+				"SELECT op_ref FROM work_attempt_runtime WHERE json_valid(record_json) AND json_extract(record_json, '$.reportId') = ? LIMIT 1",
+			)
+			.get(reportId) as { op_ref: string } | null;
+		if (row) return this.#settledLookup(this.workAttemptLookup(row.op_ref));
+		if (fallback) return fallback;
+		return corrupt ? null : undefined;
+	}
+
+	/**
+	 * Source attempt runtime for a lane report row. Undefined means the source job
+	 * exists but has no settled attempt yet, while null means the source records are
+	 * missing or corrupt and the report must fail closed.
+	 */
+	laneReportSourceRuntime(row: LaneReportRow): WorkAttemptRuntime | null | undefined {
+		const direct = this.workAttemptLookup(row.child_op_ref);
+		if (direct === null) return null;
+		if (direct) return direct;
+		// Synthetic checks/completion/hold report refs map to the latest attempt
+		// settled at or before the report row, not a later successor attempt.
+		const json = this.laneJobJson(laneJobDatabaseId(row.child_name));
+		if (json === undefined) return null;
+		try {
+			const settled: WorkAttemptRuntime[] = [];
+			for (const attempt of parseLaneJobRecord(json).attempts) {
+				const lookup = this.workAttemptLookup(attempt.opRef);
+				if (!lookup) return null;
+				if (lookup.settledAt !== null && lookup.settledAt <= row.created_at) settled.push(lookup);
+			}
+			return settled.at(-1);
+		} catch {
+			return null;
+		}
+	}
+
+	/** Resolve a work fallback delivery id to the settled attempt that produced it. */
+	workAttemptByDeliveryId(
+		deliveryId: string,
+		opRef: string,
+		reportText?: string,
+		at?: string,
+	): WorkAttemptRuntime | null | undefined {
+		const row = this.#db
+			.prepare("SELECT op_ref FROM work_attempt_runtime WHERE op_ref = ? AND delivery_id = ? LIMIT 1")
+			.get(opRef, deliveryId) as { op_ref: string } | null;
+		if (row) return this.#settledLookup(this.workAttemptLookup(row.op_ref));
+		if (reportText === undefined) return undefined;
+		const header = /^\[lane ([^\]\n]+)\] /.exec(reportText);
+		if (!header) return undefined;
+		const jobId = laneJobDatabaseId(header[1]!);
+		// Prove the delivery id is a deterministic work-fallback identity before
+		// treating the lane header as evidence; ordinary messages may start with
+		// `[lane <name>] ` too and must stay with the generic classifier.
+		if (workAttemptDeliveryId(this.instanceId, jobId, opRef) !== deliveryId) return undefined;
+		const json = this.laneJobJson(jobId);
+		if (json === undefined) return null;
+		try {
+			const record = parseLaneJobRecord(json);
+			const settled: WorkAttemptRuntime[] = [];
+			let corrupt = false;
+			for (const attempt of record.attempts) {
+				const lookup = this.workAttemptLookup(attempt.opRef);
+				if (!lookup) corrupt = true;
+				else if (lookup.settledAt !== null) settled.push(lookup);
+			}
+			if (corrupt) return null;
+			return this.#attemptAtOrBefore(settled, at) ?? null;
+		} catch {
+			return null;
 		}
 	}
 
@@ -1289,6 +1427,19 @@ export class WorkGroup {
 		}
 	}
 
+	#revalidatedLaneReportBody(row: LaneReportRow): string | undefined {
+		const runtime = this.laneReportSourceRuntime(row);
+		if (runtime === null) return undefined;
+		if (runtime === undefined)
+			return reclassifyLegacyWorkReportText(row.body, { disposition: "pending", excerpt: null, proof: null });
+		return reclassifyLegacyWorkReportText(
+			row.body,
+			runtime.output,
+			runtime.reportId === row.report_id,
+			runtime.terminal?.reasonCode,
+		);
+	}
+
 	#settleWakeReport(
 		tx: WriteTx,
 		runtime: WorkAttemptRuntime,
@@ -1310,6 +1461,7 @@ export class WorkGroup {
 		let clearClaim = false;
 		let childFallback: ChatMessagePayload | undefined;
 		let requeuedParent: string | undefined;
+		let body = row.body;
 		if (this.laneReportChildDisposed(row.child_name)) {
 			// A disposed source must never fall back to a public root or requeue.
 			state = "undeliverable";
@@ -1322,21 +1474,27 @@ export class WorkGroup {
 			clearClaim = true;
 			requeuedParent = row.parent_name;
 		} else if (row.root_json !== null) {
-			state = "fallback";
 			const root = laneReportRoot(row);
 			workAssert(root !== null);
-			const deliveryId = workAttemptDeliveryId(this.instanceId, laneJobDatabaseId(row.child_name), row.child_op_ref);
-			childFallback = buildDeliveryPayload(row.child_op_ref, root.origin, row.body, deliveryId);
-			workAssert(childFallback !== undefined);
+			const revalidated = this.#revalidatedLaneReportBody(row);
+			if (revalidated === undefined || Buffer.byteLength(revalidated, "utf8") > 2048) {
+				state = "undeliverable";
+			} else {
+				body = revalidated;
+				const deliveryId = workAttemptDeliveryId(this.instanceId, laneJobDatabaseId(row.child_name), row.child_op_ref);
+				childFallback = buildDeliveryPayload(row.child_op_ref, root.origin, body, deliveryId);
+				state = childFallback === undefined ? "undeliverable" : "fallback";
+			}
 		} else {
 			state = "undeliverable";
 		}
 		const changed = this.#db
 			.prepare(
-				"UPDATE lane_reports SET state = ?, claim_kind = ?, claim_ref = ?, claim_target_op_ref = ?, hold_reason = ?, consumed_op_ref = NULL, updated_at = ? WHERE report_id = ? AND state = ? AND claim_kind = 'wake' AND claim_ref = ? AND claim_seq = ?",
+				"UPDATE lane_reports SET body = ?, state = ?, claim_kind = ?, claim_ref = ?, claim_target_op_ref = ?, hold_reason = ?, consumed_op_ref = NULL, updated_at = ? WHERE report_id = ? AND state = ? AND claim_kind = 'wake' AND claim_ref = ? AND claim_seq = ?",
 			)
 			.run(
 				tx,
+				body,
 				state,
 				clearClaim ? null : row.claim_kind,
 				clearClaim ? null : row.claim_ref,
@@ -1410,7 +1568,8 @@ export class WorkGroup {
 		);
 		workAssert(
 			current.output.knownSilence === null ||
-				JSON.stringify(current.output.knownSilence) === JSON.stringify(next.output.knownSilence),
+				JSON.stringify(current.output.knownSilence) === JSON.stringify(next.output.knownSilence) ||
+				reclassifiedVisibleOutput(current, next),
 		);
 		workAssert(next.output.reads >= current.output.reads && next.output.reads <= current.output.reads + 1);
 		workAssert(next.output.reads === current.output.reads || next.terminal !== null);
@@ -2012,6 +2171,18 @@ export class WorkGroup {
 			)
 			.run(tx, new Date().toISOString(), reportId, current.claim_seq).changes;
 		return changed === 1;
+	}
+
+	/** Update a pending report body after legacy replay reclassification of the raw output. */
+	laneReportRevalidateBody(tx: WriteTx, reportId: string, body: string): LaneReportRow | undefined {
+		if (Buffer.byteLength(body, "utf8") > 2048) return undefined;
+		const current = this.#laneReportGetInside(reportId);
+		if (!current || ["consumed", "fallback", "undeliverable"].includes(current.state)) return undefined;
+		if (current.body === body) return current;
+		const changed = this.#db
+			.prepare("UPDATE lane_reports SET body = ?, updated_at = ? WHERE report_id = ? AND state = ? AND claim_seq = ?")
+			.run(tx, body, new Date().toISOString(), reportId, current.state, current.claim_seq).changes;
+		return changed === 1 ? this.#laneReportGetInside(reportId) : undefined;
 	}
 
 	laneReportUndeliverable(tx: WriteTx, reportId: string): boolean {

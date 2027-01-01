@@ -65,12 +65,13 @@ export class Vault {
 			if (entries.some((entry) => entry.kind === kind && entry.label === name))
 				throw new Error(`${kind} already has a credential labelled ${name}`);
 			const entry: VaultEntry = { id: randomUUID(), kind, label: name, createdAt: new Date().toISOString() };
-			await this.store.set({ service: SERVICE, name: entry.id, value: secret });
+			// Listed first: a crash in between leaves an entry that can be removed, whereas
+			// an unlisted secret could never be found again.
+			await writeJson(this.indexPath, [...entries, entry]);
 			try {
-				await writeJson(this.indexPath, [...entries, entry]);
+				await this.store.set({ service: SERVICE, name: entry.id, value: secret });
 			} catch (error) {
-				// An unindexed secret could never be found or removed again.
-				await this.store.delete({ service: SERVICE, name: entry.id });
+				await writeJson(this.indexPath, entries);
 				throw error;
 			}
 			return entry;

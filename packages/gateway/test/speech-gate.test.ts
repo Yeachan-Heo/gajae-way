@@ -6,7 +6,7 @@ import type { GatewayConfig } from "../src/config";
 import { draftScore, speechGateApplies } from "../src/engagement/speech-gate";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
-import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
+import { attachTestBrokerOwnership, ScriptedSessionPort, sessionPortFromResponder } from "./session-port.fake";
 
 const OWNER = "owner-1";
 const NARRATION = "기술 질문이라 채널에는 안 올리고, 오늘 기록만 남깁니다.";
@@ -102,7 +102,16 @@ test("a missing draft verdict reads as a response, never as narration", () => {
 	expect(draftScore([0.1, 0.2])).toBeCloseTo(0.15);
 });
 
-async function openChannel(reply: string): Promise<{ send(text: string, engagement: object): Promise<any[]> }> {
+async function openChannel(
+	reply: string,
+	platform: "discord" | "slack" = "discord",
+	scripted?: ScriptedSessionPort,
+): Promise<{
+	send(text: string, engagement: object): Promise<any[]>;
+	request(text: string, engagement: object): void;
+	waitUntil(predicate: () => boolean, message: string): Promise<void>;
+	frames: any[];
+}> {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-speech-gate-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -112,14 +121,18 @@ async function openChannel(reply: string): Promise<{ send(text: string, engageme
 		socketPath: join(directory, "gateway.sock"),
 		dbPath: join(directory, "gateway.db"),
 		logVerbosity: "info",
-		channels: { "chan-1": { engagement: "open" } },
+		channels: {
+			[platform === "discord" ? "chan-1" : `${platform}:chan-1`]: { engagement: "open" },
+		},
 		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "d-owner", peerId: OWNER } },
 	};
 	const database = await Store.open(config.dbPath);
-	const sessionPort = sessionPortFromResponder({
-		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
-		respond: async () => reply,
-	});
+	const sessionPort =
+		scripted ??
+		sessionPortFromResponder({
+			bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
+			respond: async () => reply,
+		});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
 	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 	const frames: any[] = [];
@@ -138,23 +151,36 @@ async function openChannel(reply: string): Promise<{ send(text: string, engageme
 	socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
 	for (let attempt = 0; attempt < 60 && frames.length < 1; attempt++) await Bun.sleep(5);
 	let sequence = 0;
+	const request = (text: string, engagement: object): void => {
+		const id = `c${++sequence}`;
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "chat.send",
+				params: {
+					origin: { platform, kind: "channel", conversationId: "chan-1" },
+					text,
+					messageId: `m${sequence}`,
+					engagement: { group: true, mentioned: false, ...engagement },
+				},
+			})}\n`,
+		);
+	};
+	const waitUntil = async (predicate: () => boolean, message: string): Promise<void> => {
+		for (let attempt = 0; attempt < 600; attempt++) {
+			if (predicate()) return;
+			await Bun.sleep(5);
+		}
+		expect(predicate(), message).toBe(true);
+	};
 	return {
+		frames,
+		request,
+		waitUntil,
 		async send(text, engagement) {
-			const id = `c${++sequence}`;
-			socket.write(
-				`${JSON.stringify({
-					v: "0.1",
-					type: "request",
-					id,
-					verb: "chat.send",
-					params: {
-						origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
-						text,
-						messageId: `m${sequence}`,
-						engagement: { group: true, mentioned: false, ...engagement },
-					},
-				})}\n`,
-			);
+			request(text, engagement);
 			for (let attempt = 0; attempt < 100; attempt++) await Bun.sleep(5);
 			return frames;
 		},
@@ -169,6 +195,117 @@ test("abstention narration on ambient traffic never reaches the channel, and the
 	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
 	expect(messages(frames)).toEqual([]);
 	expect(logs.some((line) => line.includes("speech-gate drop") && line.includes(NARRATION))).toBe(true);
+});
+
+test("a gated ambient turn drops MEDIA from a suppressed part after spoken parts are rejected", async () => {
+	const room = await openChannel(`${NARRATION}\n[BREAK]\n[SILENT] internal note\nMEDIA:/tmp/report.txt`);
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([]);
+});
+
+test("a gated ambient turn does not deliver a media-only suppressed part", async () => {
+	const room = await openChannel("[SILENT] internal note\nMEDIA:/tmp/report.txt");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([]);
+});
+
+test("a gated ambient turn drops a file-only part when its spoken parts were rejected", async () => {
+	for (const reply of [
+		`${NARRATION}\n[BREAK]\nMEDIA:/tmp/report.txt`,
+		"[SILENT] internal note\n[BREAK]\nMEDIA:/tmp/report.txt",
+	])
+		for (const platform of ["discord", "slack"] as const) {
+			const room = await openChannel(reply, platform);
+			const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+			expect(messages(frames)).toEqual([]);
+			await server?.stop();
+			server = undefined;
+		}
+});
+
+test("a gated file-only reply that dropped nothing is judged and delivered", async () => {
+	const room = await openChannel("MEDIA:/tmp/report.txt");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual(["MEDIA:/tmp/report.txt"]);
+	expect(drafts).toHaveLength(1);
+});
+
+test("a gated ambient turn drops ledger files from a rejected spoken part", async () => {
+	const room = await openChannel(`${NARRATION}\nMEDIA:/tmp/report.txt`, "slack");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([]);
+});
+
+test("a gated ambient turn drops ledger files from a suppressed part", async () => {
+	const room = await openChannel("[SILENT] internal note\nMEDIA:/tmp/report.txt", "slack");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([]);
+});
+
+test("a gated ambient turn keeps authorized prose but drops silent-part MEDIA", async () => {
+	const room = await openChannel(`${ANSWER}\n[BREAK]\n[SILENT] internal note\nMEDIA:/tmp/report.txt`);
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([ANSWER]);
+});
+
+test("a gated ambient turn keeps a file-only part beside authorized prose", async () => {
+	const room = await openChannel(`${ANSWER}\n[BREAK]\nMEDIA:/tmp/report.txt`);
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([ANSWER, "MEDIA:/tmp/report.txt"]);
+});
+
+test("a file from gated mid-work speech follows the verdicts of its own part and the final answer", async () => {
+	for (const [midWork, terminal, expected] of [
+		["그 에러 로그를 정리했습니다.\nMEDIA:/tmp/held.txt", ANSWER, [ANSWER, "MEDIA:/tmp/held.txt"]],
+		[`${NARRATION}\nMEDIA:/tmp/held.txt`, ANSWER, [ANSWER]],
+		["[SILENT] note\nMEDIA:/tmp/held.txt", ANSWER, [ANSWER]],
+		["그 에러 로그를 정리했습니다.\nMEDIA:/tmp/held.txt", NARRATION, []],
+		["그 에러 로그를 정리했습니다.\nMEDIA:/tmp/held.txt", "[SILENT]", []],
+	] as const) {
+		const port = new ScriptedSessionPort({ onBind: () => crypto.randomUUID() });
+		const room = await openChannel("", "discord", port);
+		room.request("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+		await room.waitUntil(() => port.sends.length > 0, "persona turn was not sent");
+		const send = port.sends[0]!;
+		const suppressedBefore = logs.filter((line) => line.startsWith("gateway mid-work speech suppressed ")).length;
+		port.emitAssistant(send.sessionId, midWork, "mid-work", send.opRef);
+		await room.waitUntil(
+			() => logs.filter((line) => line.startsWith("gateway mid-work speech suppressed ")).length > suppressedBefore,
+			"mid-work speech was not held",
+		);
+		expect(messages(room.frames)).toEqual([]);
+		port.complete(send.opRef, terminal);
+		// The terminal progress frame is written after every chat.message, so
+		// observing it proves the turn's frames have all reached the client.
+		await room.waitUntil(
+			() =>
+				room.frames.some(
+					(frame) => frame.type === "event" && frame.event === "chat.progress" && frame.payload?.final === true,
+				),
+			"turn did not finish",
+		);
+		expect(messages(room.frames)).toEqual([...expected]);
+		await server?.stop();
+		server = undefined;
+	}
+});
+
+test("a gated file named by both a silent and an authorized part is delivered", async () => {
+	const room = await openChannel(
+		`[SILENT] note\nMEDIA:/tmp/report.txt\n[BREAK]\n${ANSWER}\nMEDIA:/tmp/report.txt`,
+		"slack",
+	);
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	const sent = messages(frames);
+	expect(sent[0]).toBe(ANSWER);
+	// The path does not exist, so the upload attempt shows up as a notice.
+	expect(sent[1]).toContain("(file not sent: report.txt");
+});
+
+test("a gated ambient turn keeps authorized prose but drops a suppressed ledger file", async () => {
+	const room = await openChannel(`${ANSWER}\n[BREAK]\n[SILENT] internal note\nMEDIA:/tmp/report.txt`, "slack");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([ANSWER]);
 });
 
 test("a real reply on ambient traffic is judged and delivered", async () => {

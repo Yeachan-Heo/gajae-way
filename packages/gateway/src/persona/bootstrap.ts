@@ -295,33 +295,42 @@ async function readUtf8Bounded(target: string, limit: number, reportedSize: numb
 	}
 }
 
+interface DailyIndexedEntry {
+	readonly text: string;
+	readonly intentId?: string;
+}
+
 interface DailyIndexCacheEntry {
 	readonly mtimeMs: number;
 	readonly size: number;
-	readonly byOrigin: ReadonlyMap<string, string>;
+	readonly byOrigin: ReadonlyMap<string, readonly DailyIndexedEntry[]>;
 }
 
 const DAILY_INDEX_CACHE_LIMIT = 8;
 const dailyIndexCache = new Map<string, DailyIndexCacheEntry>();
 
-function indexDailyByOrigin(text: string): ReadonlyMap<string, string> {
-	const grouped = new Map<string, string[]>();
+function captureIntentId(entry: string): string | undefined {
+	const match = /^[ \t]*(?:[-*][ \t]+)?intent-id[ \t]*:[ \t]*([^\r\n]+?)[ \t]*$/m.exec(entry);
+	return match?.[1];
+}
+
+function indexDailyByOrigin(text: string): ReadonlyMap<string, readonly DailyIndexedEntry[]> {
+	const grouped = new Map<string, DailyIndexedEntry[]>();
 	for (const entry of text.split(/(?=^##\s+)/m)) {
 		const assoc = associatedOriginKeys(entry);
 		if (assoc.malformed || assoc.keys.size !== 1) continue;
 		const origin = assoc.keys.values().next().value as string;
 		const cleaned = safeText(entry.trim());
 		if (!cleaned) continue;
+		const intentId = captureIntentId(entry);
 		let bucket = grouped.get(origin);
 		if (!bucket) {
 			bucket = [];
 			grouped.set(origin, bucket);
 		}
-		bucket.push(cleaned);
+		bucket.push({ text: cleaned, ...(intentId === undefined ? {} : { intentId }) });
 	}
-	const result = new Map<string, string>();
-	for (const [origin, list] of grouped) result.set(origin, list.join("\n\n"));
-	return result;
+	return grouped;
 }
 
 async function readSection(
@@ -346,6 +355,7 @@ async function readDailySection(
 	allowed: readonly string[],
 	key: string,
 	excerptCap: number,
+	excludedIntentIds?: ReadonlySet<string>,
 ): Promise<SourceSection> {
 	const target = await confinedFile(root, relativePath, allowed);
 	const info = await stat(target);
@@ -361,7 +371,13 @@ async function readDailySection(
 			if (oldest !== undefined) dailyIndexCache.delete(oldest);
 		}
 	}
-	const full = (cached.byOrigin.get(key) ?? "").trim();
+	const entries = (cached.byOrigin.get(key) ?? []).filter(
+		(entry) => entry.intentId === undefined || excludedIntentIds?.has(entry.intentId) !== true,
+	);
+	const full = entries
+		.map((entry) => entry.text)
+		.join("\n\n")
+		.trim();
 	if (!full) throw new Error("no_safe_content");
 	const totalBytes = Buffer.byteLength(full, "utf8");
 	if (totalBytes <= excerptCap)
@@ -499,6 +515,8 @@ export async function buildSessionBootstrap(input: {
 	readonly engagement?: BootstrapEngagement;
 	readonly config: GatewayConfig;
 	readonly now?: Date;
+	/** Revoked captures whose corpus entries must not enter a prompt while their purge is pending. */
+	readonly excludedCaptureIntentIds?: ReadonlySet<string>;
 }): Promise<SessionBootstrap> {
 	const key = originKey(input.origin);
 	const marker = markerFor(key, input.epoch);
@@ -682,7 +700,17 @@ export async function buildSessionBootstrap(input: {
 		let dropped = false;
 		for (const path of datePaths(date, capture)) {
 			try {
-				candidates.push(await readDailySection(resolved.memory, path, label, resolved.allowed, key, excerptCap));
+				candidates.push(
+					await readDailySection(
+						resolved.memory,
+						path,
+						label,
+						resolved.allowed,
+						key,
+						excerptCap,
+						input.excludedCaptureIntentIds,
+					),
+				);
 				included = true;
 				break;
 			} catch (error) {

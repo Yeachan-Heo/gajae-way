@@ -5,6 +5,7 @@ import {
 	assertGajaeName,
 	type CommandResult,
 	type CommandRunner,
+	discardFailed,
 	type Gajae,
 	type GajaeRuntime,
 	type GajaeSize,
@@ -101,7 +102,11 @@ export class LimaRuntime implements GajaeRuntime {
 			this.baseInstance,
 			target,
 		]);
-		await this.start(name);
+		try {
+			await this.start(name);
+		} catch (error) {
+			throw await discardFailed(this, name, error as Error);
+		}
 	}
 
 	async start(name: string): Promise<void> {

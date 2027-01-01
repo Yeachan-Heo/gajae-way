@@ -4,7 +4,6 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
 	type ChatMessagePayload,
-	isSilentOutput,
 	isWorkRefusalCause,
 	type MonitorChannelTarget,
 	type MonitorPublication,
@@ -57,7 +56,7 @@ import {
 	transitionToAwaitingChecks,
 } from "@gajae-gateway/subsession";
 import { DEFAULT_WORK_HELD_WAIT_LIMIT_MS, type GjcModelSelection, type WorkCommonsConfig } from "../config";
-import { buildDeliveryPayload } from "../delivery/delivery";
+import { buildDeliveryPayload, visibleReplyText } from "../delivery/delivery";
 import { probeLaneGitHubAuth } from "../guard/gh-guard";
 import { withMainThreadOperation } from "../main-thread-activity";
 import { verifyOperatorToken } from "../operator-auth";
@@ -94,6 +93,7 @@ import {
 	workAttemptReportId,
 } from "../store/groups/work";
 import type { WriteTx } from "../store/tx";
+import { reclassifyLegacyWorkReportText, reclassifyWorkOutput, utf8Prefix, visibleWorkOutput } from "../work-output";
 import { type BrokerWaitOptions, isBrokerUnavailable, waitForBroker } from "./broker";
 import type { CompletionCheckClient } from "./completion-check";
 import { isEmbeddedModuleDir } from "./embedded-module";
@@ -225,6 +225,7 @@ const pendingOutput = () => ({
 	proof: null,
 	knownSilence: null,
 });
+
 function commonsSkip(reason: "script_missing" | "command_failed" | "timeout" | "invalid_json" | "no_pages"): void {
 	console.error(`work_commons_related_skipped reason=${reason}`);
 }
@@ -1141,10 +1142,9 @@ export class WorkLaneManager {
 				? undefined
 				: terminal.reasonCode
 			: "host_lost";
-		const pendingOutput = runtime.output.disposition === "pending";
-		const output = pendingOutput
-			? { ...runtime.output, disposition: "unavailable" as const, nextReadAt: null }
-			: runtime.output;
+		const rawOutput = reclassifyWorkOutput(runtime.output);
+		const pendingOutput = rawOutput.disposition === "pending";
+		const output = pendingOutput ? { ...rawOutput, disposition: "unavailable" as const, nextReadAt: null } : rawOutput;
 		const awaitingChecks = record.awaitingChecks;
 		const closed = closeAttempt({
 			record,
@@ -1187,7 +1187,7 @@ export class WorkLaneManager {
 		let admission: WorkAttemptAdmission | undefined;
 		if (runtime.wakeReportId !== null && !hasAcceptanceEvidence(runtime)) {
 			decision = "wake_unaccepted";
-		} else if (runtime.output.knownSilence !== null) {
+		} else if (output.knownSilence !== null) {
 			// A live parent destination keeps the internal report retryable. Once a
 			// persona parent is unbound or a nested parent is finished or unavailable,
 			// settle suppressed deterministically.
@@ -2838,7 +2838,9 @@ export class WorkLaneManager {
 					at: runtime.settledAt,
 					owner,
 					body: utf8Prefix(
-						runtime.output.excerpt ?? "Private report unavailable; reconcile original attempt evidence.",
+						visibleWorkOutput(
+							runtime.output.excerpt ?? "Private report unavailable; reconcile original attempt evidence.",
+						) ?? "Private report unavailable; reconcile original attempt evidence.",
 						2048,
 					),
 					reason: owner.kind === "lane" && !owner.rootOriginKey ? "unavailable_root" : "missing_parent",
@@ -5252,7 +5254,14 @@ export class WorkLaneManager {
 						observedAtMs: result.observedAtMs,
 						attribution: "operation_ref" as const,
 					};
-					const silent = isSilentOutput(result.text);
+					const visible = visibleWorkOutput(result.text);
+					const silent = visible === undefined;
+					const rawExcerpt = utf8Prefix(result.text);
+					// When the full result is longer than the excerpt budget, keep the
+					// full-result visible projection: a clipped raw prefix could cut a
+					// silent [BREAK] part before its closing marker and look speakable.
+					const excerpt = visible !== undefined && rawExcerpt !== result.text ? utf8Prefix(visible) : rawExcerpt;
+					if (silent) console.info(`work output suppressed opRef=${runtime.opRef} reason=silent`);
 					const terminal = runtime.terminal!;
 					// A proven original same-op body resolves receipt uncertainty, not
 					// execution by inference. Re-derive its actual terminal outcome.
@@ -5278,7 +5287,7 @@ export class WorkLaneManager {
 							...runtime.output,
 							disposition: silent ? "silent" : "available",
 							nextReadAt: null,
-							excerpt: utf8Prefix(result.text),
+							excerpt,
 							proof,
 							knownSilence: silent ? proof : null,
 						},
@@ -5441,11 +5450,20 @@ export class WorkLaneManager {
 				notBeforeMs,
 				preferSpoken: true,
 				strictLowerBound: true,
+				// Align transcript selection with this lane's visible-output projection:
+				// a leading-silent MEDIA row is dropped here, so keep looking for an
+				// earlier row whose projected output is actually deliverable.
+				deliverable: (text) => visibleWorkOutput(text) !== undefined,
 				...(observer.tail ? { relay: observer.tail } : {}),
 			});
 			const text = found?.text;
-			if (typeof text !== "string" || text.trim().length === 0 || isSilentOutput(text)) return undefined;
-			return text;
+			if (typeof text !== "string" || text.trim().length === 0) return undefined;
+			const visible = visibleWorkOutput(text);
+			if (visible === undefined) {
+				console.info(`work output suppressed opRef=${runtime.opRef} reason=silent source=transcript`);
+				return undefined;
+			}
+			return visible;
 		} catch (error) {
 			console.error(`work_output_transcript_read_error opRef=${runtime.opRef} reason=${failureReason(error)}`);
 			return undefined;
@@ -5533,6 +5551,7 @@ export class WorkLaneManager {
 			// Diagnostics may suspend while shutdown, generation recovery or a
 			// binding change revokes this observer without changing runtime.version.
 			if (!this.#writeCurrent(observer)) return;
+			output = reclassifyWorkOutput(output);
 			const endState = workAttemptEndState(reason);
 			let job = closeAttempt({
 				record: this.#job(name, true)!,
@@ -6440,6 +6459,22 @@ export class WorkLaneManager {
 					}
 				}
 				if (["consumed", "fallback", "undeliverable"].includes(row.state)) continue;
+				const revalidated = this.#revalidatedLaneReportBody(row);
+				if (revalidated === undefined) {
+					if (this.#reportMutation((tx) => this.#db.work.laneReportInvalidateUnsent(tx, row.report_id))) {
+						this.#logLaneReportTransition(row, row.state, "undeliverable", "silent_output");
+						continue;
+					}
+					// A held/claimed wake row with an existing attempt refuses unsent
+					// invalidation and must settle through its attempt below.
+				}
+				if (revalidated !== undefined && revalidated !== row.body) {
+					const updated = this.#reportMutation((tx) =>
+						this.#db.work.laneReportRevalidateBody(tx, row.report_id, revalidated),
+					);
+					if (!updated) continue;
+					row = updated;
+				}
 				const blockedReason = this.#laneReportBlockedReason(row);
 				if (blockedReason) {
 					const invalidated = this.#invalidateLaneReport(row, blockedReason);
@@ -6545,6 +6580,19 @@ export class WorkLaneManager {
 		return row.root_json === null ? null : (JSON.parse(row.root_json) as WorkReportRoot);
 	}
 
+	#revalidatedLaneReportBody(row: LaneReportRow): string | undefined {
+		const runtime = this.#db.work.laneReportSourceRuntime(row);
+		if (runtime === null) return undefined;
+		if (!runtime)
+			return reclassifyLegacyWorkReportText(row.body, { disposition: "pending", excerpt: null, proof: null });
+		return reclassifyLegacyWorkReportText(
+			row.body,
+			runtime.output,
+			runtime.reportId === row.report_id,
+			runtime.terminal?.reasonCode,
+		);
+	}
+
 	#laneReportText(row: LaneReportRow): string {
 		return `[Report from child work lane ${row.child_name}; not from a human. Integrate it into your task; your own final answer still goes to your parent.]\n\n${row.body}`;
 	}
@@ -6568,6 +6616,19 @@ export class WorkLaneManager {
 	}
 
 	#fallbackLaneReport(row: LaneReportRow, reason: string): void {
+		const revalidated = this.#revalidatedLaneReportBody(row);
+		if (revalidated === undefined) {
+			if (this.#reportMutation((tx) => this.#db.work.laneReportInvalidateUnsent(tx, row.report_id)))
+				this.#logLaneReportTransition(row, row.state, "undeliverable", "silent_output");
+			return;
+		}
+		if (revalidated !== row.body) {
+			const updated = this.#reportMutation((tx) =>
+				this.#db.work.laneReportRevalidateBody(tx, row.report_id, revalidated),
+			);
+			if (!updated) return;
+			row = updated;
+		}
 		const payload = this.#laneFallbackPayload(row);
 		if (payload === undefined) {
 			if (this.#reportMutation((tx) => this.#db.work.laneReportUndeliverable(tx, row.report_id)))
@@ -6877,17 +6938,14 @@ export class WorkLaneManager {
 				const requestIds = [...new Set(input.requestIds as string[])].sort();
 				let deliveryId = input.deliveryId;
 				if (input.text !== undefined) {
-					if (
-						deliveryId !== undefined ||
-						typeof input.text !== "string" ||
-						!input.text.trim() ||
-						input.text.length > 16000 ||
-						isSilentOutput(input.text)
-					)
-						invalid("text");
+					if (deliveryId !== undefined || typeof input.text !== "string" || !input.text.trim()) invalid("text");
 					const first = this.#db.answers.get(requestIds[0]);
 					if (!first || first.originKey !== owner)
 						throw new ProtocolError("unauthorized", "request is not owned by caller");
+					const answerOrigin = validateOriginRef(JSON.parse(first.originRefJson));
+					// Keep the speakable [BREAK] parts, as an ordinary reply does, before validating or delivering.
+					const answerText = visibleReplyText(input.text, answerOrigin.platform);
+					if (answerText === undefined || answerText.length > 16000) invalid("text");
 					// Preserve retry identity across restarts without publishing a guessable hash of unredacted text.
 					const keyName = "requester-answer-hmac-key";
 					let key = this.#db.core.metaGet(keyName);
@@ -6895,22 +6953,35 @@ export class WorkLaneManager {
 						key = randomBytes(32).toString("hex");
 						this.#db.core.metaSet(keyName, key);
 					}
-					const answerId = `requester-answer-${createHmac("sha256", key)
-						.update(JSON.stringify([owner, requestIds, input.text]))
+					const projectedId = `requester-answer-${createHmac("sha256", key)
+						.update(JSON.stringify([owner, requestIds, answerText]))
 						.digest("hex")}`;
+					// Base hashed raw mixed replies before per-[BREAK] projection; keep that
+					// retry identity when a linked legacy answer already correlates to it.
+					const legacyId =
+						answerText === input.text
+							? undefined
+							: `requester-answer-${createHmac("sha256", key)
+									.update(JSON.stringify([owner, requestIds, input.text]))
+									.digest("hex")}`;
+					const legacyLinked =
+						legacyId !== undefined && requestIds.some((id) => this.#db.answers.get(id)?.deliveryId === legacyId);
+					const answerId = legacyLinked ? legacyId : projectedId;
 					deliveryId = answerId;
 					// A retry only reconciles its durable receipt, including after receipt retention.
+					// A linked legacy delivery already exists under its base-era ID and raw payload
+					// (which startup sweep sanitizes in place), so reconcile it directly without re-enqueuing.
 					if (
+						!legacyLinked &&
 						!requestIds.every((id) => {
 							const answer = this.#db.answers.get(id);
 							return answer?.deliveryId === answerId && answer.state === "delivered";
 						})
 					) {
-						const answerOrigin = validateOriginRef(JSON.parse(first.originRefJson));
 						const payload = buildDeliveryPayload(
 							answerId,
 							answerOrigin,
-							input.text,
+							answerText,
 							answerId,
 							answerOrigin.platform === "slack" && answerOrigin.kind === "thread"
 								? answerOrigin.conversationId
@@ -8021,18 +8092,6 @@ function provesAcceptance(status: PromptStatusBody): boolean {
 	return status.status === "accepted" || status.status === "in_flight" || hasTerminalReceipt(status);
 }
 
-/** Bound the leading excerpt without splitting a Unicode scalar. */
-export function utf8Prefix(text: string, maxBytes = 2048): string {
-	let bytes = 0;
-	let end = 0;
-	for (const scalar of text) {
-		const length = Buffer.byteLength(scalar, "utf8");
-		if (bytes + length > maxBytes) break;
-		bytes += length;
-		end += scalar.length;
-	}
-	return text.slice(0, end);
-}
 export type LaneCommit = { readonly sha: string; readonly subject: string; readonly committed_at: string };
 
 /**
@@ -8103,16 +8162,25 @@ export function reportText(
 	const head = `[lane ${name}] ${label}: ${lead}`;
 	const safeRefusalCode = reason === "send_rejected" && isWorkRefusalCause(refusalCode) ? refusalCode : undefined;
 	let body =
-		output.disposition === "unavailable"
-			? (output.excerpt ??
-				(pendingOutput
-					? `final_response_pending opRef=${opRef}`
-					: safeRefusalCode === "busy"
-						? "prompt_not_accepted"
-						: reason === "terminal_missing_receipt" || status?.receiptState === "missing"
-							? `final_response_missing opRef=${opRef}`
-							: "output_unavailable"))
-			: (output.excerpt ?? "");
+		output.reportedSilence === true
+			? "lane ended with no text"
+			: output.disposition === "unavailable"
+				? (output.excerpt ??
+					(pendingOutput
+						? `final_response_pending opRef=${opRef}`
+						: safeRefusalCode === "busy"
+							? "prompt_not_accepted"
+							: reason === "terminal_missing_receipt" || status?.receiptState === "missing"
+								? `final_response_missing opRef=${opRef}`
+								: "output_unavailable"))
+				: output.disposition === "silent"
+					? "lane ended with no text"
+					: (() => {
+							const excerpt = output.excerpt ?? "";
+							if (excerpt === "") return excerpt;
+							const clipped = output.proof !== null && Buffer.byteLength(excerpt, "utf8") < output.proof.byteLength;
+							return visibleWorkOutput(excerpt, clipped) ?? "";
+						})();
 	// A client-ref conflict can name already-admitted work; only busy proves non-admission here.
 	if (output.disposition === "unavailable" && safeRefusalCode) body += ` cause=${safeRefusalCode}`;
 	// Include transport cause details if present

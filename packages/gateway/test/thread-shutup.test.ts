@@ -281,6 +281,22 @@ test("SHUTUP composes with reaction control tokens without leaking its marker", 
 	}
 });
 
+test("MEDIA before [SHUTUP] still mutes the thread and keeps the native MEDIA line", async () => {
+	const attachment = "/absolute/report.txt";
+	const f = await fixture("mention-open", `MEDIA:${attachment}\n[SHUTUP]`);
+	try {
+		await send(f.client, "media-before-mute", THREAD, threadMention);
+		await waitForTurn(f, 1);
+		await waitUntil(() => f.database.inbox.isThreadMuted(originKey(THREAD)));
+		const delivered = f.client.frames
+			.filter((frame) => frame.event === "chat.message")
+			.map((frame) => frame.payload.text);
+		expect(delivered).toEqual([`MEDIA:${attachment}`]);
+	} finally {
+		f.client.close();
+	}
+});
+
 test("SHUTUP mutes a Slack thread that is carried by its channel session", async () => {
 	const f = await fixture("open");
 	// Every reply under the persona's own Slack message carries replyTo.fromSelf and

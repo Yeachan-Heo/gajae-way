@@ -2,6 +2,7 @@ import {
 	assertGajaeName,
 	type CommandResult,
 	type CommandRunner,
+	discardFailed,
 	type Gajae,
 	type GajaeRuntime,
 	type GajaeSize,
@@ -59,7 +60,11 @@ export class KubeRuntime implements GajaeRuntime {
 	async create(name: string, size: GajaeSize): Promise<void> {
 		// `create`, unlike `apply`, refuses to overwrite an existing gajae.
 		await mustRun(this.run, this.#kubectl("create", "-f", "-"), JSON.stringify(this.manifest(name, size)));
-		await this.#ready(name);
+		try {
+			await this.#ready(name);
+		} catch (error) {
+			throw await discardFailed(this, name, error as Error);
+		}
 	}
 
 	async start(name: string): Promise<void> {

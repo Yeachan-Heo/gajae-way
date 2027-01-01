@@ -1,4 +1,5 @@
 import type { DeliveryErrorCode } from "@gajae-gateway/protocol";
+import { POST_DELIVERY_ID_PREFIXES } from "../../delivery/delivery";
 import { deterministicTerminalDeliveryId, isTurnFailureNotice } from "../../delivery-identity";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
@@ -28,6 +29,11 @@ const LEGACY_TERMINAL_DELIVERY_ID = /^gw-t-[0-9a-f]{32}$/;
 /** Meta link marking one delivery row as a failure notice for coalescing. */
 export function failureNoticeDeliveryKey(deliveryId: string): string {
 	return `${FAILURE_NOTICE_DELIVERY_PREFIX}${deliveryId}`;
+}
+const POST_PROJECTION_PRESERVED_PREFIX = "post-projection-preserved:";
+
+function postProjectionPreservedKey(deliveryId: string): string {
+	return `${POST_PROJECTION_PRESERVED_PREFIX}${deliveryId}`;
 }
 const UNLINKED_REQUESTER_ANSWER =
 	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
@@ -300,6 +306,63 @@ export class OutboxGroup {
 		return "transitioned";
 	}
 
+	/** True when durable state records that this delivery crossed an adapter handoff. */
+	handedOff(deliveryId: string): boolean {
+		const row = this.#db.prepare("SELECT handed_off FROM deliveries WHERE delivery_id = ?").get(deliveryId) as {
+			handed_off: number;
+		} | null;
+		return row?.handed_off === 1;
+	}
+
+	/** True only when durable state proves no adapter could have received this delivery. */
+	neverHandedOff(deliveryId: string): boolean {
+		const row = this.#db
+			.prepare("SELECT state, attempts, handed_off FROM deliveries WHERE delivery_id = ?")
+			.get(deliveryId) as { state: string; attempts: number; handed_off: number } | null;
+		return row !== null && row.state !== "confirmed" && row.attempts === 0 && row.handed_off === 0;
+	}
+
+	/**
+	 * Terminally suppress a persisted row whose text is silent under the current
+	 * policy, without claiming an adapter posted it. Legacy rows accepted before a
+	 * classifier change must never replay or retry forever.
+	 */
+	suppressSilent(tx: WriteTx, deliveryId: string): LedgerOutcome {
+		const row = this.get(deliveryId);
+		if (!row) return "unknown";
+		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
+		this.#update(tx, deliveryId, "delivery_expired", "expired");
+		this.#releaseFacts(tx, deliveryId);
+		return "transitioned";
+	}
+
+	/** Persist a legacy payload rewrite (for example silent-part removal) before replay. */
+	updateRevalidatedPayload(tx: WriteTx, deliveryId: string, payloadJson: string): boolean {
+		const changed =
+			this.#db
+				.prepare(
+					"UPDATE deliveries SET payload_json = ? WHERE delivery_id = ? AND state IN ('pending','inflight','failed_ambiguous')",
+				)
+				.run(tx, payloadJson, deliveryId).changes === 1;
+		// Keep the journal snapshot column-compatible with the projection so replay
+		// does not revert the revalidated payload.
+		if (changed) this.#journal.record(tx, "delivery", deliveryId, "delivery_requeued");
+		return changed;
+	}
+
+	/**
+	 * Durable provenance for a handed-off cross-post whose payload was revalidated
+	 * while its original context and capture projections were deliberately kept.
+	 * Startup projection repair must not erase that uncertain delivery record.
+	 */
+	markPostProjectionPreserved(deliveryId: string): void {
+		this.#core.metaSet(postProjectionPreservedKey(deliveryId), "1");
+	}
+
+	postProjectionPreserved(deliveryId: string): boolean {
+		return this.#core.metaGet(postProjectionPreservedKey(deliveryId)) !== undefined;
+	}
+
 	#releaseFacts(tx: WriteTx, deliveryId: string): void {
 		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE delivery_id = ?").run(tx, deliveryId);
 	}
@@ -401,6 +464,17 @@ export class OutboxGroup {
 					(ignoreBackoff || row.attempts === 0 || now - Date.parse(row.updatedAt) >= retryBackoffMs(row.attempts)) &&
 					(row.state !== "inflight" || ignoreBackoff || now - Date.parse(row.updatedAt) >= ACK_TIMEOUT_MS),
 			);
+	}
+
+	/** Rows the expiry path may terminally expire, including ACK-timeout linked requester answers. */
+	listExpiringStale(freshnessMs: number, now = Date.now()): DeliveryRow[] {
+		const before = new Date(now - freshnessMs).toISOString();
+		const ackBefore = new Date(now - ACK_TIMEOUT_MS).toISOString();
+		const stale = `state IN ('pending', 'inflight', 'failed_ambiguous') AND ((created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})) OR (${UNATTEMPTED_LINKED_REQUESTER_ANSWER_INFLIGHT} AND updated_at < ?))`;
+		const rows = this.#db
+			.prepare(`SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE ${stale} ORDER BY created_at`)
+			.all(before, ackBefore) as DeliveryDbRow[];
+		return rows.map((row) => this.#toRow(row));
 	}
 
 	expireStale(tx: WriteTx, freshnessMs: number, now = Date.now()): ExpiredDeliveryRow[] {
@@ -586,6 +660,15 @@ export class OutboxGroup {
 		return this.#db.prepare(`SELECT ${DELIVERY_COLUMNS} FROM deliveries ORDER BY created_at`).all() as DeliveryDbRow[];
 	}
 
+	/** Cross-post ledger rows in every state, including settled rows needing projection repair. */
+	postRows(): DeliveryRow[] {
+		const where = POST_DELIVERY_ID_PREFIXES.map(() => "delivery_id LIKE ?").join(" OR ");
+		const rows = this.#db
+			.prepare(`SELECT ${DELIVERY_COLUMNS} FROM deliveries WHERE ${where} ORDER BY created_at`)
+			.all(...POST_DELIVERY_ID_PREFIXES.map((prefix) => `${prefix}%`)) as DeliveryDbRow[];
+		return rows.map((row) => this.#toRow(row));
+	}
+
 	stateCounts(): Array<{ state: string; n: number }> {
 		return this.#db.prepare("SELECT state, COUNT(*) AS n FROM deliveries GROUP BY state").all() as Array<{
 			state: string;
@@ -679,7 +762,10 @@ export class OutboxGroup {
 						row.updated_at,
 						row.last_error,
 					);
-			else this.#core.metaDelete(failureNoticeDeliveryKey(deliveryId));
+			else {
+				this.#core.metaDelete(failureNoticeDeliveryKey(deliveryId));
+				this.#core.metaDelete(postProjectionPreservedKey(deliveryId));
+			}
 		}
 		return stale.length;
 	}
@@ -730,6 +816,7 @@ export class OutboxGroup {
 			removeFacts.run(tx, row.delivery_id);
 			remove.run(tx, row.delivery_id);
 			this.#core.metaDelete(failureNoticeDeliveryKey(row.delivery_id));
+			this.#core.metaDelete(postProjectionPreservedKey(row.delivery_id));
 			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_deleted");
 		}
 		return rows.length;

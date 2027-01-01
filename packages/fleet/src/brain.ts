@@ -16,6 +16,9 @@ export interface CustomApi {
 	readonly model?: string;
 }
 
+/** Plain HTTP stays on one computer here; the last name is how a VM reaches the Mac it runs on. */
+const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]", "host.lima.internal"];
+
 export function assertCustomApi(api: CustomApi): void {
 	let url: URL | undefined;
 	try {
@@ -25,6 +28,8 @@ export function assertCustomApi(api: CustomApi): void {
 	}
 	if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password)
 		throw new Error("the API address must be an http(s) URL without credentials in it");
+	if (url.protocol === "http:" && !LOCAL_HOSTS.includes(url.hostname))
+		throw new Error("the API address must use https://; http:// would send the key and every message unencrypted");
 	if (!/^[!-~]+$/.test(api.apiKey)) throw new Error("the API key must be a single word");
 	if (api.model !== undefined && !/^[!-~]+$/.test(api.model)) throw new Error("the model name must be a single word");
 	if (api.format === "anthropic-messages" && !api.model)

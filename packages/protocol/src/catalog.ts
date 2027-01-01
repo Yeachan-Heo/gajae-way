@@ -1,7 +1,7 @@
 import { ProtocolError } from "./errors";
 import type { FileRef } from "./files";
 import type { OriginRef } from "./origin";
-import type { ReactionAction, ReactionRef } from "./reactions";
+import { parseReactionReply, type ReactionAction, type ReactionRef } from "./reactions";
 
 /**
  * Typed verb + event catalogs for profile v0.1. Catalogs grow additively per
@@ -1061,6 +1061,30 @@ export const WORK_REFUSAL_CODES: ReadonlySet<string> = new Set([
 	"no_active_turn",
 	"client_ref_conflict",
 	"session_not_found",
+]);
+
+/** Settlement/terminal reason codes accepted for a work attempt and rendered in reports. */
+export const WORK_REASON_CODES: ReadonlySet<string> = new Set([
+	"end_turn",
+	"prompt_deadline_exceeded",
+	"provider_transport",
+	"cancelled",
+	"max_tokens",
+	"max_turn_requests",
+	"refusal",
+	"stopped_incomplete",
+	"sdk_failed",
+	"send_rejected",
+	"send_undelivered",
+	"terminal_missing_receipt",
+	"terminal_uncertain",
+	"session_dead",
+	"session_disowned",
+	"host_lost",
+	"recovery_indeterminate",
+	"output_unavailable",
+	"operator_abandoned",
+	"held_wait_exceeded",
 ]);
 
 /** Safe diagnostics include the redacted fallback, which is not itself proof of refusal. */
@@ -2362,10 +2386,36 @@ export function isSilenceToken(text: string): boolean {
 }
 
 /**
- * Markdown code: closed fenced blocks, then inline spans of any backtick run
- * length. Text inside code is quoted, never a directive.
+ * Markdown code: closed backtick blocks (which chat clients also open mid-line),
+ * closed tilde blocks, then inline spans of any backtick run length. An unclosed
+ * fence is prose, so a stray one cannot turn a later silent part into visible text.
  */
-const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
+const MARKDOWN_CODE = /(`{3,})[\s\S]*?\1`*|^[ \t>]*(~{3,})[^\n]*\n[\s\S]*?^[ \t>]*\2~*[ \t]*\r?$|(`+)[^\n]*?\3/gm;
+
+/** Offsets of Markdown code; control tokens inside it are quoted text. */
+export function markdownCodeRanges(text: string): Array<readonly [number, number]> {
+	return [...text.matchAll(MARKDOWN_CODE)].map((match) => [match.index, match.index + match[0].length] as const);
+}
+
+/**
+ * Split a reply on `[BREAK]` delimiters outside Markdown code. Quoted examples
+ * keep their literal marker so a fenced `[BREAK]`/`[SILENT]` example cannot
+ * promote the text after the fence into a silent fragment.
+ */
+export function splitBreakParts(text: string): string[] {
+	const code = markdownCodeRanges(text);
+	const insideCode = (at: number) => code.some(([start, end]) => at >= start && at < end);
+	const parts: string[] = [];
+	let last = 0;
+	for (const match of text.matchAll(/\n\s*\[BREAK\]\s*\n?/g)) {
+		const marker = match.index + match[0].indexOf("[BREAK]");
+		if (insideCode(marker)) continue;
+		parts.push(text.slice(last, match.index));
+		last = match.index + match[0].length;
+	}
+	parts.push(text.slice(last));
+	return parts;
+}
 
 /**
  * Embedded marker grammar; inspect original content before clipping.
@@ -2379,33 +2429,92 @@ const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
  * misplaced control token never reaches the room verbatim (live leak,
  * 2026-09-02).
  *
+ * A marker that LEADS the output is the same decision even when prose follows
+ * it: the output is silent when `[SILENT]` / `[silent]` is the first
+ * non-whitespace content and is followed by whitespace, a newline, or end,
+ * including when leading recognized control tokens precede it
+ * ("[REPLY:id] [SILENT] prose"). Arbitrary bracketed labels are prose, not
+ * control syntax: "[summary] [SILENT] this is the no-delivery token" explains
+ * the marker rather than opting out. A routine report posted this way reached
+ * a chat room (live, 2026-12-30). The leading check runs on the original text,
+ * never on code-stripped text, so a marker inside or after markdown code
+ * cannot be promoted to the leading position.
+ *
  * A marker anywhere else is a mention, not a directive:
  *
  *   - inside markdown code: a reply explaining the protocol
  *     ("`[SILENT]`(답하지 않기) 같은 표시를 해석해요") is a real answer. Counting
  *     it silenced two fully written Discord replies whole (live pilot,
  *     2026-09-29);
- *   - inside a sentence, or followed by more prose: a persona that explained
- *     its own rules ("...reply with exactly [SILENT] when the message is not for
- *     you...") lost a 1,590-character answer as {"none":"silent"} (live,
- *     2026-10-12) while any occurrence counted. A marker on its own line with
- *     prose after it is the same shape (the reply went on, so the marker was
- *     not the decision to stop) and is likewise delivered.
+ *   - inside a sentence, glued to following text ("[SILENT]은 ..."), or
+ *     followed by more prose after a non-marker preamble: a persona that
+ *     explained its own rules ("...reply with exactly [SILENT] when the message
+ *     is not for you...") lost a 1,590-character answer as {"none":"silent"}
+ *     (live, 2026-10-12) while any occurrence counted. A marker on its own line
+ *     with prose before and after it is the same shape (the reply went on, so
+ *     the marker was not the decision to stop) and is likewise delivered.
  */
 const SILENCE_MARKER = /\[(?:SILENT|silent)\]/;
+const LEADING_SILENCE_TOKEN = /^\[(?:SILENT|silent)\](?=\s|$)/;
+/**
+ * Bracketed tokens the protocol actually parses. A leading silence marker may
+ * follow these prefixes ("[REPLY:id] [SILENT] prose"), but never an ordinary
+ * bracketed label such as "[summary]".
+ */
+const RECOGNIZED_CONTROL_TOKEN =
+	/^\[(?:REPLY:[^\]\s]+|(?:POST|SEND|HANDOFF|WATCH|WAKE):[^\]\n]*|SILENT|silent|NO_REPLY|NO REPLY|SHUTUP|BREAK)\]/;
+/** Reaction prefixes are accepted only as the complete validated sequence the reply parser produces. */
+const LEADING_REACTION_TOKEN = /^\[(?:REACT|UNREACT):/;
 const CLOSING_SILENCE_MARKER = /\[(?:SILENT|silent)\]\s*$/;
-const CONTROL_TOKENS_ONLY = /^(?:\s*\[[^[\]\n]*\])+\s*$/;
+
+export function hasLeadingSilenceMarker(text: string): boolean {
+	let rest = text.trimStart();
+	for (;;) {
+		if (LEADING_SILENCE_TOKEN.test(rest)) return true;
+		if (LEADING_REACTION_TOKEN.test(rest)) {
+			const reaction = parseReactionReply(rest);
+			// A malformed or disallowed reaction prefix is prose, so a later
+			// [SILENT] stays a mention rather than becoming a leading directive.
+			if (!reaction) return false;
+			rest = reaction.body.trimStart();
+			continue;
+		}
+		const control = RECOGNIZED_CONTROL_TOKEN.exec(rest);
+		if (!control) return false;
+		rest = rest.slice(control[0].length).trimStart();
+	}
+}
+
+function hasOnlyControlTokens(text: string): boolean {
+	let rest = text.trim();
+	let sawSilence = false;
+	while (rest.length > 0) {
+		if (LEADING_REACTION_TOKEN.test(rest)) {
+			const reaction = parseReactionReply(rest);
+			if (!reaction) return false;
+			rest = reaction.body.trim();
+			continue;
+		}
+		const control = RECOGNIZED_CONTROL_TOKEN.exec(rest);
+		if (!control) return false;
+		if (SILENCE_MARKER.test(control[0])) sawSilence = true;
+		rest = rest.slice(control[0].length).trim();
+	}
+	return sawSilence;
+}
 
 export function containsSilenceToken(text: string): boolean {
+	if (hasLeadingSilenceMarker(text)) return true;
 	const prose = text.replace(MARKDOWN_CODE, "");
-	return CLOSING_SILENCE_MARKER.test(prose) || (CONTROL_TOKENS_ONLY.test(prose) && SILENCE_MARKER.test(prose));
+	return CLOSING_SILENCE_MARKER.test(prose) || hasOnlyControlTokens(prose);
 }
 
 /**
  * Unified silence check: a note is silent if it is EITHER an exact match to
- * a silence token OR closes with an embedded [SILENT] marker (issue #338).
- * Use this in all delivery and recovery paths to prevent silent content from
- * leaking into deliveries while preserving authored notes in records.
+ * a silence token OR contains an embedded [SILENT] marker at the start or the
+ * end (issue #338). Use this in all delivery and recovery paths to prevent
+ * silent content from leaking into deliveries while preserving authored notes
+ * in records.
  */
 export function isSilentOutput(text: string): boolean {
 	return isSilenceToken(text) || containsSilenceToken(text);
