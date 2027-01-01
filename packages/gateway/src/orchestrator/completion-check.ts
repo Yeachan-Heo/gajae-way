@@ -216,19 +216,21 @@ async function terminate(
 	const scanDeadline = Date.now() + (listing.timeoutMs ?? PS_LIST_TIMEOUT_MS) + procTimeoutMs;
 	const first = await allDescendants(child.pid, listing, scanDeadline);
 	const complete = first.complete;
-	let selected = first;
+	let selected = first.pids;
 	if (!complete && scanDeadline - Date.now() >= MIN_DESCENDANT_RECONCILE_MS) {
 		// A truncated or unreadable scan is not a confirmed containment snapshot,
 		// and killing the command first would reparent missed descendants out of
-		// reach. Reconcile once while the tree is intact, selecting only the fresh
-		// snapshot so no stale PID from an earlier scan is signalled.
-		selected = await allDescendants(child.pid, listing, scanDeadline);
+		// reach. Reconcile once while the tree is intact. A complete second scan
+		// replaces the first; an incomplete one only adds to it, because a PID it
+		// lacks may be a known descendant that it failed to read.
+		const second = await allDescendants(child.pid, listing, scanDeadline);
+		selected = second.complete ? second.pids : [...new Set([...first.pids, ...second.pids])];
 	}
 	// The command and its group die even when the tree is incomplete; every
-	// descendant in the selected snapshot is still killed, and incomplete
+	// selected descendant is still killed, and incomplete
 	// containment is logged because a detached child may have survived.
 	killGroup(child.pid);
-	for (const pid of selected.pids) {
+	for (const pid of selected) {
 		try {
 			process.kill(pid, "SIGKILL");
 		} catch {
@@ -236,9 +238,9 @@ async function terminate(
 		}
 	}
 	if (!complete) {
-		console.error(`completion_check_descendants_incomplete pid=${child.pid} found=${selected.pids.length}`);
+		console.error(`completion_check_descendants_incomplete pid=${child.pid} found=${selected.length}`);
 	}
-	return { complete, found: selected.pids.length };
+	return { complete, found: selected.length };
 }
 
 /**
