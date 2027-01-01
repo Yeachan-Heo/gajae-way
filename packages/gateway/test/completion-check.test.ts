@@ -451,6 +451,62 @@ test("completion check still kills a descendant only the first incomplete scan f
 	expect(errors.some((line) => line.includes("completion_check_descendants_incomplete"))).toBe(true);
 });
 
+test("completion check still kills a known descendant that a complete second scan omits", async () => {
+	if (process.platform !== "linux") return;
+	const detached = detachedSleep();
+	if (!detached) return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const procRoot = join(directory, "proc");
+	const pidFile = join(directory, "check.pid");
+	const escapedFile = join(directory, "escaped.pid");
+	const countFile = join(listingDirectory, "ps-count");
+	// The second listing is complete but no longer shows the descendant under the
+	// command, as when its intermediate parent exited between the scans.
+	const ps = await script(
+		listingDirectory,
+		[
+			`n=$(cat ${JSON.stringify(countFile)} 2>/dev/null || echo 0)`,
+			"n=$((n+1))",
+			`echo "$n" > ${JSON.stringify(countFile)}`,
+			'if [ "$n" -eq 1 ]; then exit 1; fi',
+			`printf '%s 1\\n%s 1\\n' "$(cat ${JSON.stringify(pidFile)})" "$(cat ${JSON.stringify(escapedFile)})"`,
+		].join("\n"),
+	);
+	const body = `${detached} &\n${recordPid("$!", escapedFile)}\n${recordPid("$$", pidFile)}\nsleep 30`;
+	const abort = new AbortController();
+	const pending = commandCompletionCheck([await script(directory, body)], 60_000, {
+		processListing: { argv: [ps], timeoutMs: 1_000, procRoot, procTimeoutMs: 200 },
+	}).check(lane(directory, abort.signal));
+	const checkPid = await hookPid(pidFile);
+	const escaped = await hookPid(escapedFile);
+	cleanups.push(async () => {
+		for (const pid of [escaped, checkPid]) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				/* Already gone. */
+			}
+		}
+	});
+	const taskRoot = join(procRoot, String(checkPid), "task");
+	await mkdir(join(taskRoot, "1"), { recursive: true });
+	await writeFile(join(taskRoot, "1", "children"), `${escaped}\n`);
+	await mkdir(join(taskRoot, "2", "children"), { recursive: true });
+	const originalError = console.error;
+	console.error = () => {};
+	let outcome: Awaited<typeof pending>;
+	try {
+		abort.abort();
+		outcome = await pending;
+	} finally {
+		console.error = originalError;
+	}
+	expect(await Bun.file(countFile).text()).toBe("2\n");
+	expect(outcome).toMatchObject({ containment: "incomplete" });
+	expect(await untilGone(escaped)).toBe(true);
+});
+
 test("completion check bounds termination to one shared deadline when the first scan exhausts it", async () => {
 	if (process.platform !== "linux") return;
 	const directory = await scratch();

@@ -220,15 +220,15 @@ async function terminate(
 	if (!complete && scanDeadline - Date.now() >= MIN_DESCENDANT_RECONCILE_MS) {
 		// A truncated or unreadable scan is not a confirmed containment snapshot,
 		// and killing the command first would reparent missed descendants out of
-		// reach. Reconcile once while the tree is intact. A complete second scan
-		// replaces the first; an incomplete one only adds to it, because a PID it
-		// lacks may be a known descendant that it failed to read.
+		// reach. Reconcile once while the command is alive, adding to the first scan:
+		// even a complete second scan omits a known descendant whose parent exited
+		// in between, and that process must still be killed.
 		const second = await allDescendants(child.pid, listing, scanDeadline);
-		selected = second.complete ? second.pids : [...new Set([...first.pids, ...second.pids])];
+		selected = [...new Set([...first.pids, ...second.pids])];
 	}
 	// The command and its group die even when the tree is incomplete; every
-	// selected descendant is still killed, and incomplete
-	// containment is logged because a detached child may have survived.
+	// descendant either scan found is still killed, and incomplete containment is
+	// logged because a detached child may have survived.
 	killGroup(child.pid);
 	for (const pid of selected) {
 		try {
