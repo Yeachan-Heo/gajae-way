@@ -11832,3 +11832,204 @@ test("preflight decline stays fail-closed on same-process retry when both local 
 		await rm(home, { recursive: true, force: true });
 	}
 }, 15_000);
+
+test("preflight decline fallback expires past the 24-hour deadline and releases later ingress", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-declined-deadline-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "preflight-decline-deadline";
+	const realNow = Date.now;
+	let clock = realNow();
+	const id = snowflakeFromTimestamp(clock - 60_000);
+	const laterId = snowflakeFromTimestamp(clock - 30_000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	let preflightCalls = 0;
+	const originalPut = ImageOutbox.prototype.put;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+		admission?: { readonly authorized?: boolean },
+	) {
+		// The declined marker and its failureAt update both keep failing; the durable
+		// cursor attempt clock is the only remaining deadline evidence.
+		if (entry.messageId === id && (entry.preflight === "declined" || entry.failureAt !== undefined))
+			throw Object.assign(new Error("EIO: disk full"), { code: "EIO" });
+		return originalPut.call(this, entry, admission);
+	});
+	try {
+		Date.now = () => clock;
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []),
+				},
+			}),
+			requests,
+			{ [channelId]: { engagement: "open" } },
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "test-db" } };
+				if (verb !== "chat.send") return { engaged: false, turnId: null };
+				const contextOnly = (params as { engagement?: { contextOnly?: boolean } }).engagement?.contextOnly === true;
+				if (contextOnly) throw new ProtocolError("verb_failed", "gateway temporarily unavailable");
+				return { engaged: true, turnId: "unexpected-turn" };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => {
+				preflightCalls++;
+				return { engaged: false };
+			},
+		);
+		const engagement = decideInbound(message as never, bot, { [channelId]: { engagement: "open" } });
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		expect(preflightCalls).toBe(1);
+		expect(preparations).toBe(0);
+		// The declined marker write failed, so no failureAt landed in the outbox; the
+		// durable cursor attempt ledger must still carry the deadline clock.
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as PendingImage[];
+		expect(rows.find((row) => row.messageId === id)?.failureAt).toBeUndefined();
+		await adapter.cursorsFlushed;
+		const cursors = await loadRecoveryCursors(cursorPath);
+		expect(cursors.attempts[id]?.firstAt).toBeNumber();
+
+		// Before the deadline, later ingress in the same conversation stays held.
+		let laterResolved = false;
+		const laterBarrier = adapter.awaitImagePredecessors(laterId, channelId, channelId).then(() => {
+			laterResolved = true;
+		});
+		await delay(100);
+		expect(laterResolved).toBe(false);
+
+		// Past the 24h deadline, retrying the expired intent terminates it and releases later ingress.
+		clock += 25 * 60 * 60 * 1000;
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("skip");
+		await bounded(laterBarrier, 2_000);
+		expect(laterResolved).toBe(true);
+		await bounded(adapter.waitForImage(message as never, Promise.resolve("unavailable")), 2_000);
+		const finalRows = JSON.parse(await readFile(outboxPath, "utf8")) as PendingImage[];
+		expect(finalRows.find((row) => row.messageId === id)).toMatchObject({
+			messageId: id,
+			channelId,
+			terminal: true,
+			audited: true,
+		});
+		expect(adapter.deadLetters.map((entry) => entry.messageId)).toEqual([id]);
+		expect(
+			requests.filter((entry) => entry.verb === "chat.send" && entry.params.engagement?.contextOnly !== true),
+		).toHaveLength(0);
+		expect(preparations).toBe(0);
+		expect(preflightCalls).toBe(1);
+	} finally {
+		Date.now = realNow;
+		putSpy.mockRestore();
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);
+
+test("expired preflight decline keeps its deadline clock when the terminal write also fails", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-declined-deadline-tombstone-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "preflight-decline-deadline-tombstone";
+	const realNow = Date.now;
+	let clock = realNow();
+	const id = snowflakeFromTimestamp(clock - 60_000);
+	const laterId = snowflakeFromTimestamp(clock - 30_000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	const originalPut = ImageOutbox.prototype.put;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+		admission?: { readonly authorized?: boolean },
+	) {
+		if (
+			entry.messageId === id &&
+			(entry.preflight === "declined" || entry.failureAt !== undefined || entry.terminal === true)
+		)
+			throw Object.assign(new Error("EIO: disk full"), { code: "EIO" });
+		return originalPut.call(this, entry, admission);
+	});
+	try {
+		Date.now = () => clock;
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []),
+				},
+			}),
+			requests,
+			{ [channelId]: { engagement: "open" } },
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "test-db" } } : { engaged: false, turnId: null },
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(message as never, bot, { [channelId]: { engagement: "open" } });
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		await adapter.cursorsFlushed;
+		const before = await loadRecoveryCursors(cursorPath);
+		const firstAt = before.attempts[id]?.firstAt;
+		expect(firstAt).toBeNumber();
+
+		clock += 25 * 60 * 60 * 1000;
+		// The deadline release still succeeds even though persisting the terminal tombstone fails.
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("skip");
+		await adapter.cursorsFlushed;
+		const after = await loadRecoveryCursors(cursorPath);
+		expect(after.attempts[id]?.firstAt).toBe(firstAt);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as PendingImage[];
+		const persisted = rows.find((row) => row.messageId === id);
+		expect(persisted?.terminal).toBeUndefined();
+		expect(persisted?.failureAt).toBeUndefined();
+		expect(adapter.deadLetters.map((entry) => entry.messageId)).toEqual([id]);
+
+		// A restarted adapter still sees the preserved cursor clock and does not hold later ingress.
+		const restarted = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => [] } }),
+			[],
+			{ [channelId]: { engagement: "open" } },
+			undefined,
+			undefined,
+			false,
+		);
+		await bounded(restarted.awaitImagePredecessors(laterId, channelId, channelId), 2_000);
+	} finally {
+		Date.now = realNow;
+		putSpy.mockRestore();
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);

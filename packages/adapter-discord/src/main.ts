@@ -3440,6 +3440,9 @@ export class ReconnectingGateway {
 			return marked;
 		} catch (error) {
 			if (error instanceof ImageOutboxClosedError) return undefined;
+			// Load the cursor store before recording the context failure so its firstAt
+			// attempt clock is durable even while outbox marker writes keep failing.
+			await this.ensureCursors();
 			const recorded = await this.recordDeclinedImageContext(message, origin, engagement);
 			if (recorded === "accepted") return "accepted";
 			if (recorded === "recorded") {
@@ -3899,7 +3902,7 @@ export class ReconnectingGateway {
 					// restart recovery can never re-evaluate preflight and promote the image.
 					const marked = await this.persistDeclinedIntent(entry, message, sourceOrigin, engagement);
 					if (marked === "accepted") return await this.completeAcceptedImage(entry, message, sourceOrigin, channelId);
-					if (!marked) return "unavailable";
+					if (!marked) return await this.deferPreflightDeclineFailure(entry);
 					entry = marked;
 				} else if (preflight === "unavailable" && entry.preflight !== "retryable") {
 					entry = { ...entry, preflight: "retryable" };
@@ -4021,6 +4024,8 @@ export class ReconnectingGateway {
 			return "skip";
 		}
 		await this.ensureCursors();
+		// The outbox-only deadline here lets an acknowledged-declined completion below send its
+		// declined tombstone before expiring via the cursor attempt ledger it owns.
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		const savedAck = this.#cursors?.acknowledged[entry.messageId];
 		const rootRequiresReconciliation =
@@ -4264,7 +4269,9 @@ export class ReconnectingGateway {
 	 * deliverable work: both keep the documented release exceptions. A completed declined
 	 * fence whose context-only continuation is still pending (`declinedPending`) or whose
 	 * restored context repair is queued (`restoredContextPending`) remains a blocker across
-	 * restart until its repair finalizes or reaches a terminal refusal.
+	 * restart until its repair finalizes or reaches a terminal refusal. Any unresolved row
+	 * past the 24h intent deadline is expired evidence and stops blocking even if its terminal
+	 * fence could not be persisted, so failures cannot hold later ingress indefinitely.
 	 *
 	 * `conversationId` widens the match to a restored image whose reply destination is that
 	 * conversation: a live image can live in a parent channel while its gateway turn targets
@@ -4278,6 +4285,7 @@ export class ReconnectingGateway {
 		conversationId?: string,
 		includeRestoredContextRepair = true,
 	): Promise<PendingImage[] | undefined> {
+		await this.ensureCursors();
 		let pending: readonly PendingImage[];
 		try {
 			pending = await this.#imageOutbox.load();
@@ -4288,6 +4296,7 @@ export class ReconnectingGateway {
 			(candidate) =>
 				candidate.messageId !== messageId &&
 				candidate.terminal !== true &&
+				!this.imageIntentExpired(candidate) &&
 				(!candidate.completed ||
 					isDeclinedPendingImage(candidate) ||
 					(includeRestoredContextRepair && isRestoredDeclinedContextPendingImage(candidate))) &&
@@ -4328,11 +4337,59 @@ export class ReconnectingGateway {
 			: undefined;
 	}
 
+	/**
+	 * True when an unresolved intent passed its 24h deadline. Either clock (outbox
+	 * failureAt or the durable cursor attempt firstAt) can expire it; the earliest
+	 * observed failure bounds how long retries can hold later ingress.
+	 */
+	private imageIntentExpired(entry: PendingImage, now = Date.now()): boolean {
+		if (isImageIntentExpired(entry, now)) return true;
+		const firstAt = this.#cursors?.attempts[entry.messageId]?.firstAt;
+		return firstAt !== undefined && now - firstAt >= IMAGE_INTENT_MAX_AGE_MS;
+	}
+
 	/** Record a transient failure and enforce the 24h intent deadline on every retry. */
 	private async deferImageFailure(entry: PendingImage): Promise<ImageOutcome> {
+		await this.ensureCursors();
 		const failed = await this.noteImageFailure(entry);
-		if (isImageIntentExpired(failed)) return this.terminateImage(failed, "image intent unresolved for 24 hours");
+		if (this.imageIntentExpired(failed)) return this.terminateImage(failed, "image intent unresolved for 24 hours");
 		return "unavailable";
+	}
+
+	/**
+	 * A preflight-declined intent whose marker write and context-only fallback both
+	 * failed still owes a bounded retry. Persist the failure deadline when the outbox
+	 * accepts it, but always consult the durable cursor attempt clock so retries cannot
+	 * hold later ingress past the 24h deadline while those writes keep failing.
+	 */
+	private async deferPreflightDeclineFailure(entry: PendingImage): Promise<ImageOutcome> {
+		await this.ensureCursors();
+		let failed = entry;
+		try {
+			failed = await this.noteImageFailure(entry);
+		} catch {
+			// Outbox writes keep failing; the durable cursor attempt clock still bounds retries.
+		}
+		if (failed.failureAt === undefined && this.#cursors?.attempts[entry.messageId]?.firstAt === undefined) {
+			this.noteAttempt(entry.messageId, entry.channelId, "write-path-unknown", "declined image fallback failed");
+			this.flushCursors();
+			await this.cursorsFlushed;
+		}
+		if (!this.imageIntentExpired(failed)) return "unavailable";
+		try {
+			await this.terminateImage(failed, "image intent unresolved for 24 hours");
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return "unavailable";
+			console.error(
+				`Discord image intent expiry persistence failed message=${entry.messageId} channel=${entry.channelId}: ${error instanceof Error ? error.message : String(error)}; releasing ingress past the 24-hour deadline.`,
+			);
+			this.#imageDone.add(entry.messageId);
+			if (this.#imageDone.size > 10_000) this.#imageDone.delete(this.#imageDone.values().next().value as string);
+			this.#imageSourceFences.delete(entry.messageId);
+			this.cleanupImageState(entry.messageId);
+			this.#releaseUnrecoverableThreadRoot(entry.messageId, "terminal-message");
+		}
+		return "skip";
 	}
 
 	/** Persist the first unresolved failure so a restart cannot reset the 24h clock. */
@@ -4410,7 +4467,6 @@ export class ReconnectingGateway {
 				at: new Date().toISOString(),
 				summary,
 			});
-			this.forgetAttempts(entry.messageId);
 			await this.cursorsFlushed;
 			if (this.#cursorSaveFault)
 				console.error(
@@ -4425,6 +4481,12 @@ export class ReconnectingGateway {
 				: { terminal: true, audited: this.#cursors !== undefined && !this.#cursorSaveFault }),
 			...(entry.dm ? { dm: true } : {}),
 		});
+		// Keep the cursor attempt clock until the terminal row is durable: a failed
+		// tombstone write must not reset the 24h deadline on the next retry.
+		if (this.#cursors) {
+			this.forgetAttempts(entry.messageId);
+			await this.cursorsFlushed;
+		}
 		// The durable row is now the fence, so the in-memory one has done its job.
 		// A failed write above leaves it set for the next owner/retry attempt.
 		this.#imageSourceFences.delete(entry.messageId);
@@ -4881,7 +4943,7 @@ export class ReconnectingGateway {
 
 	private async deferMissingImageClient(entry: PendingImage): Promise<"unavailable"> {
 		entry = await this.noteImageFailure(entry);
-		if (isImageIntentExpired(entry)) {
+		if (this.imageIntentExpired(entry)) {
 			await this.terminateImage(entry, "image intent unresolved for 24 hours");
 			return "unavailable";
 		}
@@ -4899,8 +4961,8 @@ export class ReconnectingGateway {
 		if (isImageReplayBeyondDedupe(entry)) {
 			return this.terminateImage(entry, "image replay exceeds gateway dedupe retention");
 		}
-		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		await this.ensureCursors();
+		if (this.imageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
 		const savedAck = this.#cursors?.acknowledged[entry.messageId];
 		if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
 		if (
@@ -4968,7 +5030,7 @@ export class ReconnectingGateway {
 					await this.terminateImage(latest ?? entry, revalidated.summary);
 				} else {
 					entry = await this.noteImageFailure(latest ?? entry);
-					if (isImageIntentExpired(entry)) await this.terminateImage(entry, "image intent unresolved for 24 hours");
+					if (this.imageIntentExpired(entry)) await this.terminateImage(entry, "image intent unresolved for 24 hours");
 				}
 				return "unavailable";
 			}
@@ -5017,7 +5079,7 @@ export class ReconnectingGateway {
 					continue;
 				if (predecessors === undefined || predecessors.length > 0) {
 					entry = await this.noteImageFailure(confirmed);
-					if (isImageIntentExpired(entry)) await this.terminateImage(entry, "image intent unresolved for 24 hours");
+					if (this.imageIntentExpired(entry)) await this.terminateImage(entry, "image intent unresolved for 24 hours");
 					return "unavailable";
 				}
 				const finalFence = this.#imageSourceFences.get(entry.messageId);
@@ -5124,7 +5186,7 @@ export class ReconnectingGateway {
 					this.flushCursors();
 					if (failure !== "terminal-message") this.scheduleReconnect();
 					entry = await this.noteImageFailure(entry);
-					if (isImageIntentExpired(entry)) {
+					if (this.imageIntentExpired(entry)) {
 						await this.terminateImage(entry, "image intent unresolved for 24 hours");
 						return "unavailable";
 					}
@@ -5861,7 +5923,7 @@ export class ReconnectingGateway {
 								// Defer behind history, but keep the same 24h clock: a channel that
 								// never converges must dead-letter instead of re-walking forever.
 								const failed = await this.noteImageFailure(entry);
-								if (isImageIntentExpired(failed))
+								if (this.imageIntentExpired(failed))
 									await this.terminateImage(failed, "image intent unresolved for 24 hours");
 								else incomplete = true;
 								continue;
