@@ -1,11 +1,14 @@
+import { readdir, readFile } from "node:fs/promises";
 import { killGroup } from "./git-command";
 
 /** Bytes of a completion-check command's stdout kept as its unmet-conditions output. */
 const STDOUT_LIMIT_BYTES = 65_536;
 /** Bytes of stderr kept for the gateway's own diagnostic line. */
 const STDERR_LIMIT_BYTES = 4_096;
-/** Bound on the async `ps` listing before falling back directly to process-group SIGKILL (#1047). */
+/** Bound on the async `ps` listing before falling back to a bounded procfs walk (#1047). */
 const PS_LIST_TIMEOUT_MS = 5_000;
+/** Bound on the procfs fallback used when the process listing cannot complete. */
+const PROC_LIST_TIMEOUT_MS = 1_000;
 
 export interface CompletionCheckInput {
 	/** Lane name, as given to `work.start`. */
@@ -42,6 +45,16 @@ export interface CompletionCheckClient {
 	check(input: CompletionCheckInput): Promise<CompletionCheckOutcome>;
 }
 
+export interface DescendantListOptions {
+	readonly argv?: readonly string[];
+	readonly timeoutMs?: number;
+}
+
+export interface CompletionCheckOptions {
+	/** Process listing used to locate detached descendants; production defaults to `ps`. */
+	readonly processListing?: DescendantListOptions;
+}
+
 /**
  * Production client: runs the operator's command without a shell, in the lane
  * worktree, with the gateway environment plus the lane's identity.
@@ -54,7 +67,11 @@ export interface CompletionCheckClient {
  * SIGKILLs that whole group, so a helper it spawned cannot hold the pipes open
  * past the deadline.
  */
-export function commandCompletionCheck(argv: readonly string[], timeoutMs: number): CompletionCheckClient {
+export function commandCompletionCheck(
+	argv: readonly string[],
+	timeoutMs: number,
+	options: CompletionCheckOptions = {},
+): CompletionCheckClient {
 	return {
 		async check(input) {
 			if (input.signal?.aborted) return { kind: "unavailable", cause: "aborted" };
@@ -91,14 +108,14 @@ export function commandCompletionCheck(argv: readonly string[], timeoutMs: numbe
 			try {
 				result = await Promise.race([completed, interrupted]);
 			} catch (error) {
-				await terminate(child);
+				await terminate(child, options.processListing);
 				await child.exited;
 				return { kind: "unavailable", cause: "abnormal_exit", detail: errorMessage(error) };
 			} finally {
 				clear();
 			}
 			if (result === "timeout" || result === "aborted") {
-				await terminate(child);
+				await terminate(child, options.processListing);
 				// SIGKILL cannot be ignored: reap the command so nothing outlives the call.
 				await child.exited;
 				completed.catch(() => undefined);
@@ -158,8 +175,12 @@ function checkEnvironment(input: CompletionCheckInput): Record<string, string> {
  * A descendant that both detaches and is reparented before this snapshot
  * escapes; closing that needs the containment scope in the PR discussion.
  */
-async function terminate(child: { readonly pid: number }): Promise<void> {
-	const descendants = await descendantsOf(child.pid);
+async function terminate(child: { readonly pid: number }, listing: DescendantListOptions = {}): Promise<void> {
+	const snapshot = await snapshotDescendants(child.pid, listing);
+	// A timed-out listing is not an empty tree: fall back to a bounded procfs walk
+	// so a detached descendant outside the command's process group is still killed.
+	// Without procfs (macOS) only the process group can still be killed.
+	const descendants = snapshot.complete ? snapshot.pids : await procDescendants(child.pid);
 	killGroup(child.pid);
 	for (const pid of descendants) {
 		try {
@@ -170,14 +191,17 @@ async function terminate(child: { readonly pid: number }): Promise<void> {
 	}
 }
 
+interface DescendantSnapshot {
+	readonly pids: readonly number[];
+	/** False when the process table could not be read completely. */
+	readonly complete: boolean;
+}
+
 /**
  * Reads the process tree asynchronously under a hard deadline so a contended
  * process table can never park the gateway's main event loop (#1047).
  */
-export async function descendantsOf(
-	root: number,
-	options: { readonly argv?: readonly string[]; readonly timeoutMs?: number } = {},
-): Promise<number[]> {
+async function snapshotDescendants(root: number, options: DescendantListOptions = {}): Promise<DescendantSnapshot> {
 	const argv = options.argv ?? ["ps", "-A", "-o", "pid=,ppid="];
 	const timeoutMs = options.timeoutMs ?? PS_LIST_TIMEOUT_MS;
 	let child: ReturnType<typeof Bun.spawn>;
@@ -189,7 +213,7 @@ export async function descendantsOf(
 			detached: true,
 		});
 	} catch {
-		return [];
+		return { pids: [], complete: false };
 	}
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const expired = new Promise<"timeout">((resolve) => {
@@ -209,9 +233,9 @@ export async function descendantsOf(
 		killGroup(child.pid);
 		await child.exited;
 		completed.catch(() => undefined);
-		return [];
+		return { pids: [], complete: false };
 	}
-	if (outcome.exitCode !== 0) return [];
+	if (outcome.exitCode !== 0) return { pids: [], complete: false };
 	const children = new Map<number, number[]>();
 	for (const line of outcome.stdout.split("\n")) {
 		const [pidText, ppidText] = line.trim().split(/\s+/);
@@ -231,7 +255,56 @@ export async function descendantsOf(
 			queue.push(pid);
 		}
 	}
+	return { pids: found, complete: true };
+}
+
+/**
+ * Linux procfs fallback for an incomplete process listing. Reading each
+ * process's direct children avoids scanning the whole uncontended process
+ * table. At the deadline the descendants found so far are returned.
+ */
+async function procDescendants(root: number): Promise<number[]> {
+	if (process.platform !== "linux") return [];
+	const deadline = Date.now() + PROC_LIST_TIMEOUT_MS;
+	const seen = new Set<number>([root]);
+	const queue = [root];
+	const found: number[] = [];
+	for (let next = queue.shift(); next !== undefined && Date.now() < deadline; next = queue.shift()) {
+		for (const pid of await procChildrenOf(next)) {
+			if (seen.has(pid)) continue;
+			seen.add(pid);
+			found.push(pid);
+			queue.push(pid);
+		}
+	}
 	return found;
+}
+
+async function procChildrenOf(pid: number): Promise<readonly number[]> {
+	let tids: string[];
+	try {
+		tids = await readdir(`/proc/${pid}/task`);
+	} catch {
+		return [];
+	}
+	const children = new Set<number>();
+	for (const tid of tids) {
+		try {
+			const content = await readFile(`/proc/${pid}/task/${tid}/children`, "utf8");
+			for (const token of content.trim().split(/\s+/)) {
+				if (!token) continue;
+				const child = Number(token);
+				if (Number.isSafeInteger(child) && child > 0) children.add(child);
+			}
+		} catch {
+			/* The task exited mid-scan; sibling threads may still list children. */
+		}
+	}
+	return [...children];
+}
+
+export async function descendantsOf(root: number, options: DescendantListOptions = {}): Promise<number[]> {
+	return [...(await snapshotDescendants(root, options)).pids];
 }
 
 function errorMessage(error: unknown): string {

@@ -716,26 +716,63 @@ type HelperJobsProbe =
  */
 const SERVICE_DIRECTORY_GIT_TIMEOUT_MS = 5_000;
 
-export function getServiceDirectory(): string {
-	// A source checkout runs this module from disk; a compiled binary embeds it under a
-	// virtual root, so fall back to the binary's own directory there. `process.execPath`
-	// alone is the bun runtime in a source checkout, never the service checkout.
-	// `existsSync` reports the virtual root as present, but it has no real path (issue #579).
-	const moduleDir = import.meta.dir;
-	const anchor = isEmbeddedModuleDir(moduleDir) ? dirname(process.execPath) : moduleDir;
+function readGitToplevel(cwd: string): string {
+	return withMainThreadOperation("git.rev_parse_show_toplevel", () =>
+		execSync("git rev-parse --show-toplevel", {
+			cwd,
+			encoding: "utf-8",
+			timeout: SERVICE_DIRECTORY_GIT_TIMEOUT_MS,
+			killSignal: "SIGKILL",
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		}).trim(),
+	);
+}
+
+/** Walks from a source module directory to the nearest checkout root without invoking git. */
+function sourceCheckoutRoot(moduleDir: string): string | undefined {
+	let directory: string;
 	try {
-		return withMainThreadOperation("git.rev_parse_show_toplevel", () =>
-			execSync("git rev-parse --show-toplevel", {
-				cwd: anchor,
-				encoding: "utf-8",
-				timeout: SERVICE_DIRECTORY_GIT_TIMEOUT_MS,
-				killSignal: "SIGKILL",
-				env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-			}).trim(),
-		);
+		directory = realpathSync(moduleDir);
 	} catch {
-		return anchor;
+		return undefined;
 	}
+	for (;;) {
+		if (existsSync(join(directory, ".git"))) return directory;
+		const parent = dirname(directory);
+		if (parent === directory) return undefined;
+		directory = parent;
+	}
+}
+
+export interface ServiceDirectoryOptions {
+	readonly gitTopLevel?: (cwd: string) => string;
+}
+
+/**
+ * Resolves the service checkout root. A source checkout runs this module from disk; a
+ * compiled binary embeds it under a virtual root, so fall back to the binary's own
+ * directory there. `process.execPath` alone is the bun runtime in a source checkout,
+ * never the service checkout. `existsSync` reports the virtual root as present, but it
+ * has no real path (issue #579).
+ *
+ * In source mode, a git timeout must never leave the nested module directory as the
+ * authoritative service root: it is inside the checkout and would let an ancestor cwd
+ * bypass the guard (#480). Fall back to the nearest `.git` ancestor. Without one there is
+ * no checkout root to protect, as when running from an extracted source archive.
+ */
+export function resolveServiceDirectory(moduleDir: string, options: ServiceDirectoryOptions = {}): string {
+	const embedded = isEmbeddedModuleDir(moduleDir);
+	const anchor = embedded ? dirname(process.execPath) : moduleDir;
+	const readTopLevel = options.gitTopLevel ?? readGitToplevel;
+	try {
+		return readTopLevel(anchor);
+	} catch {
+		return embedded ? anchor : (sourceCheckoutRoot(moduleDir) ?? anchor);
+	}
+}
+
+export function getServiceDirectory(): string {
+	return resolveServiceDirectory(import.meta.dir);
 }
 
 /** Nearest existing ancestor's realpath with the missing tail re-appended. */

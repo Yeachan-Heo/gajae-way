@@ -165,6 +165,23 @@ test("completion check kills a descendant that left the command's process group"
 	expect(await untilGone(escaped)).toBe(true);
 });
 
+test("completion check kills a detached descendant even when the process listing times out", async () => {
+	const setsid = Bun.which("setsid");
+	if (!setsid) return; // macOS has no setsid; the Linux CI matrix covers this case.
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const hungPidFile = join(listingDirectory, "hung-ps.pid");
+	const hungPs = await script(listingDirectory, `${recordPid("$$", hungPidFile)}\nsleep 30`);
+	const pidFile = join(directory, "escaped.pid");
+	const body = `${setsid} sleep 30 &\n${recordPid("$!", pidFile)}\nwait`;
+	const pending = commandCompletionCheck([await script(directory, body)], 3_000, {
+		processListing: { argv: [hungPs], timeoutMs: 150 },
+	}).check(lane(directory));
+	const escaped = await hookPid(pidFile);
+	expect(await pending).toEqual({ kind: "unavailable", cause: "timeout" });
+	expect(await untilGone(escaped)).toBe(true);
+});
+
 test("completion check kills a running command when its signal aborts", async () => {
 	const directory = await scratch();
 	const pidFile = join(directory, "check.pid");

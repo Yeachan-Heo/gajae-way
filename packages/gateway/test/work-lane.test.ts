@@ -73,6 +73,7 @@ import {
 	laneLastCommits,
 	laneSystemNotice,
 	reportText,
+	resolveServiceDirectory,
 	WorkLaneManager,
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
@@ -18872,6 +18873,37 @@ test("issue #480: the production service directory is this source checkout, not 
 		.trim();
 	expect(getServiceDirectory()).toBe(root);
 	expect(getServiceDirectory()).not.toBe(dirname(process.execPath));
+});
+
+test("issue #480: a source-mode git timeout retains the verified checkout root", () => {
+	const sourceModuleDir = join(import.meta.dir, "../src/orchestrator");
+	const root = Bun.spawnSync(["git", "-C", import.meta.dir, "rev-parse", "--show-toplevel"])
+		.stdout.toString()
+		.trim();
+	const serviceDirectory = resolveServiceDirectory(sourceModuleDir, {
+		gitTopLevel: () => {
+			throw new Error("git rev-parse timed out");
+		},
+	});
+	expect(serviceDirectory).toBe(root);
+	expect(serviceDirectory).not.toBe(sourceModuleDir);
+	expect(() => assertOutsideServiceDirectory(serviceDirectory, root, "probe")).toThrow();
+});
+
+test("issue #480: source outside any checkout still resolves when git fails", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-unverified-"));
+	try {
+		const moduleDir = join(directory, "packages", "gateway", "src", "orchestrator");
+		await mkdir(moduleDir, { recursive: true });
+		const serviceDirectory = resolveServiceDirectory(moduleDir, {
+			gitTopLevel: () => {
+				throw new Error("not a git repository");
+			},
+		});
+		expect(serviceDirectory).toBe(moduleDir);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
 });
 
 test("issue #579: a compiled binary resolves the service directory from its own path, not the virtual module root", async () => {
