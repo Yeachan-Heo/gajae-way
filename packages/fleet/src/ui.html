@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>가재</title>
+<style>
+:root { color-scheme: light dark; --accent: #ea533b; --line: color-mix(in srgb, currentColor 15%, transparent); }
+* { box-sizing: border-box; }
+body { font: 15px/1.5 system-ui, sans-serif; max-width: 720px; margin: 0 auto; padding: 32px 20px; }
+header, .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+header h1, .row b { flex: 1; margin: 0; }
+section { margin-top: 32px; }
+h2 { font-size: 16px; }
+.card { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin: 10px 0; }
+.card p { margin: 6px 0 0; opacity: .75; overflow-wrap: anywhere; }
+button { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:disabled { opacity: .5; cursor: default; }
+input, select { font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; width: 100%; }
+label { display: block; margin: 10px 0; }
+dialog { border: 1px solid var(--line); border-radius: 14px; padding: 22px; width: min(460px, 92vw); }
+dialog code { font-size: 22px; letter-spacing: 2px; }
+.error { color: var(--accent); }
+</style>
+</head>
+<body>
+<header><h1>가재</h1><button type="button" class="primary" id="new">새 가재</button></header>
+<p id="notice" role="alert" class="error"></p>
+<div id="gajaes" aria-live="polite"></div>
+<section>
+	<header><h2 style="flex:1">가재가 사는 곳</h2><button type="button" id="add-place">서버·클러스터 추가</button></header>
+	<div id="places" aria-live="polite"></div>
+</section>
+<section>
+	<header><h2 style="flex:1">금고</h2><button type="button" id="add-key">키 추가</button></header>
+	<p>키는 이 컴퓨터의 키체인에만 저장돼요.</p>
+	<div id="vault"></div>
+</section>
+<dialog id="dialog"></dialog>
+<script type="module">
+const token = location.hash.slice(1);
+const $ = (id) => document.getElementById(id);
+const ENGINES = { claude: "Claude", codex: "Codex", agy: "Antigravity", gjc: "GJC (커스텀 API · ChatGPT · Claude)" };
+const METHODS = { claude: [["claude", "Claude로 로그인"]], codex: [["codex", "ChatGPT로 로그인"]], agy: [["agy", "Google로 로그인"]], gjc: [["gjc-codex", "ChatGPT로 로그인"], ["gjc-claude", "Claude로 로그인"]] };
+const PLATFORMS = { slack: "Slack", discord: "Discord", telegram: "Telegram" };
+const KEY_KINDS = { ...PLATFORMS, api: "커스텀 API" };
+const FORMATS = { "openai-completions": "OpenAI 호환 (대부분)", "openai-responses": "OpenAI Responses", "anthropic-messages": "Anthropic 호환" };
+const STATES = { running: "실행 중", starting: "켜는 중", stopped: "꺼짐", broken: "문제 있음", issuing: "만드는 중… 첫 가재는 몇 분 걸려요", failed: "만들지 못했어요" };
+const PLACES = { local: "이 컴퓨터", server: "서버", kube: "Kubernetes" };
+let state = { places: [], vault: [] };
+// Gajaes by place id, and why a place could not be asked.
+const homes = new Map();
+const unreachable = new Map();
+const asking = new Set();
+const pathOf = (gajae) => `gajaes/${gajae.place}/${gajae.name}`;
+const placeName = (place) => place.target ? `${PLACES[place.kind]} · ${place.target}` : PLACES[place.kind];
+const details = new Map();
+const busy = new Set();
+
+async function api(path, body, signal) {
+	const response = await fetch(`/api/${path}`, {
+		method: body ? "POST" : "GET",
+		headers: { "x-fleet-token": token, ...(body ? { "content-type": "application/json" } : {}) },
+		...(body ? { body: JSON.stringify(body) } : {}),
+		signal,
+	});
+	const result = await response.json().catch(() => ({}));
+	if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
+	return result;
+}
+
+// Text always goes through textContent; nothing from a gajae is parsed as HTML.
+function el(tag, props = {}, ...children) {
+	const node = Object.assign(document.createElement(tag), props);
+	node.append(...children);
+	return node;
+}
+const button = (label, onclick, primary) => el("button", { type: "button", textContent: label, onclick, className: primary ? "primary" : "" });
+
+async function run(name, action) {
+	busy.add(name);
+	$("notice").textContent = "";
+	render();
+	try { await action(); } catch (error) { $("notice").textContent = error.message; }
+	busy.delete(name);
+	await refresh();
+}
+
+function card(gajae) {
+	const { name } = gajae;
+	const path = pathOf(gajae);
+	const detail = gajae.state === "running" ? details.get(path) : undefined;
+	const actions = [];
+	if (gajae.state === "running" && detail) {
+		if (!detail.loggedIn) actions.push(button("로그인", () => login(path, detail.engine), true));
+		else if (detail.engine !== "gjc") actions.push(button("대화", () => chat(path, name), true));
+		else {
+			if (detail.model) actions.push(button("대화", () => chat(path, name), true));
+			actions.push(button("모델", () => chooseModel(path, detail.model), !detail.model), button("두뇌 추가", () => login(path, detail.engine)));
+		}
+		actions.push(button("메신저 연결", () => connect(path)));
+	}
+	if (gajae.state === "running") actions.push(button("끄기", () => run(path, () => api(`${path}/stop`, {}))));
+	if (gajae.state === "stopped") actions.push(button("켜기", () => run(path, () => api(`${path}/start`, {})), true));
+	if (gajae.state !== "issuing")
+		actions.push(button("삭제", () => {
+			if (gajae.state === "failed" || confirm(`${name}을(를) 삭제할까요? 기억과 파일이 모두 사라지고 되돌릴 수 없어요.`))
+				run(path, () => api(`${path}/delete`, {}));
+		}));
+	for (const action of actions) action.disabled = busy.has(path);
+	const place = state.places.find(({ id }) => id === gajae.place);
+	const facts = [STATES[gajae.state]];
+	if (state.places.length > 1 && place) facts.unshift(placeName(place));
+	if (detail) facts.push(ENGINES[detail.engine].split(" ")[0], detail.loggedIn ? "로그인됨" : "로그인 필요", ...(detail.engine !== "gjc" || !detail.loggedIn ? [] : [detail.model ?? "모델을 골라 주세요"]), ...detail.platforms.map((p) => PLATFORMS[p]));
+	return el("div", { className: "card" }, el("div", { className: "row" }, el("b", { textContent: name }), ...actions),
+		el("p", { textContent: facts.join(" · ") }), ...(gajae.error ? [el("p", { className: "error", textContent: gajae.error })] : []));
+}
+
+function render() {
+	const gajaes = state.places.flatMap(({ id }) => homes.get(id) ?? []);
+	$("gajaes").replaceChildren(...(gajaes.length ? gajaes.map(card) : [el("p", { textContent: "아직 가재가 없어요. 새 가재를 만들어 보세요." })]));
+	$("places").replaceChildren(...state.places.map((place) => {
+		const problem = place.error ?? unreachable.get(place.id);
+		const status = place.state === "preparing" ? "준비하는 중… 몇 분 걸릴 수 있어요" : problem ? "연결하지 못했어요" : "사용할 수 있어요";
+		const forget = button("목록에서 빼기", () => (place.state === "failed" || confirm(`${placeName(place)}을(를) 목록에서 뺄까요? 그곳의 가재는 계속 실행돼요.`)) && run(place.id, () => api(`places/${place.id}/delete`, {})));
+		return el("div", { className: "card" }, el("div", { className: "row" }, el("b", { textContent: placeName(place) }), ...(place.kind === "local" || place.state === "preparing" ? [] : [forget])),
+			el("p", { textContent: status }), ...(problem ? [el("p", { className: "error", textContent: problem })] : []));
+	}));
+	$("vault").replaceChildren(...state.vault.map((entry) => el("div", { className: "card row" },
+		el("b", { textContent: `${KEY_KINDS[entry.kind]} · ${entry.label}` }),
+		button("삭제", () => confirm(`${entry.label} 키를 삭제할까요?`) && run(entry.id, () => api(`vault/${entry.id}/delete`, {}))))));
+}
+
+// Each place answers on its own, so a slow server does not hold up the rest.
+async function ask({ id }) {
+	if (asking.has(id)) return;
+	asking.add(id);
+	try {
+		const { gajaes } = await api(`gajaes/${id}`);
+		homes.set(id, gajaes.map((gajae) => ({ ...gajae, place: id })));
+		unreachable.delete(id);
+		render();
+		await Promise.all(homes.get(id).filter((gajae) => gajae.state === "running" && !busy.has(pathOf(gajae))).map(async (gajae) => {
+			try { details.set(pathOf(gajae), await api(`${pathOf(gajae)}/inspect`, {})); } catch { details.delete(pathOf(gajae)); }
+		}));
+	} catch (error) {
+		homes.delete(id);
+		unreachable.set(id, error.message);
+	}
+	asking.delete(id);
+	render();
+}
+
+async function refresh() {
+	try {
+		state = await api("state");
+		render();
+		await Promise.all(state.places.filter(({ state }) => state === "ready").map(ask));
+	} catch (error) { $("notice").textContent = error.message; }
+}
+
+function open(title, ...children) {
+	const dialog = $("dialog");
+	dialog.replaceChildren(el("h2", { textContent: title }), ...children, el("p", { className: "error", id: "dialog-error" }));
+	if (!dialog.open) dialog.showModal();
+}
+const close = () => $("dialog").close();
+const field = (label, props) => el("label", { textContent: label }, el("input", { required: true, autocomplete: "off", spellcheck: false, ...props }));
+const choice = (label, name, options) => el("label", { textContent: label }, el("select", { name }, ...options.map(([value, text]) => el("option", { value, textContent: text }))));
+
+function form(submitLabel, fields, onsubmit) {
+	const submit = el("button", { className: "primary", textContent: submitLabel });
+	const node = el("form", {}, ...fields, el("div", { className: "row" }, submit, button("닫기", close)));
+	node.onsubmit = async (event) => {
+		event.preventDefault();
+		submit.disabled = true;
+		$("dialog-error").textContent = "";
+		try { await onsubmit(Object.fromEntries(new FormData(node))); } catch (error) { $("dialog-error").textContent = error.message; }
+		submit.disabled = false;
+	};
+	return node;
+}
+
+$("new").onclick = () => {
+	const ready = state.places.filter((place) => place.state === "ready");
+	if (!ready.length) return addPlace();
+	open("새 가재", form("만들기", [
+	field("이름 (영문 소문자, 숫자, -)", { name: "name", pattern: "[a-z]([a-z0-9\\-]{0,28}[a-z0-9])?" }),
+		choice("두뇌", "engine", Object.entries(ENGINES)),
+		...(ready.length > 1 ? [choice("사는 곳", "place", ready.map((place) => [place.id, placeName(place)]))] : []),
+	], async ({ place = ready[0].id, ...values }) => { await api(`gajaes/${place}`, values); close(); await refresh(); }));
+};
+
+async function addPlace(kind = "server") {
+	const picker = choice("종류", "kind", [["server", "내 서버 (SSH)"], ["kube", "Kubernetes 클러스터"]]);
+	picker.querySelector("select").value = kind;
+	picker.querySelector("select").onchange = (event) => addPlace(event.target.value);
+	const fields = [picker];
+	if (kind === "server") fields.push(field("서버 주소", { name: "target", placeholder: "ubuntu@203.0.113.10" }),
+		el("p", { textContent: "리눅스 서버에 이 컴퓨터의 SSH 키로 접속해서 필요한 것을 모두 설치해요. 비밀번호 없이 sudo를 쓸 수 있는 계정이어야 해요." }));
+	else {
+		const { contexts } = await api("contexts").catch(() => ({ contexts: [] }));
+		if (!contexts.length) return open("서버·클러스터 추가", picker, el("p", { textContent: "이 컴퓨터의 kubectl에 등록된 클러스터가 없어요. 클러스터 관리자에게 받은 kubeconfig를 먼저 등록하세요." }), button("닫기", close));
+		fields.push(choice("클러스터", "target", contexts.map((name) => [name, name])), field("이미지 (사내 레지스트리를 쓸 때만)", { name: "image", required: false }));
+	}
+	open("서버·클러스터 추가", form("추가", fields, async (values) => { await api("places", values); close(); await refresh(); }));
+}
+$("add-place").onclick = () => addPlace();
+
+function login(path, engine) {
+	const label = ENGINES[engine].split(" ")[0];
+	const starts = METHODS[engine].map(([method, text]) => button(text, async (event) => {
+		const start = event.currentTarget;
+		start.disabled = true;
+		try {
+			const prompt = await api(`${path}/login`, { method });
+			const link = external(prompt.url, "로그인 페이지 열기");
+			if (prompt.needsCode) open(`${label} 로그인`, link, form("완료", [field(method === "gjc-claude" ? "로그인 후 열린 페이지의 주소 전체 (페이지가 안 열려도 괜찮아요)" : "로그인 후 받은 코드", { name: "code" })], async ({ code }) => {
+				await api(`${path}/login-code`, { code });
+				close();
+				await refresh();
+			}));
+			else open(`${label} 로그인`, link, el("p", { textContent: "열린 페이지에 이 코드를 입력하세요. 끝나면 목록에 '로그인됨'으로 바뀌어요." }), el("code", { textContent: prompt.userCode }), el("p", {}, button("닫기", close)));
+		} catch (error) { start.disabled = false; $("dialog-error").textContent = error.message; }
+	}, true));
+	const copy = button("이 컴퓨터의 로그인 복사", async () => {
+		copy.disabled = true;
+		try { await api(`${path}/copy-login`, { engine }); close(); await refresh(); } catch (error) { copy.disabled = false; $("dialog-error").textContent = error.message; }
+	});
+	const caution = engine === "agy" || engine === "gjc" ? "" : " 복사한 로그인은 원본과 서로를 로그아웃시킬 수 있어서, 새로 로그인하는 쪽이 안전해요.";
+	open(`${label} 로그인`, el("div", { className: "row" }, ...starts, engine === "gjc" ? button("커스텀 API", () => connectApi(path)) : copy, button("닫기", close)), el("p", { textContent: `가재마다 따로 로그인해요.${caution}` }));
+}
+
+// A plain link: popups opened after an await are blocked by browsers.
+const external = (href, label) => el("p", {}, el("a", { href, target: "_blank", rel: "noreferrer", textContent: label }));
+
+function chat(path, name) {
+	const log = el("div", { ariaLive: "polite" });
+	const closed = new AbortController();
+	$("dialog").addEventListener("close", () => closed.abort(), { once: true });
+	const say = (who, text) => log.append(el("p", { textContent: `${who}: ${text}`, style: "white-space: pre-wrap" }));
+	open(name, log, form("보내기", [field("메시지", { name: "text" })], async ({ text }) => {
+		const input = $("dialog").querySelector("input");
+		input.value = "";
+		say("나", text);
+		say(name, (await api(`${path}/chat`, { text }, closed.signal)).reply);
+	}));
+}
+
+function connectApi(path) {
+	const keys = state.vault.filter((entry) => entry.kind === "api");
+	if (!keys.length) return addKey("api", () => connectApi(path));
+	open("커스텀 API 연결", form("연결", [choice("금고의 API", "credential", keys.map((entry) => [entry.id, entry.label]))], async (values) => {
+		await api(`${path}/api`, values);
+		close();
+		await refresh();
+	}), el("p", {}, button("다른 API 추가", () => addKey("api", () => connectApi(path)))));
+}
+
+async function chooseModel(path, current) {
+	open("모델", el("p", { textContent: "모델 목록을 불러오는 중…" }), button("닫기", close));
+	try {
+		const { models } = await api(`${path}/models`, {});
+		if (!models.length) throw new Error("쓸 수 있는 모델이 없어요. API 주소와 키를 확인하거나 다시 로그인하세요.");
+		const picker = choice("모델", "model", models.map((model) => [model, model]));
+		if (models.includes(current)) picker.querySelector("select").value = current;
+		open("모델", form("사용", [picker], async (values) => { await api(`${path}/model`, values); close(); await refresh(); }));
+	} catch (error) { $("dialog-error").textContent = error.message; }
+}
+
+function connect(path) {
+	const keys = state.vault.filter((entry) => PLATFORMS[entry.kind]);
+	if (!keys.length) return addKey();
+	open("메신저 연결", form("연결", [
+		choice("금고의 키", "credential", keys.map((entry) => [entry.id, `${PLATFORMS[entry.kind]} · ${entry.label}`])),
+		field("내 메신저 사용자 ID (가재에게 DM할 사람)", { name: "owner", required: false }),
+	], async (values) => { await api(`${path}/connect`, values); close(); await refresh(); }));
+}
+
+function addKey(kind = "slack", next = close) {
+	const picker = choice("종류", "kind", Object.entries(KEY_KINDS));
+	picker.querySelector("select").value = kind;
+	picker.querySelector("select").onchange = (event) => addKey(event.target.value, next);
+	const fields = [picker, field("이름표", { name: "label", maxLength: 80 })];
+	if (kind === "slack") {
+		const slot = el("p", { textContent: "Slack 앱 링크를 준비하고 있어요…" });
+		api("slack-app", { name: "gajae" }).then(({ url }) => slot.replaceWith(external(url, "Slack 앱 만들기 (설정 자동 입력)")), (error) => { slot.textContent = error.message; });
+		fields.push(slot, el("p", { textContent: "앱을 만든 뒤 Install App에서 봇 토큰을, Basic Information → App-Level Tokens에서 connections:write 앱 토큰을 복사하세요." }),
+		field("봇 토큰 (xoxb-)", { name: "botToken", type: "password", pattern: "xoxb-\\S+" }), field("앱 토큰 (xapp-)", { name: "appToken", type: "password", pattern: "xapp-\\S+" }));
+	} else if (kind === "discord") {
+		const appId = field("애플리케이션 ID (초대 링크용)", { name: "appId", required: false, pattern: "\\d{15,22}" });
+		const invite = el("p");
+		fields.push(external("https://discord.com/developers/applications", "Discord 앱 만들기"),
+			el("p", { textContent: "New Application → Bot에서 MESSAGE CONTENT INTENT를 켜고 Reset Token으로 토큰을 복사하세요." }), appId,
+			button("초대 링크 만들기", async () => {
+				try { const { url } = await api("discord-invite", { appId: appId.querySelector("input").value }); invite.replaceChildren(external(url, "내 서버에 봇 초대")); } catch (error) { $("dialog-error").textContent = error.message; }
+			}), invite, field("봇 토큰", { name: "token", type: "password" }));
+	} else if (kind === "api") {
+		fields.push(choice("형식", "format", Object.entries(FORMATS)), field("API 주소", { name: "baseUrl", type: "url", placeholder: "https://api.example.com/v1" }),
+			field("API 키", { name: "apiKey", type: "password" }), field("모델 이름 (비워 두면 목록에서 골라요. Anthropic 호환은 꼭 필요해요)", { name: "model", required: false }));
+	} else fields.push(el("p", { textContent: "Telegram의 @BotFather에게 /newbot을 보내고 받은 토큰을 붙여 넣으세요." }), field("봇 토큰", { name: "token", type: "password" }));
+	open("키 추가", form("저장", fields, async (values) => { await api("vault", values); await refresh(); next(); }));
+}
+$("add-key").onclick = () => addKey();
+
+await refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+</script>
+</body>
+</html>

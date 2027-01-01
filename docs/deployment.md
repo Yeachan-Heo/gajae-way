@@ -57,6 +57,40 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.gajaeway.gate
 
 After services are enabled, use the OS service manager (and `gajaeway ops restart-stack`) rather than `gajaeway up` against the same home. See [Service manager: leases and broker unit](#service-manager-leases-and-broker-unit) for ownership, lease, and restart behavior.
 
+## Fleet: one isolated machine per gajae
+
+`packages/fleet` issues, signs in, connects, stops, and deletes gajaes from one small window. Each gajae is its own machine: a Lima VM on a Mac, or a single-replica StatefulSet with its own volume on your own server or a Kubernetes cluster. One window manages all of these places at once. Both kinds run the same `provision.sh` and `bootstrap.sh`.
+
+### macOS app (Apple Silicon, macOS 14+)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
+```
+
+This installs the app from the latest release and opens it; run it again to update. From a checkout, `sh scripts/build-macos-app.sh` writes `dist/Gajae.app`. Lima is bundled. The app is signed ad hoc unless the release has signing secrets (see below), so use the installer: macOS blocks an ad-hoc signed app that was downloaded with a browser. The first gajae also builds the base VM (`gajaebase`), so it takes longer than later ones, which are clones. Nothing from the Mac is mounted into a VM. Quitting the app leaves the VMs running; they do not start by themselves after the Mac restarts. Delete `gajaebase` with `limactl delete gajaebase` to pick up newer releases for gajaes issued afterwards; existing ones are unaffected.
+
+### Your own server
+
+Choose **서버·클러스터 추가** and enter `user@host` (or `user@host:port`, or an ssh config alias). The app connects with this computer's ssh keys and installs a single-node [k3s](https://k3s.io) when the server has none. The server must run Linux, accept the key without a prompt, and give that user passwordless `sudo`. An existing k3s is used unchanged. k3s listens on port 6443 and other node ports, so keep everything except ssh closed in the server's firewall. Removing the server from the list leaves k3s and its gajaes running.
+
+### Kubernetes
+
+Choose **서버·클러스터 추가**, then a context from this computer's kubeconfig. The app creates the `gajaes` namespace when it is missing and uses the cluster's default storage class. Releases publish the image as `ghcr.io/yeachan-heo/gajae:<version>`; enter another image for a cluster that pulls from its own registry (`docker build -t registry.example.com/gajae packages/fleet`).
+
+The control plane runs on the operator's machine with that machine's kubeconfig and needs `create`, `get`, `list`, `watch`, `patch`, and `delete` on StatefulSets and their scale, `delete` on PersistentVolumeClaims, `create` on `pods/exec`, and `get` on the namespace (`create` if it is missing). Pods run as uid 1001 without capabilities, privilege escalation, or a service account token. Deleting a gajae deletes its volume.
+
+### Credentials
+
+- **Engine logins** (`claude`, `codex`, `agy`, `gjc`) belong to one gajae. Signing in from the window runs the CLI's own login inside the gajae. Copying this computer's login is available for `claude`, `codex`, and `agy`; Claude and Codex rotate refresh tokens, so the copy and the original can sign each other out.
+- **`gjc` and custom APIs**: a `gjc` gajae can use a custom API, a ChatGPT (Codex) login, a Claude login, or any mix of them; the **모델** button picks the default model among all connected ones, and `gjc` does not answer until one is chosen. A custom API is an address, a key, and a format: OpenAI-compatible chat completions, OpenAI Responses, or Anthropic-compatible. It is kept in the vault and registered as the `custom` provider, one per gajae. Inside the gajae the key is stored in `broker.env` and `secrets/custom-api-key`, both private to its user.
+- **Chat tokens** (Slack, Discord, Telegram) are kept in the vault. Secrets go to the OS keychain; `~/.gajaeway-fleet/vault.json` lists only names. The window links to the prefilled Slack app manifest and builds the Discord invite link. Connecting sends the tokens over stdin, and `gajaeway setup` validates them against the platform before writing them inside the gajae. Removing a vault entry does not revoke tokens already placed in a gajae.
+
+The server listens on `127.0.0.1` only, and every API call needs the random token from the launch URL.
+
+### Releasing the app and image
+
+A release tag builds `Gajae-macos-arm64.zip` and the multi-arch image. After the first image is pushed, set the `gajae` package to public in its GitHub package settings, or clusters cannot pull it. For a Developer ID signed and notarized app, add the repository secrets `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_PASSWORD`.
+
 ## Agent-to-Employee onboarding
 
 `gajaeway spawn` scans primary git repositories read-only and writes starter `SOUL.md`, `USER.md`, `AGENTS.md`, and `spawn-plan.json` under `$GAJAEWAY_HOME/workspace`:

@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Features
+- **fleet**: Add a minimal control plane that issues, signs in, connects, stops, and deletes isolated gajaes, each in its own Lima VM on a Mac or its own StatefulSet on a Linux server added over SSH or a Kubernetes cluster, with chat tokens kept in the OS keychain
+- **fleet**: Let a `gjc` gajae use a custom OpenAI- or Anthropic-compatible API, a ChatGPT login, a Claude login, or a mix, and choose its model from the window
+- **fleet**: Install the macOS app with one line (`scripts/install-app.sh`), and publish the app and the `ghcr.io/yeachan-heo/gajae` image with every release
 - **cli,relay**: Give new Slack apps and Discord invites the permissions of a human teammate by default, such as joining and creating channels, starting threads, pinning, and inviting people, without workspace or server administration. Existing Slack apps need a manifest update and reinstall, and existing Discord bots need the new invite link
 
 ### Fixes

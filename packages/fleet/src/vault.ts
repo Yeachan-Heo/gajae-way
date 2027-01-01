@@ -1,0 +1,107 @@
+import { randomUUID } from "node:crypto";
+import { readJson, writeJson } from "./private-file";
+
+/**
+ * What a vault entry connects a gajae to: a chat platform, or a custom model API.
+ * Engine logins are not kept here: each gajae holds its own, since a shared one
+ * gets revoked.
+ */
+export const CREDENTIAL_KINDS = ["slack", "discord", "telegram", "api"] as const;
+export type CredentialKind = (typeof CREDENTIAL_KINDS)[number];
+
+/** Everything about an entry except its secret; safe to list and to send to the UI. */
+export interface VaultEntry {
+	readonly id: string;
+	readonly kind: CredentialKind;
+	readonly label: string;
+	readonly createdAt: string;
+}
+
+/** The OS credential store. `Bun.secrets` satisfies it. */
+export interface SecretStore {
+	get(key: { service: string; name: string }): Promise<string | null>;
+	set(key: { service: string; name: string; value: string }): Promise<void>;
+	delete(key: { service: string; name: string }): Promise<boolean>;
+}
+
+const SERVICE = "dev.gajaeway.vault";
+const LABEL_MAX = 80;
+
+function isEntry(value: unknown): value is VaultEntry {
+	if (value === null || typeof value !== "object") return false;
+	const entry = value as Record<string, unknown>;
+	return (
+		typeof entry.id === "string" &&
+		typeof entry.label === "string" &&
+		typeof entry.createdAt === "string" &&
+		(CREDENTIAL_KINDS as readonly unknown[]).includes(entry.kind)
+	);
+}
+
+/**
+ * Secrets live only in the OS credential store. The store cannot be enumerated,
+ * so `indexPath` records which entries exist, without any secret material.
+ */
+export class Vault {
+	#queue: Promise<unknown> = Promise.resolve();
+
+	constructor(
+		readonly indexPath: string,
+		readonly store: SecretStore = Bun.secrets,
+	) {}
+
+	async list(): Promise<readonly VaultEntry[]> {
+		const parsed = (await readJson(this.indexPath)) ?? [];
+		if (!Array.isArray(parsed) || !parsed.every(isEntry)) throw new Error(`invalid vault index: ${this.indexPath}`);
+		return parsed;
+	}
+
+	add(kind: CredentialKind, label: string, secret: string): Promise<VaultEntry> {
+		return this.#exclusive(async () => {
+			const name = label.trim();
+			if (!name || name.length > LABEL_MAX) throw new Error(`label must be 1-${LABEL_MAX} characters`);
+			if (!secret) throw new Error("secret must not be empty");
+			const entries = await this.list();
+			if (entries.some((entry) => entry.kind === kind && entry.label === name))
+				throw new Error(`${kind} already has a credential labelled ${name}`);
+			const entry: VaultEntry = { id: randomUUID(), kind, label: name, createdAt: new Date().toISOString() };
+			await this.store.set({ service: SERVICE, name: entry.id, value: secret });
+			try {
+				await writeJson(this.indexPath, [...entries, entry]);
+			} catch (error) {
+				// An unindexed secret could never be found or removed again.
+				await this.store.delete({ service: SERVICE, name: entry.id });
+				throw error;
+			}
+			return entry;
+		});
+	}
+
+	async reveal(id: string): Promise<{ readonly entry: VaultEntry; readonly secret: string }> {
+		const entry = (await this.list()).find((candidate) => candidate.id === id);
+		if (!entry) throw new Error(`no such credential: ${id}`);
+		const secret = await this.store.get({ service: SERVICE, name: id });
+		if (secret === null) throw new Error(`${entry.kind} credential ${entry.label} is missing from the OS keychain`);
+		return { entry, secret };
+	}
+
+	remove(id: string): Promise<void> {
+		return this.#exclusive(async () => {
+			const entries = await this.list();
+			if (!entries.some((entry) => entry.id === id)) throw new Error(`no such credential: ${id}`);
+			// Secret first: a failure here keeps the entry listed, so removal can be retried.
+			await this.store.delete({ service: SERVICE, name: id });
+			await writeJson(
+				this.indexPath,
+				entries.filter((entry) => entry.id !== id),
+			);
+		});
+	}
+
+	/** Serializes read-modify-write cycles on the index within this process. */
+	#exclusive<T>(operation: () => Promise<T>): Promise<T> {
+		const run = this.#queue.then(operation);
+		this.#queue = run.catch(() => undefined);
+		return run;
+	}
+}

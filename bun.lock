@@ -85,6 +85,13 @@
         "@gajae-gateway/sdk": "^0.4.0",
       },
     },
+    "packages/fleet": {
+      "name": "@gajae-gateway/fleet",
+      "version": "0.1.0",
+      "dependencies": {
+        "@gajae-gateway/sdk": "workspace:*",
+      },
+    },
     "packages/gateway": {
       "name": "@gajae-gateway/gateway",
       "version": "0.1.0",
@@ -187,6 +194,8 @@
     "@gajae-gateway/conformance": ["@gajae-gateway/conformance@workspace:packages/conformance"],
 
     "@gajae-gateway/console": ["@gajae-gateway/console@workspace:packages/console"],
+
+    "@gajae-gateway/fleet": ["@gajae-gateway/fleet@workspace:packages/fleet"],
 
     "@gajae-gateway/gateway": ["@gajae-gateway/gateway@workspace:packages/gateway"],
 

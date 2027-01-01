@@ -1,0 +1,28 @@
+# Prepended to the scripts that (re)start a gajae's services. A VM runs them as
+# systemd user units; a pod runs them under entrypoint.sh, which starts whatever
+# is configured and relaunches whatever exits.
+export PATH="$HOME/.local/bin:$PATH"
+export GAJAEWAY_HOME="$HOME/.gajaeway"
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+
+restart_services() {
+	if [ ! -d /run/systemd/system ]; then
+		pkill -TERM -u "$(id -u)" -f '/gajaeway-(gateway|slack|discord|telegram)( |$)' || true
+		return 0
+	fi
+	gajaeway services install --bin-dir "$(dirname "$(command -v gajaeway)")"
+	systemctl --user daemon-reload
+	if [ -f "$HOME/.config/systemd/user/gajaeway-broker.service" ]; then
+		systemctl --user enable gajaeway-broker.service
+		# Restarted too, because it reads broker.env and its model providers at startup.
+		systemctl --user restart gajaeway-broker.service
+	fi
+	systemctl --user enable gajaeway-gateway.service
+	systemctl --user restart gajaeway-gateway.service
+	for platform in slack discord telegram; do
+		if [ -f "$GAJAEWAY_HOME/adapter-$platform.json" ]; then
+			systemctl --user enable "gajaeway-adapter-$platform.service"
+			systemctl --user restart "gajaeway-adapter-$platform.service"
+		fi
+	done
+}
