@@ -31,6 +31,7 @@ dialog code { font-size: 22px; letter-spacing: 2px; }
 <section>
 	<header><h2 style="flex:1">가재가 사는 곳</h2><button type="button" id="add-place">서버·클러스터 추가</button></header>
 	<div id="places" aria-live="polite"></div>
+	<div id="aside" class="card" hidden></div>
 </section>
 <section>
 	<header><h2 style="flex:1">금고</h2><button type="button" id="add-key">키 추가</button></header>
@@ -112,7 +113,7 @@ function card(gajae) {
 	const place = state.places.find(({ id }) => id === gajae.place);
 	const facts = [STATES[gajae.state]];
 	if (state.places.length > 1 && place) facts.unshift(placeName(place));
-	if (detail) facts.push(ENGINES[detail.engine].split(" ")[0], detail.loggedIn ? "로그인됨" : "로그인 필요", ...(detail.engine !== "gjc" || !detail.loggedIn ? [] : [detail.model ?? "모델을 골라 주세요"]), ...detail.platforms.map((p) => PLATFORMS[p]));
+	if (detail) facts.push(ENGINES[detail.engine].split(" ")[0], detail.loggedIn ? "로그인됨" : "로그인 필요", ...(detail.engine !== "gjc" || !detail.loggedIn ? [] : [detail.model ?? "모델을 골라 주세요"]), ...detail.platforms.map((p) => PLATFORMS[p]), ...(detail.aside ? ["내 Aside 연결됨"] : []));
 	return el("div", { className: "card" }, el("div", { className: "row" }, el("b", { textContent: name }), ...actions),
 		el("p", { textContent: facts.join(" · ") }), ...(gajae.error ? [el("p", { className: "error", textContent: gajae.error })] : []));
 }
@@ -120,6 +121,11 @@ function card(gajae) {
 function render() {
 	const gajaes = state.places.flatMap(({ id }) => homes.get(id) ?? []);
 	$("gajaes").replaceChildren(...(gajaes.length ? gajaes.map(card) : [el("p", { textContent: "아직 가재가 없어요. 새 가재를 만들어 보세요." })]));
+	$("aside").hidden = state.aside === undefined;
+	if (state.aside !== undefined) $("aside").replaceChildren(
+		el("div", { className: "row" }, el("b", { textContent: `내 Aside 브라우저 연결: ${state.aside ? "켜짐" : "꺼짐"}` }),
+			button(state.aside ? "끄기" : "켜기", () => run("aside", () => api("aside", { enabled: !state.aside })))),
+		el("p", { textContent: "이 컴퓨터의 가재가 로그인된 내 Aside를 그대로 써요. 가재에게 말을 걸 수 있는 사람은 내 계정으로 웹을 쓰게 할 수 있어요." }));
 	$("places").replaceChildren(...state.places.map((place) => {
 		const problem = place.error ?? unreachable.get(place.id);
 		const status = place.state === "preparing" ? "준비하는 중… 몇 분 걸릴 수 있어요" : problem ? "연결하지 못했어요" : "사용할 수 있어요";

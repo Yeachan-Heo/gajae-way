@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { generateDiscordInviteUrl } from "../../cli/src/discord-setup";
 import { generateSlackManifestUrl } from "../../cli/src/slack-setup";
 import { API_FORMATS, assertCustomApi, type CustomApi, connectApi, listModels, setModel } from "./brain";
+import type { AsideBridge } from "./bridge";
 import { openChat } from "./chat";
 import { COPY_ENGINES, type CopyEngine, installLogin, readLocalLogin } from "./credentials";
 import type { ChatCredential, Fleet } from "./fleet";
@@ -14,6 +15,8 @@ import { CREDENTIAL_KINDS, type CredentialKind, type Vault } from "./vault";
 export interface FleetServerOptions {
 	readonly places: Places;
 	readonly vault: Vault;
+	/** Absent when this computer has no Aside or cannot run VMs. */
+	readonly bridge?: AsideBridge;
 	/** 0 picks a free port. */
 	readonly port?: number;
 	readonly readLocal?: (engine: CopyEngine) => Promise<string | undefined>;
@@ -64,7 +67,7 @@ function chatCredential(kind: CredentialKind, secret: string): ChatCredential {
  * neither other local users nor web pages can drive it.
  */
 export function startFleetServer(options: FleetServerOptions) {
-	const { places, vault } = options;
+	const { places, vault, bridge } = options;
 	const readLocal = options.readLocal ?? ((engine) => readLocalLogin(engine));
 	const token = randomBytes(32).toString("base64url");
 	/** Gajaes being issued, or whose issue failed and has not been dismissed. Keys are `place/name`. */
@@ -117,7 +120,10 @@ export function startFleetServer(options: FleetServerOptions) {
 		const key = `${place}/${name}`;
 		switch (action) {
 			case "inspect":
-				return await fleet.inspect(name);
+				return {
+					...(await fleet.inspect(name)),
+					...(place === "local" && bridge ? { aside: bridge.connected(name) } : {}),
+				};
 			case "start":
 				await fleet.runtime.start(name);
 				return {};
@@ -197,7 +203,12 @@ export function startFleetServer(options: FleetServerOptions) {
 		signal: AbortSignal,
 	): Promise<object | undefined> {
 		const [resource, id, action] = path;
-		if (method === "GET" && resource === "state") return { places: await places.list(), vault: await vault.list() };
+		if (method === "GET" && resource === "state")
+			return {
+				places: await places.list(),
+				vault: await vault.list(),
+				...(bridge ? { aside: await bridge.enabled() } : {}),
+			};
 		if (method === "GET" && resource === "contexts") return { contexts: await places.contexts() };
 		if (resource === "gajaes" && id !== undefined) {
 			const fleet = await places.fleet(id);
@@ -222,6 +233,11 @@ export function startFleetServer(options: FleetServerOptions) {
 		}
 		if (resource === "vault" && id !== undefined && action === "delete") {
 			await vault.remove(id);
+			return {};
+		}
+		if (resource === "aside" && bridge) {
+			if (typeof body.enabled !== "boolean") throw new BadRequest("enabled must be true or false");
+			await bridge.setEnabled(body.enabled);
 			return {};
 		}
 		if (resource === "slack-app") return { url: generateSlackManifestUrl({ appName: text(body, "name") }) };

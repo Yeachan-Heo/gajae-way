@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { openBrowserUrl } from "../../cli/src/browser";
 import { discoverLoginPath } from "../../cli/src/services";
+import { AsideBridge } from "./bridge";
 import { LimaRuntime } from "./lima";
 import { Places } from "./places";
 import { startFleetServer } from "./server";
@@ -24,11 +25,20 @@ const home = join(homedir(), ".gajaeway-fleet");
 // ssh puts its connection sockets here before anything else is saved.
 await mkdir(home, { recursive: true, mode: 0o700 });
 const local = Bun.which("limactl", { PATH: process.env.PATH }) ? new LimaRuntime("gajaebase") : undefined;
+const aside = Bun.which("aside", { PATH: `${process.env.PATH}:${join(homedir(), ".local", "bin")}` });
+const bridge = local && aside ? new AsideBridge(local, aside, home) : undefined;
 const server = startFleetServer({
+	...(bridge ? { bridge } : {}),
 	places: new Places(join(home, "places.json"), local),
 	vault: new Vault(join(home, "vault.json")),
 });
 console.log(server.url);
 if (args.length === 0) await openBrowserUrl(server.url);
+if (bridge) {
+	const reconcile = () =>
+		void bridge.reconcile().catch((error: Error) => console.error(`aside bridge: ${error.message}`));
+	reconcile();
+	setInterval(reconcile, 5_000);
+}
 for (const signal of ["SIGINT", "SIGTERM"] as const)
-	process.once(signal, () => void server.stop().then(() => process.exit(0)));
+	process.once(signal, () => void Promise.all([server.stop(), bridge?.stop()]).then(() => process.exit(0)));

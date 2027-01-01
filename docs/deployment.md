@@ -69,6 +69,12 @@ curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/
 
 This installs the app from the latest release and opens it; run it again to update. From a checkout, `sh scripts/build-macos-app.sh` writes `dist/Gajae.app`. Lima is bundled. The app is signed ad hoc unless the release has signing secrets (see below), so use the installer: macOS blocks an ad-hoc signed app that was downloaded with a browser. The first gajae also builds the base VM (`gajaebase`), so it takes longer than later ones, which are clones. Nothing from the Mac is mounted into a VM. Quitting the app leaves the VMs running; they do not start by themselves after the Mac restarts. Delete `gajaebase` with `limactl delete gajaebase` to pick up newer releases for gajaes issued afterwards; existing ones are unaffected.
 
+#### Your own Aside browser
+
+When the [Aside](https://aside.com) CLI is installed on the Mac, every running local gajae is connected to the Aside browser that is already open, without any setup. The app forwards one socket into each VM over ssh and starts `aside mcp` on the Mac for each connection. Claude, Codex, and agy get it as the `aside` MCP server; `gjc` uses its Aside browser mode through an `aside` command in the VM that offers only `repl` and `exec`. Cookies and profiles stay on the Mac.
+
+This gives a gajae your logged-in browser, so anyone who can talk to that gajae can have it act on the web as you. Turn it off with **내 Aside 브라우저 연결** in the window. The connection works only while the app and Aside are open. Gajaes on a server or a cluster are never connected.
+
 ### Your own server
 
 Choose **서버·클러스터 추가** and enter `user@host` (or `user@host:port`, or an ssh config alias). The app connects with this computer's ssh keys and installs a single-node [k3s](https://k3s.io) when the server has none. The server must run Linux, accept the key without a prompt, and give that user passwordless `sudo`. An existing k3s is used unchanged. k3s listens on port 6443 and other node ports, so keep everything except ssh closed in the server's firewall. Removing the server from the list leaves k3s and its gajaes running.

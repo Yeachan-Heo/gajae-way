@@ -1,3 +1,5 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import provisionScript from "./provision.sh" with { type: "text" };
 import {
 	assertGajaeName,
@@ -117,6 +119,22 @@ export class LimaRuntime implements GajaeRuntime {
 
 	exec(name: string, command: readonly string[], stdin?: string): Promise<CommandResult> {
 		return this.run(this.hostCommand(name, command), stdin);
+	}
+
+	forwardCommand(name: string, guestSocket: string, hostSocket: string): readonly string[] {
+		const target = instance(name);
+		return [
+			"ssh",
+			`-F${join(process.env.LIMA_HOME ?? join(homedir(), ".lima"), target, "ssh.config")}`,
+			// Lima's shared connection would outlive this command and keep the socket bound.
+			"-oControlMaster=no",
+			"-oControlPath=none",
+			"-oExitOnForwardFailure=yes",
+			"-oServerAliveInterval=15",
+			"-N",
+			`-R${guestSocket}:${hostSocket}`,
+			`lima-${target}`,
+		];
 	}
 
 	hostCommand(name: string, command: readonly string[]): readonly string[] {
