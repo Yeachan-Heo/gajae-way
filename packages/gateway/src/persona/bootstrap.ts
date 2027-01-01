@@ -126,11 +126,24 @@ function cleanLine(value: string): string {
 	return normalizeUnsafeSeparators(value).trim();
 }
 
+function utf8CharBytes(char: string): number {
+	const code = char.codePointAt(0) ?? 0;
+	if (code <= 0x7f) return 1;
+	if (code <= 0x7ff) return 2;
+	if (code <= 0xffff) return 3;
+	return 4;
+}
+
 function boundedLine(value: string, maxBytes = 160): string {
+	const cleaned = cleanLine(value);
+	if (cleaned.length * 3 <= maxBytes) return cleaned;
 	let result = "";
-	for (const character of cleanLine(value)) {
-		if (Buffer.byteLength(result + character, "utf8") > maxBytes) break;
+	let bytes = 0;
+	for (const character of cleaned) {
+		const step = utf8CharBytes(character);
+		if (bytes + step > maxBytes) break;
 		result += character;
+		bytes += step;
 	}
 	return result;
 }
@@ -242,29 +255,82 @@ function tailExcerpt(body: string, cap: number): string {
 	const [heading = "## Recent entry", ...rest] = newest.split("\n");
 	const prefix = `${heading}\n[older content in this entry omitted]\n`;
 	const remaining = Math.max(0, cap - Buffer.byteLength(prefix, "utf8"));
-	let suffix = "";
-	for (const character of [...rest.join("\n")].reverse()) {
-		if (Buffer.byteLength(character + suffix, "utf8") > remaining) break;
-		suffix = character + suffix;
+	const chars = Array.from(rest.join("\n"));
+	let bytes = 0;
+	let keepFrom = chars.length;
+	for (let i = chars.length - 1; i >= 0; i--) {
+		const step = utf8CharBytes(chars[i]!);
+		if (bytes + step > remaining) break;
+		bytes += step;
+		keepFrom = i;
 	}
+	const suffix = chars.slice(keepFrom).join("");
 	return `${prefix}${suffix}`.trim();
 }
 
 async function readUtf8Bounded(target: string, limit: number, reportedSize: number): Promise<string> {
 	const handle = await open(target, "r");
 	try {
-		const buffer = Buffer.alloc(limit + 1);
+		// Allocate only what the file actually needs (plus 1 sentinel byte to detect concurrent growth past limit)
+		// instead of eagerly allocating 4 MiB per daily file on every session bootstrap.
+		const initialSize = Math.min(Math.max(reportedSize, 0) + 1, limit + 1);
+		let buffer = Buffer.allocUnsafe(Math.max(1, initialSize));
 		let offset = 0;
-		while (offset < buffer.length) {
+		for (;;) {
+			if (offset === buffer.length) {
+				if (offset > limit) throw new SourceTooLargeError(Math.max(reportedSize, offset));
+				const nextSize = Math.min(buffer.length * 2, limit + 1);
+				const grown = Buffer.allocUnsafe(nextSize);
+				buffer.copy(grown, 0, 0, offset);
+				buffer = grown;
+			}
 			const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
 			if (bytesRead === 0) break;
 			offset += bytesRead;
+			if (offset > limit) throw new SourceTooLargeError(Math.max(reportedSize, offset));
 		}
-		if (offset > limit) throw new SourceTooLargeError(Math.max(reportedSize, offset));
 		return buffer.subarray(0, offset).toString("utf8");
 	} finally {
 		await handle.close();
 	}
+}
+
+interface DailyIndexedEntry {
+	readonly text: string;
+	readonly intentId?: string;
+}
+
+interface DailyIndexCacheEntry {
+	readonly mtimeMs: number;
+	readonly size: number;
+	readonly byOrigin: ReadonlyMap<string, readonly DailyIndexedEntry[]>;
+}
+
+const DAILY_INDEX_CACHE_LIMIT = 8;
+const dailyIndexCache = new Map<string, DailyIndexCacheEntry>();
+
+function captureIntentId(entry: string): string | undefined {
+	const match = /^[ \t]*(?:[-*][ \t]+)?intent-id[ \t]*:[ \t]*([^\r\n]+?)[ \t]*$/m.exec(entry);
+	return match?.[1];
+}
+
+function indexDailyByOrigin(text: string): ReadonlyMap<string, readonly DailyIndexedEntry[]> {
+	const grouped = new Map<string, DailyIndexedEntry[]>();
+	for (const entry of text.split(/(?=^##\s+)/m)) {
+		const assoc = associatedOriginKeys(entry);
+		if (assoc.malformed || assoc.keys.size !== 1) continue;
+		const origin = assoc.keys.values().next().value as string;
+		const cleaned = safeText(entry.trim());
+		if (!cleaned) continue;
+		const intentId = captureIntentId(entry);
+		let bucket = grouped.get(origin);
+		if (!bucket) {
+			bucket = [];
+			grouped.set(origin, bucket);
+		}
+		bucket.push({ text: cleaned, ...(intentId === undefined ? {} : { intentId }) });
+	}
+	return grouped;
 }
 
 async function readSection(
@@ -289,11 +355,29 @@ async function readDailySection(
 	allowed: readonly string[],
 	key: string,
 	excerptCap: number,
+	excludedIntentIds?: ReadonlySet<string>,
 ): Promise<SourceSection> {
 	const target = await confinedFile(root, relativePath, allowed);
 	const info = await stat(target);
 	if (info.size > MAX_DAILY_SOURCE_READ_BYTES) throw new SourceTooLargeError(info.size);
-	const full = dailyEntries(await readUtf8Bounded(target, MAX_DAILY_SOURCE_READ_BYTES, info.size), key).trim();
+	let cached = dailyIndexCache.get(target);
+	if (!cached || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
+		const raw = await readUtf8Bounded(target, MAX_DAILY_SOURCE_READ_BYTES, info.size);
+		cached = { mtimeMs: info.mtimeMs, size: info.size, byOrigin: indexDailyByOrigin(raw) };
+		dailyIndexCache.delete(target);
+		dailyIndexCache.set(target, cached);
+		if (dailyIndexCache.size > DAILY_INDEX_CACHE_LIMIT) {
+			const oldest = dailyIndexCache.keys().next().value;
+			if (oldest !== undefined) dailyIndexCache.delete(oldest);
+		}
+	}
+	const entries = (cached.byOrigin.get(key) ?? []).filter(
+		(entry) => entry.intentId === undefined || excludedIntentIds?.has(entry.intentId) !== true,
+	);
+	const full = entries
+		.map((entry) => entry.text)
+		.join("\n\n")
+		.trim();
 	if (!full) throw new Error("no_safe_content");
 	const totalBytes = Buffer.byteLength(full, "utf8");
 	if (totalBytes <= excerptCap)
@@ -431,6 +515,8 @@ export async function buildSessionBootstrap(input: {
 	readonly engagement?: BootstrapEngagement;
 	readonly config: GatewayConfig;
 	readonly now?: Date;
+	/** Revoked captures whose corpus entries must not enter a prompt while their purge is pending. */
+	readonly excludedCaptureIntentIds?: ReadonlySet<string>;
 }): Promise<SessionBootstrap> {
 	const key = originKey(input.origin);
 	const marker = markerFor(key, input.epoch);
@@ -614,7 +700,17 @@ export async function buildSessionBootstrap(input: {
 		let dropped = false;
 		for (const path of datePaths(date, capture)) {
 			try {
-				candidates.push(await readDailySection(resolved.memory, path, label, resolved.allowed, key, excerptCap));
+				candidates.push(
+					await readDailySection(
+						resolved.memory,
+						path,
+						label,
+						resolved.allowed,
+						key,
+						excerptCap,
+						input.excludedCaptureIntentIds,
+					),
+				);
 				included = true;
 				break;
 			} catch (error) {

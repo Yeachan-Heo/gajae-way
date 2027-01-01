@@ -270,6 +270,7 @@ test("an age sweep expires stale unsettled rows and returns expiry evidence", as
 			payloadJson: "{}",
 		});
 		ledger.confirm("confirmed");
+		const lastActivityAt = ledger.get("stale")?.updatedAt as string;
 		const now = Date.now() + 24 * 60 * 60_000 + 1;
 		const expired = ledger.expireStale(24 * 60 * 60_000, now);
 		expect(expired).toEqual([
@@ -278,7 +279,9 @@ test("an age sweep expires stale unsettled rows and returns expiry evidence", as
 				originKey: "discord/channel/c",
 				attempts: 0,
 				expiredAt: new Date(now).toISOString(),
+				lastActivityAt,
 				lastError: null,
+				ackTimeout: false,
 			},
 		]);
 		expect(ledger.get("stale")?.state).toBe("expired");

@@ -20,8 +20,61 @@ const REPORT = "discord/channel/report-room";
 const channels: GatewayConfig["channels"] = {
 	"chan-1": { engagement: "open" },
 	"report-room": { engagement: "open" },
+	"154470000000000001": { engagement: "open" },
 	"slack:C9": { engagement: "open" },
 };
+
+test.each(["plain", "parent-reply", "explicit-post"] as const)("Discord thread routing: %s", async (mode) => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const parent = "154470000000000001";
+	const thread = "154470000000000002";
+	const trigger = testIdToSnowflake("d1");
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "thread",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: thread, parentId: parent },
+			text: "check GitHub login",
+			messageId: trigger,
+			engagement: { mentioned: true, group: true, authorId: "human-1" },
+		},
+	});
+	await eventually(() => port.sends.length > 0, "thread turn was not sent");
+	const text =
+		mode === "parent-reply"
+			? `[REPLY:${parent}] Checked`
+			: mode === "explicit-post"
+				? `[POST:discord/channel/${parent}] 작업 완료 [POSTDONE]`
+				: "Checked";
+	port.complete(port.sends.at(-1)!.opRef, text);
+	await eventually(() => messages(client).length > 0, "reply was not delivered");
+	const payload = messages(client)[0].payload;
+	if (mode === "explicit-post") {
+		expect(payload.origin).toMatchObject({ kind: "channel", conversationId: parent });
+	} else {
+		expect(payload.origin).toMatchObject({ kind: "thread", conversationId: thread, parentId: parent });
+		expect(payload.replyToMessageId).toBe(trigger);
+	}
+	client.close();
+});
+
+test("GitHub auth status denies an unauthenticated caller before looking up a lane", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "auth",
+		verb: "work.status",
+		params: { name: "foreign", githubAuth: true },
+	});
+	await eventually(() => client.frames.some((frame) => frame.id === "auth"), "status response missing");
+	expect(client.frames.find((frame) => frame.id === "auth")).toMatchObject({ error: { code: "unauthorized" } });
+	client.close();
+});
 
 let directory = "";
 let server: GatewayServer | undefined;
@@ -489,3 +542,124 @@ test("a unique held mid-work POST omitted by the recovered terminal is posted on
 	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toContain("최종 답만");
 	expect(database!.core.metaGet(`held-posts:${send.opRef}`)).toBeUndefined();
 }, 20_000);
+
+test("a silent [POST:] part sends its file to the addressed channel, never to this one", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "m1");
+	port.complete(send.opRef, `[POST:${REPORT}] [SILENT] internal note\nMEDIA:/absolute/report.txt`);
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["MEDIA:/absolute/report.txt"]);
+	expect(rows(HERE)).toHaveLength(0);
+});
+
+test("a silent [REPLY:channel] part sends its file to the addressed channel, never to this one", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "m1");
+	port.complete(send.opRef, `[REPLY:discord:report-room] [SILENT] internal note\nMEDIA:/absolute/report.txt`);
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["MEDIA:/absolute/report.txt"]);
+	expect(rows(HERE)).toHaveLength(0);
+});
+
+test.each([
+	["POST", "silent", `[POST:${REPORT}]`, "[SILENT] internal note"],
+	["REPLY", "silent", "[REPLY:discord:report-room]", "[SILENT] internal note"],
+	["POST", "shutup", `[POST:${REPORT}]`, "[SHUTUP]"],
+	["REPLY", "shutup", "[REPLY:discord:report-room]", "[SHUTUP]"],
+] as const)("a held Discord %s %s part routes its native MEDIA post at turn end", async (_kind, _marker, route, note) => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "h1");
+	port.emitAssistant(send.sessionId, `${route} ${note}\nMEDIA:/absolute/report.txt`, "held-routed-media", send.opRef);
+	await eventually(
+		() => database!.core.metaGet(`held-posts:${send.opRef}`) !== undefined,
+		"routed attachment post was not held",
+	);
+	const held = JSON.parse(database!.core.metaGet(`held-posts:${send.opRef}`) ?? "[]");
+	expect(held).toHaveLength(1);
+	expect(held[0]).toMatchObject({ body: "MEDIA:/absolute/report.txt", post: { key: REPORT } });
+	expect(database!.core.metaGet(`held-media:${send.opRef}`)).toBeUndefined();
+	expect(rows(REPORT)).toHaveLength(0);
+	expect(rows(HERE)).toHaveLength(0);
+	port.complete(send.opRef, "최종 답만");
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["MEDIA:/absolute/report.txt"]);
+	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toEqual(["최종 답만"]);
+	expect(database!.core.metaGet(`held-posts:${send.opRef}`)).toBeUndefined();
+	expect(database!.core.metaGet(`held-media:${send.opRef}`)).toBeUndefined();
+});
+
+test("a held Discord frame with routed and local copies of one MEDIA keeps both", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "h2");
+	const attachment = "/absolute/chart.png";
+	port.emitAssistant(
+		send.sessionId,
+		`[POST:${REPORT}] [SILENT] internal note\nMEDIA:${attachment}\n[BREAK]\n[SILENT]\nMEDIA:${attachment}`,
+		"held-routed-and-local-media",
+		send.opRef,
+	);
+	await eventually(
+		() => database!.core.metaGet(`held-posts:${send.opRef}`) !== undefined,
+		"routed attachment post was not held",
+	);
+	port.complete(send.opRef, "최종 답만");
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual([`MEDIA:${attachment}`]);
+	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toEqual([`최종 답만\nMEDIA:${attachment}`]);
+});
+
+test.each([
+	["POST", `[POST:${REPORT}]`],
+	["REPLY", "[REPLY:discord:report-room]"],
+])("a routed %s [SHUTUP] terminal keeps its file route when native media was held", async (_kind, route) => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "m1");
+	port.emitAssistant(send.sessionId, "MEDIA:/absolute/held.txt", "held-media", send.opRef);
+	await eventually(
+		() => database!.core.metaGet(`held-media:${send.opRef}`) !== undefined,
+		"held media was not recorded",
+	);
+	port.complete(send.opRef, `${route} [SHUTUP]\nMEDIA:/absolute/terminal.txt`);
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["MEDIA:/absolute/terminal.txt"]);
+	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toEqual(["MEDIA:/absolute/held.txt"]);
+});
+
+test("a silent thread reply to the parent channel keeps MEDIA in the thread and dedupes", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const parent = "154470000000000001";
+	const thread = "154470000000000002";
+	const attachment = "/absolute/report.txt";
+	const trigger = testIdToSnowflake("r1");
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "thread-silent-media",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: thread, parentId: parent },
+			text: "check the report",
+			messageId: trigger,
+			engagement: { mentioned: true, group: true, authorId: "human-1" },
+		},
+	});
+	await eventually(() => port.sends.length > 0, "thread turn was not sent");
+	const send = port.sends.at(-1)!;
+	port.complete(
+		send.opRef,
+		`[REPLY:${parent}] [SILENT] internal note\nMEDIA:${attachment}\n[BREAK]\nHere is the report\nMEDIA:${attachment}`,
+	);
+	await eventually(() => messages(client).length > 0, "thread reply was not delivered");
+	const deliveries = messages(client);
+	expect(deliveries).toHaveLength(1);
+	expect(deliveries[0]!.payload).toMatchObject({
+		text: `Here is the report\nMEDIA:${attachment}`,
+		origin: { kind: "thread", conversationId: thread, parentId: parent },
+	});
+});

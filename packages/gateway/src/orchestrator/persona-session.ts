@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import { type GatewayHoldReport, type PromptImage, SILENCE_TOKENS } from "@gajae-gateway/protocol";
+import {
+	type GatewayHoldReport,
+	type PendingLegacyThreadRoot,
+	type PromptImage,
+	SILENCE_TOKENS,
+} from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -26,15 +31,7 @@ import {
 	type GjcServiceTier,
 	type SessionHostConfig,
 } from "../config";
-import { extractRoutingSegments, replaceLocalReplyText } from "../server/handoff";
-import {
-	checkKanaGuard,
-	conversationLanguageInstruction,
-	languageGuardRetryMetaKey,
-	languageRewriteDirectiveMetaKey,
-	languageRewritePrompt,
-	MAX_LANGUAGE_REWRITE_ATTEMPTS,
-} from "../server/language-guard";
+import { conversationLanguageInstruction } from "../server/conversation-language";
 import {
 	EN_CATALOG,
 	isLegacyTerminalFallbackNotice,
@@ -48,6 +45,7 @@ import {
 	type InboundTurn,
 	type InboxReconciliationReceipt,
 	inboxReconciliationKey,
+	SUMMON_MIRROR_CLAIM_KEY,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -56,11 +54,18 @@ import { type BrokerLivenessProbe, type BrokerLivenessVerdict, describeBindHold 
 import type { FailedTurnEvidence } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
 import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
-import { GjcRuntimeError, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
+	failureFingerprint,
+	GjcRuntimeError,
+	isRebindableCode,
+	sanitizeDiagnostic,
+	sanitizeDiagnosticDetail,
+} from "./rebind";
+import {
+	isDeliverableReply,
 	isPermanentBindFailure,
 	isPermanentRefusal,
-	isSilentReply,
+	isSpeechGatedDeliverableReply,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
 	modelRefusalCode,
@@ -93,6 +98,78 @@ import {
 } from "./tail-runner";
 
 export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
+/** Bound on waiting for a Discord adapter's startup recovery before admitting legacy roots anyway. */
+const LEGACY_DISCORD_ROOT_ADAPTER_WAIT_MS = 30_000;
+
+/**
+ * A base-version Discord adapter could queue a channel mention under the parent
+ * channel even though its thread existed. Only numeric Discord snowflakes can
+ * be thread starters, and only an unbound pending mention root is eligible for
+ * startup reconciliation coordination.
+ */
+function parseOriginObject(json: string): Record<string, unknown> | undefined {
+	try {
+		const parsed: unknown = JSON.parse(json);
+		return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function legacyDiscordThreadRootChannelId(row: InboundMessageRow): string | undefined {
+	const origin = parseOriginObject(row.origin_ref_json);
+	if (origin?.platform !== "discord" || origin.kind !== "channel") return undefined;
+	return typeof origin.conversationId === "string" && origin.conversationId.length > 0
+		? origin.conversationId
+		: undefined;
+}
+
+function isLegacyDiscordThreadRoot(row: InboundMessageRow): boolean {
+	if (row.source !== "platform" || row.state !== "pending") return false;
+	if (
+		row.turn_role !== null ||
+		row.turn_epoch !== null ||
+		row.turn_state !== null ||
+		row.turn_op_ref !== null ||
+		row.bound_session_id !== null ||
+		row.dispatched_at !== null
+	)
+		return false;
+	if (!/^\d+$/.test(row.message_id)) return false;
+	let origin: unknown;
+	try {
+		origin = JSON.parse(row.origin_ref_json);
+	} catch {
+		return false;
+	}
+	if (typeof origin !== "object" || origin === null) return false;
+	const parsedOrigin = origin as { readonly platform?: unknown; readonly kind?: unknown };
+	if (parsedOrigin.platform !== "discord" || parsedOrigin.kind !== "channel") return false;
+	if (row.engagement_json === null) return false;
+	let engagement: unknown;
+	try {
+		engagement = JSON.parse(row.engagement_json);
+	} catch {
+		return false;
+	}
+	return (
+		typeof engagement === "object" &&
+		engagement !== null &&
+		(engagement as { readonly mentioned?: unknown }).mentioned === true
+	);
+}
+
+/** True when intake marked this trigger as speech-gated (#260). */
+function isSpeechGated(row: { readonly engagement_json: string | null } | null | undefined): boolean {
+	if (!row?.engagement_json) return false;
+	try {
+		return (JSON.parse(row.engagement_json) as { readonly speechGated?: unknown } | null)?.speechGated === true;
+	} catch {
+		return false;
+	}
+}
 
 /**
  * What gjc answered a `/model` selection. Only `applied` is recorded. `refused`
@@ -104,8 +181,12 @@ export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 export type ModelApplyResult =
 	| { readonly kind: "applied" }
 	| { readonly kind: "refused" | "partial" | "unbound" | "unavailable"; readonly code: string };
-/** Applies a selection to the origin's live session and runs `commit` once gjc accepted it. */
-export type ModelApply = (selection: GjcModelSelection, commit: () => void) => Promise<ModelApplyResult>;
+/**
+ * Applies a selection to the origin's live session and runs `commit` once the
+ * session accepted it. `undefined` clears the session model binding so the
+ * engine's native default applies.
+ */
+export type ModelApply = (selection: GjcModelSelection | undefined, commit: () => void) => Promise<ModelApplyResult>;
 /** Graceful shutdown gives accepted persona turns time to finish before their relays close. */
 const PERSONA_SHUTDOWN_DRAIN_MS = 15_000;
 /** Maximum silence after a tail stall before a still-nonterminal operation is cut off. */
@@ -184,6 +265,17 @@ const MAX_SUBMISSION_RETRY_ATTEMPTS = 4;
 const STEER_REPLAY_ATTEMPTS = 2;
 /** Bind failures back off exponentially from DISPATCH_FAILURE_RETRY_MS up to this ceiling. */
 const DISPATCH_FAILURE_RETRY_MAX_MS = 60_000;
+/**
+ * Consecutive identical terminal failures inside this window signal an upstream
+ * outage (DNS, model-catalog lookup), not independent bad messages. Once the
+ * threshold is reached, the origin holds its next dispatch for an exponential
+ * backoff so queued triggers are not turned into permanent per-message errors
+ * one after another.
+ */
+export const IDENTICAL_TURN_FAILURE_WINDOW_MS = 10_000;
+export const IDENTICAL_TURN_FAILURE_THRESHOLD = 3;
+export const TURN_FAILURE_BREAKER_BASE_MS = 5_000;
+export const TURN_FAILURE_BREAKER_MAX_MS = 60_000;
 const LOCAL_PREFLIGHT_REJECTION_PREFIX = "persona-local-preflight-rejection:";
 const LOCAL_PREFLIGHT_MODEL_PREFIX = "persona-local-preflight-model:";
 const LOCAL_PREFLIGHT_PRESET_FAILURE_PREFIX = "persona-local-preflight-preset-failure:";
@@ -214,6 +306,15 @@ class CompactionUnresolvedError extends Error {
 
 function localPreflightRejectionKey(opRef: string): string {
 	return `${LOCAL_PREFLIGHT_REJECTION_PREFIX}${opRef}`;
+}
+
+/** A compaction that succeeded without reducing context repeated past the bound; the origin rotates. */
+class CompactionNoopError extends Error {
+	readonly escalate = true;
+	constructor(readonly attempts: number) {
+		super(`compaction did not reduce session context after ${attempts} attempts`);
+		this.name = "CompactionNoopError";
+	}
 }
 
 function localPreflightModelKey(opRef: string): string {
@@ -299,6 +400,10 @@ function clearSubmissionRetryMeta(store: Store, originKey: string, triggerMessag
 
 function failedTurnKeyPrefix(originKey: string): string {
 	return `turn-failed:${originKey}:`;
+}
+
+function pendingHostRetirePrefix(originKey: string): string {
+	return `pending-host-retire:${originKey}:`;
 }
 
 function failedTurnResetCapKey(originKey: string): string {
@@ -725,6 +830,51 @@ interface UnresolvedCompaction {
 	readonly barrier: boolean;
 }
 
+/**
+ * Consecutive compactions on one session that did not reduce its context before
+ * the origin stops retrying there and moves to a fresh session.
+ */
+export const COMPACTION_NOOP_ATTEMPTS = 2;
+
+/** Durable compaction effect state for one origin's session. */
+interface CompactionEffectState {
+	readonly sessionId: string;
+	/** Consecutive confirmed non-reducing compactions on this session. */
+	readonly noops: number;
+	/** Tokens before an unverified run, cleared once the next context reading is compared. */
+	readonly pendingTokensBefore?: number;
+}
+
+function compactionEffectKey(originKey: string): string {
+	return `compaction-effect:${originKey}`;
+}
+
+function parseCompactionEffectState(value: string | undefined): CompactionEffectState | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const record = JSON.parse(value) as Partial<CompactionEffectState>;
+		if (
+			record === null ||
+			typeof record !== "object" ||
+			typeof record.sessionId !== "string" ||
+			record.sessionId === "" ||
+			!Number.isSafeInteger(record.noops) ||
+			(record.noops as number) < 0 ||
+			(record.pendingTokensBefore !== undefined &&
+				(typeof record.pendingTokensBefore !== "number" ||
+					!Number.isFinite(record.pendingTokensBefore) ||
+					record.pendingTokensBefore < 0))
+		)
+			return undefined;
+		return {
+			sessionId: record.sessionId,
+			noops: record.noops as number,
+			...(record.pendingTokensBefore === undefined ? {} : { pendingTokensBefore: record.pendingTokensBefore }),
+		};
+	} catch {}
+	return undefined;
+}
+
 /** A value that is not a record (a bare session id) holds that session with nothing counted yet. */
 function parseUnresolvedCompaction(value: string | undefined): UnresolvedCompaction | undefined {
 	if (value === undefined) return undefined;
@@ -780,10 +930,13 @@ function turnHostIncarnationKey(opRef: string): string {
 interface PendingExitReceiptAck {
 	readonly sessionId: string;
 	readonly receiptId: string;
+	readonly originKey?: string;
 }
 
+const PENDING_EXIT_RECEIPT_ACK_PREFIX = "session-exit-receipt-ack:";
+
 function pendingExitReceiptAckKey(opRef: string): string {
-	return `session-exit-receipt-ack:${opRef}`;
+	return `${PENDING_EXIT_RECEIPT_ACK_PREFIX}${opRef}`;
 }
 
 function parsePendingExitReceiptAck(value: string | undefined): PendingExitReceiptAck | undefined {
@@ -794,10 +947,35 @@ function parsePendingExitReceiptAck(value: string | undefined): PendingExitRecei
 			return undefined;
 		if (typeof record.receiptId !== "string" || record.receiptId.length === 0 || record.receiptId.length > 512)
 			return undefined;
-		return { sessionId: record.sessionId, receiptId: record.receiptId };
+		if (
+			record.originKey !== undefined &&
+			(typeof record.originKey !== "string" || record.originKey.length === 0 || record.originKey.length > 1024)
+		)
+			return undefined;
+		return {
+			sessionId: record.sessionId,
+			receiptId: record.receiptId,
+			...(record.originKey === undefined ? {} : { originKey: record.originKey }),
+		};
 	} catch {
 		return undefined;
 	}
+}
+
+/** Origins still owing a broker exit-receipt acknowledgement, including settled turns. */
+function pendingExitReceiptAckOrigins(store: Store): string[] {
+	const origins: string[] = [];
+	for (const key of store.core.metaKeysInRange(
+		PENDING_EXIT_RECEIPT_ACK_PREFIX,
+		`${PENDING_EXIT_RECEIPT_ACK_PREFIX}\uffff`,
+	)) {
+		const opRef = key.slice(PENDING_EXIT_RECEIPT_ACK_PREFIX.length);
+		const pending = parsePendingExitReceiptAck(store.core.metaGet(key));
+		if (!pending) continue;
+		const originKey = pending.originKey ?? store.inbox.turnRow(opRef)?.origin_key;
+		if (originKey !== undefined) origins.push(originKey);
+	}
+	return origins;
 }
 
 /**
@@ -1114,12 +1292,16 @@ function sealedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly 
 		return false;
 	try {
 		const claims: unknown = JSON.parse(row.terminal_delivery_id);
+		if (!claims || typeof claims !== "object" || Array.isArray(claims)) return false;
+		const entries = Object.entries(claims);
+		const numeric = entries.filter(([key]) => /^\d+$/.test(key));
+		const auxiliary = entries.filter(([key]) => !/^\d+$/.test(key));
 		if (
-			!claims ||
-			typeof claims !== "object" ||
-			Array.isArray(claims) ||
-			Object.keys(claims).length !== ids.length ||
+			numeric.length !== ids.length ||
 			new Set(ids).size !== ids.length ||
+			auxiliary.some(
+				([key, value]) => key !== SUMMON_MIRROR_CLAIM_KEY || typeof value !== "string" || value.length === 0,
+			) ||
 			!ids.every((_, index) => Object.hasOwn(claims, index))
 		)
 			return false;
@@ -1175,7 +1357,6 @@ export function completeInboundTurn(
 	if (changed === 1 && trigger) resolveHeldReconciliation(store, tx, trigger, opRef);
 	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
 	if (changed === 1) store.core.metaDelete(turnHostIncarnationKey(opRef));
-	if (changed === 1) store.core.metaDelete(pendingExitReceiptAckKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(stalledAnswerKey(opRef));
@@ -1197,8 +1378,6 @@ export function completeInboundTurn(
 	}
 	if (trigger && (changed === 1 || store.inbox.turnRow(opRef)?.state === "done")) {
 		clearSubmissionRetryMeta(store, trigger.origin_key, trigger.message_id);
-		store.core.metaDelete(languageGuardRetryMetaKey(trigger.origin_key, trigger.message_id));
-		store.core.metaDelete(languageRewriteDirectiveMetaKey(trigger.origin_key, trigger.message_id));
 	}
 	if (changed === 1) store.core.metaDelete(terminalTextMissKey(opRef));
 	if (changed === 1) store.core.metaDelete(toolBoundaryEndKey(opRef));
@@ -1240,7 +1419,6 @@ export function retryInboundTurn(
 	if (changed > 0) store.core.metaDelete(stalledAnswerKey(opRef));
 	if (changed > 0) store.core.metaDelete(heldOutputKey(opRef));
 	if (changed > 0) store.core.metaDelete(turnHostIncarnationKey(opRef));
-	if (changed > 0) store.core.metaDelete(pendingExitReceiptAckKey(opRef));
 	// The requeued turn gets a fresh opRef, so nothing else would clear this one's outage evidence.
 	if (changed > 0) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	return attempt;
@@ -1435,16 +1613,6 @@ export interface PersonaTurnLifecycle {
 	onSettled?(input: PersonaTurnSettledInput): void | Promise<void>;
 	onRetired?(input: PersonaTurnIdentity): void | Promise<void>;
 	/**
-	 * A language-guard rewrite requeued this trigger under a fresh opRef. Turn-end
-	 * obligations held for the aborted attempt (held cross-room POSTs, handoffs,
-	 * files, native media and refused local output) belong to the retrying lifecycle
-	 * and must be carried to `nextOpRef`. Returns an optional cleanup that runs
-	 * only after the requeue transaction commits.
-	 */
-	onRewriteRequeue?(
-		input: PersonaTurnIdentity & { readonly nextOpRef: string; readonly rejectedReply?: string },
-	): void | (() => void);
-	/**
 	 * The turn was dropped WITHOUT a terminal: its send provably never landed
 	 * (or its session is provably dead) and the trigger went back to plain
 	 * pending for a fresh dispatch. Nothing will ever call onTerminal/onFailure
@@ -1488,6 +1656,11 @@ export interface PersonaTerminalInput extends PersonaTurnIdentity {
 	 * another turn's delivery): record it and settle presentation, never post it again.
 	 */
 	readonly alreadyPosted?: boolean;
+	/**
+	 * The trigger's existing terminal claim map matched a sealed plan before this
+	 * recovery callback cleared the marker for sweep safety.
+	 */
+	readonly priorTerminalPlanSealed?: boolean;
 }
 
 export interface PersonaFailureInput extends PersonaTurnIdentity {
@@ -1501,6 +1674,8 @@ export interface PersonaFailureInput extends PersonaTurnIdentity {
 	 * turn that produced it.
 	 */
 	readonly recoveredText?: string;
+	/** The trigger's existing terminal claim map matched a sealed plan before recovery cleared it. */
+	readonly priorTerminalPlanSealed?: boolean;
 }
 
 export interface PersonaTurnSettledInput extends PersonaTurnIdentity {
@@ -1690,6 +1865,9 @@ export interface PersonaSessionManagerOptions {
 	}) => void | Promise<void>;
 	/** Default locale for gateway system notices. */
 	readonly defaultLocale?: SupportedLocale;
+	/** Gateway runtime enables adapter coordination for legacy Discord thread roots. */
+	readonly deferLegacyDiscordThreadRoots?: boolean;
+	readonly legacyDiscordThreadRootAdapterWaitMs?: number;
 	readonly log?: (line: string, level?: LogLevel) => void;
 }
 
@@ -1735,9 +1913,26 @@ export class PersonaSessionManager {
 	readonly #onRestartDrainStarted: PersonaSessionManagerOptions["onRestartDrainStarted"];
 	readonly #onRestartDrainCancelled: PersonaSessionManagerOptions["onRestartDrainCancelled"];
 	readonly #onRestartDrainTransferred: PersonaSessionManagerOptions["onRestartDrainTransferred"];
+	readonly #deferLegacyDiscordThreadRoots: boolean;
+	readonly #legacyDiscordRootAdapterWaitMs: number;
+	/** Pending legacy roots that already existed when this gateway started. */
+	readonly #legacyDiscordRootStartupRowIds: ReadonlySet<string>;
+	/** Startup legacy root message id -> its parent-channel origin key. */
+	readonly #legacyDiscordRootStartupOriginKeys: ReadonlyMap<string, string>;
+	/** Startup thread origins paired with a pending legacy root (thread id = root message id). */
+	readonly #legacyDiscordRootThreadOrigins: ReadonlyMap<
+		string,
+		{ readonly rootId: string; readonly rootOriginKey: string }
+	>;
+	#legacyDiscordRootRecoveryReleased = false;
+	readonly #legacyDiscordRootWaiters = new Set<string>();
+	#legacyDiscordRootAdapterTimer: unknown;
+	#legacyDiscordRootCapableAdapterConnected = false;
 	readonly #log: (line: string, level?: LogLevel) => void;
 	readonly #localizationResolver: LocalizationResolver;
 	readonly #actors = new Map<string, OriginActor>();
+	/** Actors currently waiting on host capacity (avoids scanning all 100k actors on hostFreed). */
+	readonly #heldActors = new Set<OriginActor>();
 	/** Host slots claimed by bind attempts that have not yet become live actors. */
 	readonly #hostAdmissionReservations = new Map<OriginActor, "free" | "replacement">();
 	/** At most one reserved admission may concurrently retire an idle host to make room. */
@@ -1768,6 +1963,37 @@ export class PersonaSessionManager {
 			options.clearTimeout ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
 		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#submissionRetryDelayMs = options.submissionRetryDelayMs ?? SUBMISSION_RETRY_DELAY_MS;
+		this.#deferLegacyDiscordThreadRoots = options.deferLegacyDiscordThreadRoots === true;
+		this.#legacyDiscordRootAdapterWaitMs = positiveInteger(
+			options.legacyDiscordThreadRootAdapterWaitMs,
+			LEGACY_DISCORD_ROOT_ADAPTER_WAIT_MS,
+			"legacyDiscordThreadRootAdapterWaitMs",
+		);
+		const startupPendingRows = this.#deferLegacyDiscordThreadRoots ? this.#database.inbox.pendingRows() : [];
+		const rootById = new Map<string, { readonly originKey: string; readonly channelId: string }>();
+		for (const row of startupPendingRows) {
+			if (!isLegacyDiscordThreadRoot(row)) continue;
+			const channelId = legacyDiscordThreadRootChannelId(row);
+			if (channelId === undefined) continue;
+			rootById.set(row.message_id, { originKey: row.origin_key, channelId });
+		}
+		this.#legacyDiscordRootStartupRowIds = new Set(rootById.keys());
+		this.#legacyDiscordRootStartupOriginKeys = new Map(
+			[...rootById.entries()].map(([messageId, root]) => [messageId, root.originKey]),
+		);
+		const pairedThreadOrigins = new Map<string, { readonly rootId: string; readonly rootOriginKey: string }>();
+		for (const row of startupPendingRows) {
+			if (row.source !== "platform" || row.state !== "pending" || row.turn_state !== null) continue;
+			const origin = parseOriginObject(row.origin_ref_json);
+			if (origin?.platform !== "discord" || origin.kind !== "thread") continue;
+			const rootId = origin.conversationId;
+			const parentId = origin.parentId;
+			if (typeof rootId !== "string" || typeof parentId !== "string") continue;
+			const root = rootById.get(rootId);
+			if (root === undefined || parentId !== root.channelId) continue;
+			pairedThreadOrigins.set(row.origin_key, { rootId, rootOriginKey: root.originKey });
+		}
+		this.#legacyDiscordRootThreadOrigins = pairedThreadOrigins;
 		this.#onTurnStart = options.onTurnStart;
 		this.#onInboundDiscard = options.onInboundDiscard;
 		this.#onAssistantText = options.onAssistantText;
@@ -1814,6 +2040,154 @@ export class PersonaSessionManager {
 		} catch (error) {
 			this.#log(`persona restart drain ${event} observer failed: ${safeDiagnostic(error)}`, "error");
 		}
+	}
+
+	/**
+	 * Tracks whether a Discord adapter that negotiated thread-root reconciliation
+	 * is currently connected. A capable adapter keeps startup legacy roots held
+	 * across failed or late recovery queries; an absent or older adapter must not
+	 * stall admission forever.
+	 */
+	noteLegacyDiscordRootAdapterCapability(capable: boolean): void {
+		this.#legacyDiscordRootCapableAdapterConnected = capable;
+		if (capable) return;
+		this.#scheduleLegacyDiscordRootAdapterWait();
+	}
+
+	#scheduleLegacyDiscordRootAdapterWait(): void {
+		if (
+			this.#stopped ||
+			!this.#deferLegacyDiscordThreadRoots ||
+			this.#legacyDiscordRootRecoveryReleased ||
+			this.#legacyDiscordRootAdapterTimer !== undefined ||
+			this.#legacyDiscordRootWaiters.size === 0
+		)
+			return;
+		this.#legacyDiscordRootAdapterTimer = this.schedule(() => {
+			this.#legacyDiscordRootAdapterTimer = undefined;
+			this.#log(
+				`legacy_discord_thread_root_adapter_wait_expired origins=${this.#legacyDiscordRootWaiters.size}`,
+				"warn",
+			);
+			if (this.#legacyDiscordRootCapableAdapterConnected) {
+				this.#log(
+					`legacy_discord_thread_root_adapter_wait_held origins=${this.#legacyDiscordRootWaiters.size} reason=capable_adapter_connected`,
+					"warn",
+				);
+				return;
+			}
+			void this.releaseLegacyDiscordRootAdmissions();
+		}, this.#legacyDiscordRootAdapterWaitMs);
+	}
+
+	/**
+	 * Startup recovery holds an eligible legacy Discord parent-channel root until
+	 * the adapter's recovery pass had a chance to submit its thread origin. The
+	 * paired thread origin is held too: a child reply persisted under the thread
+	 * while the root stayed in the parent channel must not overtake the root. The
+	 * actor mailbox remains unbound, so the no-move-after-bind fence is intact.
+	 */
+	deferLegacyDiscordRootAdmission(originKey: string): boolean {
+		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return false;
+		const trigger = this.#database.inbox.pendingOldest(originKey);
+		if (trigger === undefined) return false;
+		let held = isLegacyDiscordThreadRoot(trigger) && this.#legacyDiscordRootStartupRowIds.has(trigger.message_id);
+		if (!held) {
+			const relation = this.#legacyDiscordRootThreadOrigins.get(originKey);
+			if (relation !== undefined) {
+				// Release once the root moved to this thread origin (the thread starter
+				// row sorts first there) or was classified/discarded in the channel.
+				const root = this.#database.inbox.messageRow(relation.rootId, relation.rootOriginKey);
+				held = root !== undefined && isLegacyDiscordThreadRoot(root);
+			}
+		}
+		if (!held) return false;
+		// Only rows already pending before this gateway started are startup
+		// recovery work. A mention that arrived after startup is processed
+		// immediately even if no adapter recovery signal has arrived yet.
+		this.#legacyDiscordRootWaiters.add(originKey);
+		this.#scheduleLegacyDiscordRootAdapterWait();
+		return true;
+	}
+
+	/**
+	 * Startup legacy Discord roots still pending under their parent-channel origin,
+	 * ordered by message id after `cursor`. Message-id paging never skips a root
+	 * when earlier pages are processed or reconciled between queries.
+	 */
+	pendingLegacyDiscordRoots(cursor?: string): readonly PendingLegacyThreadRoot[] {
+		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return [];
+		const roots: PendingLegacyThreadRoot[] = [];
+		for (const row of this.#database.inbox.pendingRows()) {
+			if (cursor !== undefined && row.message_id <= cursor) continue;
+			if (!this.#legacyDiscordRootStartupRowIds.has(row.message_id)) continue;
+			if (!isLegacyDiscordThreadRoot(row)) continue;
+			let origin: unknown;
+			try {
+				origin = JSON.parse(row.origin_ref_json);
+			} catch {
+				continue;
+			}
+			const conversationId =
+				typeof origin === "object" && origin !== null
+					? (origin as { readonly conversationId?: unknown }).conversationId
+					: undefined;
+			if (typeof conversationId !== "string" || conversationId.length === 0) continue;
+			roots.push({ messageId: row.message_id, channelId: conversationId });
+		}
+		roots.sort((left, right) => (left.messageId < right.messageId ? -1 : left.messageId > right.messageId ? 1 : 0));
+		return roots;
+	}
+
+	#wakeLegacyDiscordRootWaiters(originKeys: readonly string[]): void {
+		if (this.#stopped || originKeys.length === 0) return;
+		for (const originKey of originKeys) {
+			this.#legacyDiscordRootWaiters.delete(originKey);
+			const actor = this.#actors.get(originKey);
+			if (!actor) continue;
+			void actor
+				.enqueue(async () => await actor.admit())
+				.catch((error: unknown) =>
+					this.#log(`legacy discord thread root wake failed origin=${originKey}: ${safeDiagnostic(error)}`, "error"),
+				);
+		}
+	}
+
+	/** Re-evaluate held roots and paired children after a root was discarded. */
+	#refreshLegacyDiscordRootWaiters(messageIds: readonly string[]): void {
+		if (!this.#deferLegacyDiscordThreadRoots || this.#legacyDiscordRootRecoveryReleased) return;
+		const affected = new Set<string>();
+		for (const messageId of messageIds) {
+			const originKey = this.#legacyDiscordRootStartupOriginKeys.get(messageId);
+			if (originKey !== undefined) affected.add(originKey);
+			for (const [threadKey, relation] of this.#legacyDiscordRootThreadOrigins) {
+				if (relation.rootId === messageId) affected.add(threadKey);
+			}
+		}
+		if (affected.size === 0) return;
+		this.#wakeLegacyDiscordRootWaiters(
+			[...affected].filter((originKey) => this.#legacyDiscordRootWaiters.has(originKey)),
+		);
+	}
+
+	/** Adapter recovery completed (or an older adapter cannot reconcile): admit held roots and children. */
+	async releaseLegacyDiscordRootAdmissions(): Promise<void> {
+		if (!this.#deferLegacyDiscordThreadRoots) return;
+		this.#legacyDiscordRootRecoveryReleased = true;
+		if (this.#legacyDiscordRootAdapterTimer !== undefined) {
+			this.cancel(this.#legacyDiscordRootAdapterTimer);
+			this.#legacyDiscordRootAdapterTimer = undefined;
+		}
+		const waiters = [...this.#legacyDiscordRootWaiters];
+		this.#legacyDiscordRootWaiters.clear();
+		if (waiters.length === 0 || this.#stopped) return;
+		await Promise.all(
+			waiters.map(async (originKey) => {
+				const actor = this.#actors.get(originKey);
+				if (!actor) return;
+				await actor.enqueue(async () => await actor.admit());
+			}),
+		);
 	}
 
 	/** Call only after inboundEnqueue's durable acceptance boundary. */
@@ -1925,10 +2299,14 @@ export class PersonaSessionManager {
 			if (failure?.status === "rejected") throw failure.reason;
 			return results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
 		} finally {
-			if (actors.length > 0)
+			if (actors.length > 0) {
+				const probes = turns.reduce((sum, turn) => sum + turn.readCount, 0);
+				const handedOn = turns.filter((turn) => turn.handedOn).length;
 				this.#log(
-					`persona_recovery_sweep driver=${driver} origins=${actors.length} started=${started.length} deferred=${deferred} probes=${turns.reduce((sum, turn) => sum + turn.readCount, 0)} handed_on=${turns.filter((turn) => turn.handedOn).length} duration_ms=${this.#now() - startedAt}`,
+					`persona_recovery_sweep driver=${driver} origins=${actors.length} started=${started.length} deferred=${deferred} probes=${probes} handed_on=${handedOn} duration_ms=${this.#now() - startedAt}`,
+					probes === 0 && deferred === 0 ? "debug" : "info",
 				);
+			}
 		}
 	}
 
@@ -2081,12 +2459,21 @@ export class PersonaSessionManager {
 		if (wakeWaiter) this.hostFreed();
 	}
 
+	/** Track or untrack an actor waiting for a host capacity slot. */
+	markActorHostHeld(actor: OriginActor, held: boolean): void {
+		if (held) this.#heldActors.add(actor);
+		else this.#heldActors.delete(actor);
+	}
+
 	/** A host slot opened: wake the longest-waiting capacity hold, if any. */
 	hostFreed(): void {
 		if (this.#stopped) return;
 		let oldest: OriginActor | undefined;
-		for (const actor of this.#actors.values()) {
-			if (actor.hostHeldSince === undefined) continue;
+		for (const actor of this.#heldActors) {
+			if (actor.hostHeldSince === undefined) {
+				this.#heldActors.delete(actor);
+				continue;
+			}
 			if (oldest === undefined || actor.hostHeldSince < (oldest.hostHeldSince ?? Number.POSITIVE_INFINITY))
 				oldest = actor;
 		}
@@ -2212,8 +2599,11 @@ export class PersonaSessionManager {
 
 	async #recoverOrigins(): Promise<void> {
 		if (!this.#checkedLegacyNotices) this.#adoptRecentNotices();
+		// Run global lane-report reconciliation once per recovery pass instead of once per origin.
+		this.#database.reconcileLaneReportSources();
 		const origins = new Set<string>([
 			...escalationNoticeOrigins(this.#database),
+			...pendingExitReceiptAckOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
 			...terminalTextLateOrigins(this.#database),
 			...this.#database.inbox.nonterminalOrigins(),
@@ -2281,7 +2671,7 @@ export class PersonaSessionManager {
 		let recoveryFailure: { readonly error: unknown } | undefined;
 		try {
 			await this.#sweepActors("recover", candidates, async (actor) => {
-				await actor.recover();
+				await actor.recover(true);
 				await actor.reconcile();
 				// Admission is ordinary mailbox work and must proceed even if another origin fails.
 				await sweepControl(async () => await actor.admit());
@@ -2373,6 +2763,10 @@ export class PersonaSessionManager {
 
 	async stop(): Promise<void> {
 		this.#stopped = true;
+		if (this.#legacyDiscordRootAdapterTimer !== undefined) {
+			this.cancel(this.#legacyDiscordRootAdapterTimer);
+			this.#legacyDiscordRootAdapterTimer = undefined;
+		}
 		await Promise.all([...this.#actors.values()].map((actor) => actor.stop()));
 	}
 
@@ -2390,15 +2784,19 @@ export class PersonaSessionManager {
 		if (this.#stopped) return;
 		this.beginDrain();
 		const deadline = this.#now() + Math.max(0, timeoutMs);
+		let pendingActors = [...this.#actors.values()];
 		for (;;) {
-			const unresolved = await Promise.all(
-				[...this.#actors.values()].map((actor) => actor.enqueue(async () => await actor.drain())),
+			const unresolvedFlags = await Promise.all(
+				pendingActors.map((actor) => actor.enqueue(async () => await actor.drain())),
 			);
-			if (!unresolved.some(Boolean)) return;
+			const nextPending: OriginActor[] = [];
+			for (let i = 0; i < pendingActors.length; i++) {
+				if (unresolvedFlags[i]) nextPending.push(pendingActors[i]!);
+			}
+			if (nextPending.length === 0) return;
+			pendingActors = nextPending;
 			if (this.#now() >= deadline) {
-				await Promise.all(
-					[...this.#actors.values()].map((actor) => actor.enqueue(async () => await actor.logShutdownHold())),
-				);
+				await Promise.all(pendingActors.map((actor) => actor.enqueue(async () => await actor.logShutdownHold())));
 				return;
 			}
 			await Bun.sleep(10);
@@ -2492,9 +2890,16 @@ export class PersonaSessionManager {
 		this.#lastDrainBlockers = [];
 		this.#log(`persona_restart_drain_started id=${restartId} waitMs=${waitMs}`);
 		if (firstEntry) this.#observeRestartDrain("start", () => this.#onRestartDrainStarted?.(restartId));
+		let activeActors = [...this.#actors.values()];
+		let knownActorCount = this.#actors.size;
 		for (;;) {
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
-			const actors = [...this.#actors.values()];
+			// If new actors appeared while draining, include them in the next pass.
+			if (this.#actors.size !== knownActorCount) {
+				activeActors = [...this.#actors.values()];
+				knownActorCount = this.#actors.size;
+			}
+			const actors = activeActors;
 			const snapshots: { blocker?: GatewayHoldReport }[] = actors.map(() => ({}));
 			const checks = Promise.all(
 				actors.map((actor, index) => actor.enqueue(() => actor.hasUnsettledTurns(deadline, snapshots[index]!))),
@@ -2514,10 +2919,17 @@ export class PersonaSessionManager {
 				if (timer !== undefined) clearTimeout(timer);
 			}
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
-			if (unsettled !== timedOut && !unsettled.some(Boolean)) {
-				this.#restartDrainDrained = true;
-				this.#log(`persona_restart_drain_ready id=${restartId}`);
-				return "drained";
+			if (unsettled !== timedOut) {
+				const stillUnsettled: OriginActor[] = [];
+				for (let i = 0; i < actors.length; i++) {
+					if (unsettled[i]) stillUnsettled.push(actors[i]!);
+				}
+				if (stillUnsettled.length === 0) {
+					this.#restartDrainDrained = true;
+					this.#log(`persona_restart_drain_ready id=${restartId}`);
+					return "drained";
+				}
+				activeActors = stillUnsettled;
 			}
 			if (unsettled === timedOut || Date.now() >= deadline) {
 				this.#lastDrainBlockers = snapshots.flatMap(({ blocker }) => (blocker ? [blocker] : []));
@@ -2663,6 +3075,7 @@ export class PersonaSessionManager {
 
 	async discardInbound(messageIds: readonly string[]): Promise<void> {
 		await this.#onInboundDiscard?.(messageIds);
+		this.#refreshLegacyDiscordRootWaiters(messageIds);
 	}
 
 	async emitAssistant(
@@ -2732,7 +3145,7 @@ export class PersonaSessionManager {
 		}
 	}
 
-	/** Render a notice with the same latest-human locale used by the conversation language guard. */
+	/** Render a notice with the same latest-human locale used for prompt language guidance. */
 	renderConversationNotice(messageId: string, vars: Record<string, string> | undefined, originKey: string): string {
 		try {
 			return this.#localizationResolver.render(messageId, vars, this.database.inbox.latestHumanBody(originKey));
@@ -2919,6 +3332,14 @@ class OriginActor {
 	#hostHeldSince: number | undefined;
 	/** A proven refusal waits for an explicit model change or /new; process restart clears it. */
 	#modelRefusalPaused = false;
+	/** Last fully-failed turn fingerprint, for the identical-failure circuit breaker. */
+	#turnFailureStreak:
+		| { readonly fingerprint: string; readonly consecutive: number; readonly lastFailureAtMs: number }
+		| undefined;
+	/** While set and in the future, this origin holds its next dispatch after repeated identical failures. */
+	#turnFailureBreakerUntilMs: number | undefined;
+	/** Retry timer armed by the identical-failure breaker; remediation cancels it with the pause. */
+	#turnFailureBreakerRetry: unknown;
 
 	constructor(manager: PersonaSessionManager, originKey: string) {
 		this.#manager = manager;
@@ -3039,6 +3460,7 @@ class OriginActor {
 		if (!this.hostIdle) return false;
 		const sessionId = this.#hostSessionId;
 		if (sessionId === undefined) return false;
+		if (this.#sessionHasHeldSteers(sessionId)) return false;
 		if (this.#manager.database.inbox.pendingOldest(this.originKey)) return false;
 		const port = this.#manager.port;
 		if (!port.terminateHost) return false;
@@ -3100,11 +3522,8 @@ class OriginActor {
 	releaseHostHold(): boolean {
 		if (this.#hostHeldSince === undefined || this.#stopped || this.#manager.stopped) return false;
 		this.#hostHeldSince = undefined;
-		if (this.#dispatchRetry) {
-			this.#manager.cancel(this.#dispatchRetry);
-			this.#graceTimers.delete(this.#dispatchRetry);
-			this.#dispatchRetry = undefined;
-		}
+		this.#manager.markActorHostHeld(this, false);
+		if (this.#dispatchRetry) this.#cancelDispatchRetry(this.#dispatchRetry);
 		void this.enqueue(async () => await this.#dispatchNext()).catch(() => {});
 		return true;
 	}
@@ -3116,6 +3535,7 @@ class OriginActor {
 			"warn",
 		);
 		this.#hostHeldSince ??= this.#manager.now();
+		this.#manager.markActorHostHeld(this, true);
 		if (this.#lastBindHoldReason !== "host_capacity") {
 			this.#lastBindHoldReason = "host_capacity";
 			const notice = this.#manager.renderLocalizedNotice(
@@ -3384,6 +3804,7 @@ class OriginActor {
 	 */
 	async admit(): Promise<void> {
 		if (this.#manager.draining || this.#manager.restartDrainActive) return;
+		if (this.#manager.deferLegacyDiscordRootAdmission(this.originKey)) return;
 		if (!this.#recoveryScanned) await this.recover();
 		if (this.#state === "turn-running") {
 			await this.#steerPending();
@@ -3419,6 +3840,7 @@ class OriginActor {
 			clearFailedTurnResetCap(this.#manager.database, tx, this.originKey);
 		});
 		this.#modelRefusalPaused = false;
+		this.#clearTurnFailureBreaker();
 		await this.#manager.discardInbound(discarded);
 		if (previous) {
 			previous.retired = true;
@@ -3466,8 +3888,11 @@ class OriginActor {
 	 * live model drops the applied cache so the next turn re-applies the stored
 	 * or default selection.
 	 */
-	async applyModel(selection: GjcModelSelection, commit: () => void): Promise<ModelApplyResult> {
-		const selectionLabel = sanitizeDiagnosticDetail(describeModel(selection), 120);
+	async applyModel(selection: GjcModelSelection | undefined, commit: () => void): Promise<ModelApplyResult> {
+		const selectionLabel = sanitizeDiagnosticDetail(
+			selection === undefined ? "engine-default" : describeModel(selection),
+			120,
+		);
 		let binding: SessionBinding;
 		try {
 			binding = await this.#ensureSession(this.#epoch());
@@ -3483,11 +3908,25 @@ class OriginActor {
 		this.#touchHost(binding.sessionId);
 		let receipt: { readonly changed: boolean };
 		try {
-			receipt = await this.#manager.port.setModel({
-				sessionId: binding.sessionId,
-				repo: this.#manager.repo,
-				selection,
-			});
+			if (selection === undefined) {
+				const clearModel = this.#manager.port.clearModel;
+				if (!clearModel)
+					throw new GjcCliError("session port cannot clear the model selection to an unspecified default", 0, "", {
+						code: "model_clear_unsupported",
+						outcomeCertainty: "not-applied",
+						retryability: "no",
+					});
+				receipt = await clearModel.call(this.#manager.port, {
+					sessionId: binding.sessionId,
+					repo: this.#manager.repo,
+				});
+			} else {
+				receipt = await this.#manager.port.setModel({
+					sessionId: binding.sessionId,
+					repo: this.#manager.repo,
+					selection,
+				});
+			}
 		} catch (error) {
 			const outcome = this.#modelControlFailure(error, binding, selectionLabel);
 			if (outcome) return outcome;
@@ -3499,13 +3938,15 @@ class OriginActor {
 			this.#appliedModel.delete(binding.sessionId);
 			throw error;
 		}
-		this.#appliedModel.set(binding.sessionId, selectIdentity(selection));
+		if (selection === undefined) this.#appliedModel.delete(binding.sessionId);
+		else this.#appliedModel.set(binding.sessionId, selectIdentity(selection));
+		this.#clearTurnFailureBreaker();
 		this.#manager.log(
-			`persona_model origin=${this.originKey} epoch=${binding.epoch} session=${binding.sessionId} effective=${describeModel(selection)} changed=${receipt.changed} source=/model`,
+			`persona_model origin=${this.originKey} epoch=${binding.epoch} session=${binding.sessionId} effective=${selection === undefined ? "engine-default" : describeModel(selection)} changed=${receipt.changed} source=/model`,
 		);
-		// The change is recorded; resuming a refused turn is that turn's own
-		// work, queued behind this command so its failure is never reported as a
-		// failure of `/model`.
+		// The change is recorded; resuming a refused or breaker-held turn is that
+		// turn's own work, queued behind this command so its failure is never
+		// reported as a failure of `/model`.
 		if (this.#modelRefusalPaused) {
 			this.#modelRefusalPaused = false;
 			void this.enqueue(async () => await this.#dispatchNext()).catch((error: unknown) =>
@@ -3552,17 +3993,19 @@ class OriginActor {
 	async defaultModelChanged(): Promise<void> {
 		if (!this.#modelRefusalPaused || this.#manager.database.bindings.modelGet(this.originKey)) return;
 		this.#modelRefusalPaused = false;
+		this.#clearTurnFailureBreaker();
 		await this.#dispatchNext();
 	}
 
 	async reconcile(): Promise<void> {
+		await this.#retryPendingExitReceiptAcks();
 		if (this.#current) await this.#reconcileBound(this.#current);
 		for (const retired of [...this.#retired.values()]) await this.#reconcileBound(retired);
 	}
 
-	async recover(): Promise<void> {
+	async recover(sourcesAlreadyReconciled = false): Promise<void> {
 		this.#recoveryScanned = true;
-		this.#manager.database.reconcileLaneReportSources();
+		if (!sourcesAlreadyReconciled) this.#manager.database.reconcileLaneReportSources();
 		await this.#replayPendingAutonomousCompletion();
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
@@ -3852,7 +4295,11 @@ class OriginActor {
 			if (exitReceipt)
 				database.core.metaSet(
 					pendingExitReceiptAckKey(turn.opRef),
-					JSON.stringify({ sessionId: exitReceipt.sessionId, receiptId: exitReceipt.receiptId }),
+					JSON.stringify({
+						sessionId: exitReceipt.sessionId,
+						receiptId: exitReceipt.receiptId,
+						originKey: this.originKey,
+					}),
 				);
 			// A lost ACK can leave a confirmed producer bound. Persist its evidence
 			// before adoption: the endpoint may never answer another probe.
@@ -4125,14 +4572,13 @@ class OriginActor {
 				trigger,
 				sentContextIds: database.inbox.sentContextIds(opRef),
 			});
-			const lateText = this.#guardTerminalTextWithoutRewrite(found.text, `opRef=${opRef} reason=late_terminal_text`);
 			this.#expirePendingTerminalNotice(trigger.message_id);
 			const delivered = await lifecycle.onTerminal?.({
 				originKey: this.originKey,
 				epoch: turn.epoch,
 				sessionId,
 				turn,
-				text: lateText,
+				text: found.text,
 				status: found.report,
 			});
 			if (delivered === false) {
@@ -4644,6 +5090,25 @@ class OriginActor {
 		});
 	}
 
+	/** Retries durable acknowledgements left by settled or requeued turns. */
+	async #retryPendingExitReceiptAcks(): Promise<void> {
+		const database = this.#manager.database;
+		for (const key of database.core.metaKeysInRange(
+			PENDING_EXIT_RECEIPT_ACK_PREFIX,
+			`${PENDING_EXIT_RECEIPT_ACK_PREFIX}\uffff`,
+		)) {
+			if (this.#stopped || this.#manager.stopped) return;
+			const opRef = key.slice(PENDING_EXIT_RECEIPT_ACK_PREFIX.length);
+			const pending = parsePendingExitReceiptAck(database.core.metaGet(key));
+			if (!pending) continue;
+			const owner = pending.originKey ?? database.inbox.turnRow(opRef)?.origin_key;
+			if (owner !== this.originKey) continue;
+			if (this.#current?.turn.opRef === opRef) continue;
+			if ([...this.#retired.values()].some((bound) => bound.turn.opRef === opRef)) continue;
+			await this.#acknowledgePendingExitReceipt(opRef, pending);
+		}
+	}
+
 	async #retryPendingExitReceiptAck(turn: InboundTurn): Promise<void> {
 		const pending = parsePendingExitReceiptAck(
 			this.#manager.database.core.metaGet(pendingExitReceiptAckKey(turn.opRef)),
@@ -4652,21 +5117,44 @@ class OriginActor {
 		await this.#acknowledgePendingExitReceipt(turn.opRef, pending);
 	}
 
+	#retirePendingExitReceiptAck(opRef: string, pending: PendingExitReceiptAck, reason: string): void {
+		this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+		this.#manager.log(
+			`session_exit_receipt_ack_retired origin=${this.originKey} session=${pending.sessionId} receipt=${pending.receiptId} reason=${reason}`,
+			"warn",
+		);
+	}
+
 	async #acknowledgePendingExitReceipt(opRef: string, pending: PendingExitReceiptAck): Promise<void> {
-		const port = this.#manager.port;
-		if (!port.acknowledgeExitReceipt) {
-			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+		const database = this.#manager.database;
+		// A quarantine cutover retires every session it resets. The broker cannot
+		// acknowledge an old-authority session under the new authority, so retire
+		// its stale marker without recording a false acknowledgement.
+		if (database.bindings.isRetiredSession(pending.sessionId)) {
+			this.#retirePendingExitReceiptAck(opRef, pending, "cutover_retired_session");
 			return;
 		}
+		const port = this.#manager.port;
+		// No port support means no confirmed acknowledgement; keep the marker so a
+		// later capable runtime can retry it.
+		if (!port.acknowledgeExitReceipt) return;
 		try {
-			await port.acknowledgeExitReceipt({
+			const acknowledged = await port.acknowledgeExitReceipt({
 				sessionId: pending.sessionId,
 				repo: this.#manager.repo,
 				receiptId: pending.receiptId,
 			});
-			this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
+			if (acknowledged) this.#clearPendingExitReceiptAck(opRef, pending.receiptId);
 		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
+			if (error instanceof BrokerAuthorityError) {
+				// Isolation per marker: an unowned session cannot be acknowledged under
+				// the current authority, and must not abort its origin's reconciliation.
+				if (error.code === "unowned_session") {
+					this.#retirePendingExitReceiptAck(opRef, pending, "unowned_session");
+					return;
+				}
+				throw error;
+			}
 			this.#manager.log(
 				`session_exit_receipt_ack_failed origin=${this.originKey} session=${pending.sessionId} receipt=${pending.receiptId} detail=${safeDiagnostic(error)}`,
 				"warn",
@@ -4748,6 +5236,7 @@ class OriginActor {
 		for (const timer of this.#graceTimers) this.#manager.cancel(timer);
 		this.#graceTimers.clear();
 		this.#dispatchRetry = undefined;
+		this.#turnFailureBreakerRetry = undefined;
 		if (this.#current) this.#flushStaleOutput(this.#current, "shutdown");
 		for (const retired of this.#retired.values()) this.#flushStaleOutput(retired, "shutdown");
 		await Promise.all([
@@ -4794,17 +5283,21 @@ class OriginActor {
 		opRef: string,
 		error: unknown,
 	): Promise<void> {
-		// A compaction left unresolved past the bound moves the origin to a fresh
-		// session, like an escalated unresolved hold: the turn was never sent, so it
-		// goes there, and the old host and its stuck controls are ended.
-		const escalated = error instanceof CompactionUnresolvedError && error.escalate ? error : undefined;
-		const escalate = escalated !== undefined;
+		// A compaction left unresolved past the bound, or one that repeatedly
+		// succeeds without reducing context, moves the origin to a fresh session:
+		// the turn was never sent into it, so it goes there, and the old host and
+		// its stuck controls are ended.
+		const escalatedUnresolved = error instanceof CompactionUnresolvedError && error.escalate ? error : undefined;
+		const escalatedNoop = error instanceof CompactionNoopError && error.escalate ? error : undefined;
+		const escalate = escalatedUnresolved !== undefined || escalatedNoop !== undefined;
+		const attempts = escalatedUnresolved?.attempts ?? escalatedNoop?.attempts ?? 0;
 		const sessionGone = escalate || (await this.#sessionProvablyGone(sessionId, error));
 		// Read before the requeue, which unlinks the trigger from its op-ref.
-		const triggerId = escalate ? this.#manager.database.inbox.turnRow(opRef)?.message_id : undefined;
+		const triggerId = escalatedUnresolved ? this.#manager.database.inbox.turnRow(opRef)?.message_id : undefined;
 		const { attempt, nextEpoch } = this.#manager.database.transaction((tx) => {
 			if (escalate) {
 				this.#manager.database.core.metaDelete(unresolvedCompactionKey(this.originKey));
+				this.#manager.database.core.metaDelete(compactionEffectKey(this.originKey));
 				if (triggerId !== undefined)
 					this.#manager.database.core.metaSet(compactionNoticeKey(this.originKey, opRef), triggerId);
 			}
@@ -4813,14 +5306,16 @@ class OriginActor {
 				nextEpoch: sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined,
 			};
 		});
-		if (escalated) {
+		if (escalate) {
 			this.#manager.log(
-				`persona_compaction_escalated origin=${this.originKey} epoch=${epoch} nextEpoch=${nextEpoch} opRef=${opRef} session=${sessionId} attempts=${escalated.attempts} action=fresh_session`,
+				`persona_compaction_escalated origin=${this.originKey} epoch=${epoch} nextEpoch=${nextEpoch} opRef=${opRef} session=${sessionId} attempts=${attempts}${escalatedNoop ? " reason=noop" : ""} action=fresh_session`,
 				"warn",
 			);
-			// The notice goes first: ending the host can take seconds.
-			await this.#emitCompactionNotices();
-			await this.#terminateRetiredSession(sessionId, "compaction_unresolved");
+			if (escalatedUnresolved) {
+				// The notice goes first: ending the host can take seconds.
+				await this.#emitCompactionNotices();
+			}
+			await this.#terminateRetiredSession(sessionId, escalatedNoop ? "compaction_noop" : "compaction_unresolved");
 			await this.#dispatchNext();
 			return;
 		}
@@ -4947,6 +5442,7 @@ class OriginActor {
 			this.#dispatchRetry
 		)
 			return;
+		if (this.#manager.deferLegacyDiscordRootAdmission(this.originKey)) return;
 		if (this.#modelRefusalPaused) {
 			const pending = this.#manager.database.inbox.pendingOldest(this.originKey);
 			if (pending) {
@@ -4956,7 +5452,7 @@ class OriginActor {
 			}
 			return;
 		}
-		const epoch = this.#epoch();
+		let epoch = this.#epoch();
 		const unresolved = this.#manager.database.inbox
 			.nonterminalTurns(this.originKey)
 			.find((turn) => turn.epoch === epoch);
@@ -4986,8 +5482,25 @@ class OriginActor {
 			return;
 		}
 		await this.#resolveStaleHolds();
-		const trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
+		let trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
 		if (!trigger) return;
+		if (trigger.source === "lane_report") {
+			// A legacy lane report may be reclassified before it is rendered into
+			// the turn prompt; cancellation removes it and advances the queue.
+			this.#manager.database.reconcileLaneReportSources();
+			const refreshed = this.#manager.database.inbox.pendingOldest(this.originKey);
+			if (!refreshed) return;
+			trigger = refreshed;
+		}
+		const breakerUntil = this.#turnFailureBreakerUntilMs;
+		if (breakerUntil !== undefined) {
+			const remaining = breakerUntil - this.#manager.now();
+			if (remaining > 0) {
+				const retry = this.#scheduleDispatchRetry(remaining);
+				if (retry !== undefined) this.#turnFailureBreakerRetry = retry;
+				return;
+			}
+		}
 		const recoveredLegacyAttempts = recoverLegacySubmissionRetry(
 			this.#manager.database,
 			this.originKey,
@@ -5012,14 +5525,6 @@ class OriginActor {
 				}
 			}
 		}
-		const turnAttempt = freshTurnAttempt(this.#manager.database, this.originKey, epoch, trigger.message_id);
-		const providerRetryAttempt = providerTransportRetryAttempt(
-			this.#manager.database,
-			this.originKey,
-			epoch,
-			trigger.message_id,
-		);
-		const opRef = personaTurnOpRef(this.#manager.instanceId, this.originKey, epoch, trigger.message_id, turnAttempt);
 		if (this.#hostTerminatingSessionId !== undefined) {
 			await this.#holdForHostCapacity(trigger, epoch, this.#manager.liveHostCount());
 			return;
@@ -5061,6 +5566,23 @@ class OriginActor {
 			}
 			return;
 		}
+		// bind may replace a stored session and rotate the durable epoch. Adopt
+		// the effective binding epoch before deriving the operation identity or
+		// persisting/starting the turn, or recovery later retires this turn.
+		if (binding.epoch !== epoch) {
+			this.#manager.log(
+				`persona_dispatch_epoch_adopted origin=${this.originKey} epoch=${epoch} effectiveEpoch=${binding.epoch} session=${binding.sessionId} message=${trigger.message_id}`,
+			);
+			epoch = binding.epoch;
+		}
+		const turnAttempt = freshTurnAttempt(this.#manager.database, this.originKey, epoch, trigger.message_id);
+		const providerRetryAttempt = providerTransportRetryAttempt(
+			this.#manager.database,
+			this.originKey,
+			epoch,
+			trigger.message_id,
+		);
+		const opRef = personaTurnOpRef(this.#manager.instanceId, this.originKey, epoch, trigger.message_id, turnAttempt);
 		// A live host may already be running an autonomous run when recovery's
 		// global snapshot is still pending. Observe it before dispatch takes the
 		// origin's mailbox forward, or its end event would reach the current tail
@@ -5569,6 +6091,12 @@ class OriginActor {
 			const sessionId = held.bound_session_id ?? this.#manager.database.inbox.turnRow(opRef ?? "")?.bound_session_id;
 			if (!opRef || epoch === null || !sessionId) continue;
 			const clientRef = steerClientRef(this.#manager.instanceId, this.originKey, epoch, held.message_id);
+			if (this.#manager.port.supportsLiveSteer === false) {
+				this.#manager.database.transaction((tx) =>
+					this.#manager.database.inbox.steerRefused(tx, held.message_id, opRef),
+				);
+				continue;
+			}
 			try {
 				await this.#manager.port.steer({
 					sessionId,
@@ -5597,6 +6125,37 @@ class OriginActor {
 						"warn",
 					);
 			}
+		}
+		await this.#retirePendingHosts();
+	}
+
+	#recordPendingHostRetire(sessionId: string): void {
+		this.#manager.database.core.metaSet(`${pendingHostRetirePrefix(this.originKey)}${sessionId}`, "1");
+	}
+
+	#sessionHasHeldSteers(sessionId: string): boolean {
+		const database = this.#manager.database;
+		for (const held of database.inbox.steersHeldAfterTerminal(this.originKey)) {
+			const opRef = held.turn_op_ref;
+			const heldSession =
+				held.bound_session_id ?? (opRef ? database.inbox.turnRow(opRef)?.bound_session_id : undefined);
+			if (heldSession === sessionId) return true;
+		}
+		return false;
+	}
+
+	async #retirePendingHosts(): Promise<void> {
+		const database = this.#manager.database;
+		const prefix = pendingHostRetirePrefix(this.originKey);
+		for (const key of database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+			const sessionId = key.slice(prefix.length);
+			if (!sessionId) continue;
+			if (this.#current?.sessionId === sessionId) continue;
+			if (database.bindings.getSessionRecord(this.originKey)?.sessionId === sessionId) continue;
+			if ([...this.#retired.values()].some((bound) => bound.sessionId === sessionId)) continue;
+			if (this.#sessionHasHeldSteers(sessionId)) continue;
+			await this.#terminateRetiredSession(sessionId, "failed_turn_reset");
+			database.core.metaDelete(key);
 		}
 	}
 
@@ -5756,16 +6315,72 @@ class OriginActor {
 		this.#scheduleDispatchRetry(delay);
 	}
 
-	#scheduleDispatchRetry(delayMs: number): void {
-		if (this.#dispatchRetry) return;
+	/**
+	 * Records one fully-failed terminal turn for the identical-failure breaker.
+	 * The streak survives a breaker probe so a still-broken upstream keeps backing
+	 * off; a different failure, any successful turn, or an idle gap well past the
+	 * hold resets it.
+	 */
+	#noteTurnFailure(error: GjcRuntimeError): void {
+		const now = this.#manager.now();
+		const fingerprint = failureFingerprint(error);
+		const previous = this.#turnFailureStreak;
+		const breakerUntil = this.#turnFailureBreakerUntilMs;
+		const continuing =
+			previous !== undefined &&
+			previous.fingerprint === fingerprint &&
+			(now - previous.lastFailureAtMs <= IDENTICAL_TURN_FAILURE_WINDOW_MS ||
+				(breakerUntil !== undefined && now - breakerUntil <= TURN_FAILURE_BREAKER_MAX_MS));
+		const consecutive = continuing ? previous.consecutive + 1 : 1;
+		this.#turnFailureStreak = { fingerprint, consecutive, lastFailureAtMs: now };
+		if (consecutive < IDENTICAL_TURN_FAILURE_THRESHOLD) {
+			this.#endTurnFailureBreakerPause();
+			return;
+		}
+		const delayMs = Math.min(
+			TURN_FAILURE_BREAKER_MAX_MS,
+			TURN_FAILURE_BREAKER_BASE_MS * 2 ** Math.min(consecutive - IDENTICAL_TURN_FAILURE_THRESHOLD, 10),
+		);
+		this.#turnFailureBreakerUntilMs = now + delayMs;
+		this.#manager.log(
+			`turn_failure_breaker_open origin=${this.originKey} consecutive=${consecutive} delayMs=${delayMs} code=${error.code ?? "unknown"}`,
+			"warn",
+		);
+	}
+
+	#clearTurnFailureBreaker(): void {
+		this.#turnFailureStreak = undefined;
+		this.#endTurnFailureBreakerPause();
+	}
+
+	/** Ends the breaker pause: cancels its armed retry and resumes any queued work it held. */
+	#endTurnFailureBreakerPause(): void {
+		this.#turnFailureBreakerUntilMs = undefined;
+		if (!this.#turnFailureBreakerRetry) return;
+		this.#cancelDispatchRetry(this.#turnFailureBreakerRetry);
+		if (this.#stopped || this.#manager.stopped) return;
+		void this.enqueue(async () => await this.#dispatchNext()).catch(() => {});
+	}
+
+	#cancelDispatchRetry(timer: unknown): void {
+		this.#manager.cancel(timer);
+		this.#graceTimers.delete(timer);
+		if (this.#dispatchRetry === timer) this.#dispatchRetry = undefined;
+		if (this.#turnFailureBreakerRetry === timer) this.#turnFailureBreakerRetry = undefined;
+	}
+
+	#scheduleDispatchRetry(delayMs: number): unknown {
+		if (this.#dispatchRetry) return undefined;
 		const timer = this.#manager.schedule(() => {
 			this.#graceTimers.delete(timer);
-			this.#dispatchRetry = undefined;
+			if (this.#dispatchRetry === timer) this.#dispatchRetry = undefined;
+			if (this.#turnFailureBreakerRetry === timer) this.#turnFailureBreakerRetry = undefined;
 			if (this.#stopped || this.#manager.stopped) return;
 			void this.enqueue(async () => await this.#dispatchNext()).catch(() => {});
 		}, delayMs);
 		this.#graceTimers.add(timer);
 		this.#dispatchRetry = timer;
+		return timer;
 	}
 
 	/** Schedules a bounded provider-transport retry after confirming the turn is safe to replay. */
@@ -5863,6 +6478,10 @@ class OriginActor {
 		)
 			return;
 		if (this.#deferredSteerOpRef === current.turn.opRef) return;
+		// A transport without live steering (agy per-turn) cannot inject into the
+		// running turn: leave follow-ups pending for the next turn instead of
+		// issuing a guaranteed refusal and an error log.
+		if (this.#manager.port.supportsLiveSteer === false) return;
 		// A turn in recovery_hold (operation_state_unknown or past stall threshold)
 		// must not absorb new inbound as steers; new inbound must remain pending so it
 		// can start a fresh trigger turn. This ensures mentions and other new messages
@@ -5898,6 +6517,15 @@ class OriginActor {
 	}
 
 	async #steerRow(current: BoundTurn, row: InboundMessageRow): Promise<boolean> {
+		if (this.#manager.port.supportsLiveSteer === false) return false;
+		if (row.source === "lane_report" && row.turn_state === null) {
+			// Revalidate a legacy lane report before rendering its steer frame; a
+			// suppressed row is already terminal and the loop can advance.
+			this.#manager.database.reconcileLaneReportSources();
+			const refreshed = this.#manager.database.inbox.messageRow(row.message_id, this.originKey);
+			if (!refreshed || refreshed.state !== "pending" || refreshed.turn_state !== null) return true;
+			row = refreshed;
+		}
 		// turn.steer is text-only; uncertain persisted image data stays queued as well.
 		if (hasPersistedImages(row.images_json)) return false;
 		if (
@@ -6071,6 +6699,9 @@ class OriginActor {
 			// from the raw envelope: the normalized inspect is undefined for every
 			// session gjc >= 0.16.0 reports, which handed dead bindings to sends.
 			const state = await this.#bindingState(existing.sessionId);
+			// The broker drops a long-idle session from its index. There is nothing left to
+			// resume or to hand a credential to, so holding on to it would refuse every message.
+			if (state.disowned === true) return undefined;
 			if (state.live !== false) return binding;
 			if (state.deleted !== true && (state.workspace === undefined || state.workspace === this.#manager.repo)) {
 				try {
@@ -6549,7 +7180,10 @@ class OriginActor {
 			};
 		this.#observer.tail?.setObserving(true);
 		if (touchHost) this.#touchHost(sessionId);
-		this.#manager.log(`agent_run_observer_open origin=${this.originKey} session=${sessionId} reason=${reason}`);
+		this.#manager.log(
+			`agent_run_observer_open origin=${this.originKey} session=${sessionId} reason=${reason}`,
+			reason === "discovery" ? "debug" : "info",
+		);
 	}
 
 	async #closeObserver(reason: string): Promise<void> {
@@ -6561,6 +7195,7 @@ class OriginActor {
 		if (this.#current?.tail !== observer.tail) await observer.tail?.close();
 		this.#manager.log(
 			`agent_run_observer_closed origin=${this.originKey} session=${observer.sessionId} reason=${reason}`,
+			observer.discovery === true && !observer.active && observer.firstEndAt === undefined ? "debug" : "info",
 		);
 	}
 
@@ -7269,6 +7904,9 @@ class OriginActor {
 			input.notAfterMs <= 0
 		)
 			return undefined;
+		// A row that delivery would drop must not hide an earlier answer.
+		const trigger = this.#manager.database.inbox.turnRow(input.opRef);
+		const deliverable = isSpeechGated(trigger) ? isSpeechGatedDeliverableReply : isDeliverableReply;
 		try {
 			const found = await port.fetchAssistantSince({
 				sessionId: input.sessionId,
@@ -7277,10 +7915,11 @@ class OriginActor {
 				notAfterMs: input.notAfterMs,
 				preferSpoken: true,
 				strictLowerBound: true,
+				deliverable,
 				...(input.relay ? { relay: input.relay } : {}),
 			});
 			const text = found?.text;
-			if (typeof text !== "string" || isSilentReply(text)) return undefined;
+			if (typeof text !== "string" || !deliverable(text)) return undefined;
 			this.#manager.log(
 				`terminal_text_transcript_recovered origin=${this.originKey} epoch=${input.epoch} opRef=${input.opRef} chars=${text.length}`,
 			);
@@ -7654,6 +8293,8 @@ class OriginActor {
 				const key = `${sessionId}:${frame.eventId}`;
 				if (!this.#deliveredEvents.has(key)) {
 					this.#deliveredEvents.add(key);
+					if (this.#deliveredEvents.size > 512)
+						this.#deliveredEvents.delete(this.#deliveredEvents.values().next().value!);
 					await this.#manager.emitAssistant({
 						originKey: this.originKey,
 						sessionId,
@@ -7856,107 +8497,6 @@ class OriginActor {
 		);
 	}
 
-	/** Replaces a violating late/recovered local reply with a visible notice, preserving routed payloads. */
-	#guardTerminalTextWithoutRewrite(text: string, context: string): string {
-		const localText = extractRoutingSegments(text).local;
-		const violation = checkKanaGuard(localText, this.#manager.conversationLocale(this.originKey));
-		if (!violation) return text;
-		this.#manager.log(
-			`language_guard_withheld origin=${this.originKey} ${context} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)} reason=rewrite_unavailable`,
-			"warn",
-		);
-		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
-		return replaceLocalReplyText(text, notice);
-	}
-
-	/**
-	 * Pre-send language guard for a turn's final answer: hold a Japanese reply in a
-	 * Korean conversation and requeue the same trigger once with a Korean rewrite
-	 * directive; only after that rewrite still violates, withhold it with a visible
-	 * localized notice rather than dropping the answer silently.
-	 */
-	async #guardTerminalLanguage(
-		bound: BoundTurn,
-		text: string,
-	): Promise<{ readonly requeued: boolean; readonly text: string }> {
-		const locale = this.#manager.conversationLocale(this.originKey);
-		const localText = extractRoutingSegments(text).local;
-		const violation = checkKanaGuard(localText, locale);
-		if (!violation) return { requeued: false, text };
-		const trigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
-		const retryKey = languageGuardRetryMetaKey(this.originKey, bound.turn.triggerMessageId);
-		const attemptsRaw = Number.parseInt(this.#manager.database.core.metaGet(retryKey) ?? "0", 10);
-		const attempts = Number.isFinite(attemptsRaw) && attemptsRaw > 0 ? attemptsRaw : 0;
-		const canRewrite =
-			!bound.retired &&
-			this.#current === bound &&
-			!bound.hadToolActivity &&
-			!bound.permissionRequestObserved &&
-			!bound.openTool &&
-			!bound.tailEvidenceUnavailable &&
-			attempts < MAX_LANGUAGE_REWRITE_ATTEMPTS &&
-			trigger?.state === "pending";
-		this.#manager.log(
-			`language_guard_violation origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)} action=${canRewrite ? "rewrite" : "withhold"}`,
-			"warn",
-		);
-		if (canRewrite) {
-			const directiveKey = languageRewriteDirectiveMetaKey(this.originKey, bound.turn.triggerMessageId);
-			this.#holdSweeps.delete(bound.turn.opRef);
-			bound.tail?.setTurnRunning(false);
-			this.#flushStaleOutput(bound, "language_guard");
-			try {
-				await bound.tail?.close();
-			} catch (error) {
-				this.#manager.log(
-					`language_guard_tail_close_failed origin=${this.originKey} opRef=${bound.turn.opRef} detail=${safeDiagnostic(error)}`,
-					"warn",
-				);
-			}
-			let requeued = false;
-			let afterRewriteCommit: (() => void) | undefined;
-			try {
-				this.#manager.database.transaction((tx) => {
-					this.#manager.database.core.metaSet(retryKey, String(attempts + 1));
-					this.#manager.database.core.metaSet(directiveKey, languageRewritePrompt(locale));
-					const attempt = retryInboundTurn(this.#manager.database, tx, bound.turn.opRef, { provenance: "other" });
-					const nextOpRef = personaTurnOpRef(
-						this.#manager.instanceId,
-						this.originKey,
-						this.#epoch(),
-						bound.turn.triggerMessageId,
-						attempt,
-					);
-					const cleanup = bound.lifecycle.onRewriteRequeue?.({
-						...bound,
-						nextOpRef,
-						rejectedReply: text,
-					});
-					afterRewriteCommit = typeof cleanup === "function" ? cleanup : undefined;
-				});
-				requeued = true;
-			} catch (error) {
-				this.#manager.log(
-					`language_guard_rewrite_failed origin=${this.originKey} opRef=${bound.turn.opRef} detail=${safeDiagnostic(error)}`,
-					"error",
-				);
-			}
-			if (requeued) {
-				afterRewriteCommit?.();
-				this.#current = undefined;
-				this.#state = "idle";
-				await this.#notifyReleased(bound);
-				this.#scheduleDispatchRetry(0);
-				return { requeued: true, text };
-			}
-		}
-		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
-		return {
-			requeued: false,
-			text: replaceLocalReplyText(text, notice),
-		};
-	}
-
 	async #reconcileBound(bound: BoundTurn, knownReport?: StatusReport): Promise<void> {
 		if (this.#stopped || this.#manager.stopped) return;
 		if (this.#quarantinedTurn(bound.turn.opRef)) return;
@@ -8109,11 +8649,14 @@ class OriginActor {
 		}
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
+		let terminalRebind: string | undefined;
 		let lateWatch: TerminalTextLateWatch | undefined;
 		let yieldedToBackground = false;
 		try {
-			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
-				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
+			if (report.status.status === "terminal_ok") {
+				this.#clearTurnFailureBreaker();
+				if (bound.bootstrapBaseline)
+					this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
 			}
 			if ((!bound.retired || bound.answerWanted) && report.status.status === "terminal_ok") {
 				// The owned relay is the live authority: its last assistant message
@@ -8123,7 +8666,6 @@ class OriginActor {
 				const notBeforeMs =
 					typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : bound.dispatchedAtMs;
 				const port = this.#manager.port;
-				let localizedSystemNotice = false;
 				let text = bound.tailTerminalObserved ? bound.lastAssistantText : undefined;
 				if (text === undefined && notBeforeMs !== undefined) {
 					const epoch = this.#epoch();
@@ -8277,21 +8819,25 @@ class OriginActor {
 								triggerRow ?? undefined,
 								this.originKey,
 							);
-							localizedSystemNotice = true;
 						}
 					}
-				}
-				if (text !== undefined && !localizedSystemNotice) {
-					const guarded = await this.#guardTerminalLanguage(bound, text);
-					if (guarded.requeued) return;
-					text = guarded.text;
 				}
 				if (text !== undefined && bound.lifecycle.onTerminal) {
 					// A recovered callback may still be awaiting files or handoffs. Never
 					// let the sweep use an earlier attempt's seal during that interval.
+					const priorTrigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+					const priorTerminalPlanSealed =
+						priorTrigger?.terminal_delivery_id !== null &&
+						priorTrigger?.terminal_delivery_id !== undefined &&
+						terminalPlanMatches(this.#manager.database, bound.turn.opRef, priorTrigger.terminal_delivery_id);
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
 					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
-					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
+					await bound.lifecycle.onTerminal({
+						...bound,
+						text,
+						status: report,
+						...(priorTerminalPlanSealed ? { priorTerminalPlanSealed: true } : {}),
+					});
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}
 			} else if (!bound.retired || bound.answerWanted) {
@@ -8300,7 +8846,9 @@ class OriginActor {
 					name: toolLabel(bound.openTool.name),
 					elapsedMs: Math.max(0, this.#manager.now() - bound.openTool.startedAtMs),
 				};
+				terminalRebind = terminalRebindCode(report);
 				const retryEligible =
+					!terminalRebind &&
 					isRetryableError(report, !!bound.openTool) &&
 					bound.providerRetryAttempt < MAX_AGENT_ERROR_RETRY_ATTEMPTS &&
 					this.#canRetryProviderTransport(bound);
@@ -8335,10 +8883,13 @@ class OriginActor {
 					"error",
 				);
 				if (!failedTurnEvidenceChecked) failedTurnEvidence = await this.#classifyFailedTurn(bound, report);
-				if (this.#submissionRetryable(bound, report, failedTurnEvidence)) {
+				if (!terminalRebind && this.#submissionRetryable(bound, report, failedTurnEvidence)) {
 					await this.#releaseForSubmissionRetry(bound);
 					return;
 				}
+				const failureError = terminalError(report, openTool, failedTurnEvidence);
+				if (isOriginBreakerFailure(report, failedTurnEvidence)) this.#noteTurnFailure(failureError);
+				else this.#clearTurnFailureBreaker();
 				const owner = {
 					opRef: bound.turn.opRef,
 					originKey: this.originKey,
@@ -8346,25 +8897,26 @@ class OriginActor {
 					epoch: bound.epoch,
 					repo: this.#manager.repo,
 				};
-				let recoveredText =
+				const recoveredText =
 					(bound.stallHostTerminated ? stalledAnswer(this.#manager.database, owner) : undefined) ??
 					(await this.#recoverFailedTurnAnswer(bound));
 				if (!this.#stillTracked(bound)) return;
-				if (recoveredText !== undefined) {
-					const guarded = await this.#guardTerminalLanguage(bound, recoveredText);
-					if (guarded.requeued) return;
-					recoveredText = guarded.text;
-				}
 				if (bound.lifecycle.onFailure) {
 					// A recovered answer is delivered through the terminal slot like
 					// onTerminal's plan; seal it before completing the trigger (#951).
+					const priorTrigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+					const priorTerminalPlanSealed =
+						priorTrigger?.terminal_delivery_id !== null &&
+						priorTrigger?.terminal_delivery_id !== undefined &&
+						terminalPlanMatches(this.#manager.database, bound.turn.opRef, priorTrigger.terminal_delivery_id);
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
 					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 					await bound.lifecycle.onFailure({
 						...bound,
-						error: terminalError(report, openTool, failedTurnEvidence),
+						error: failureError,
 						status: report,
 						...(recoveredText ? { recoveredText } : {}),
+						...(priorTerminalPlanSealed ? { priorTerminalPlanSealed: true } : {}),
 					});
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}
@@ -8382,7 +8934,10 @@ class OriginActor {
 		// A failed turn may never have put its preamble into the context: the next
 		// send on this session carries it again.
 		if (report.status.status !== "terminal_ok") this.#personaPreamble.delete(bound.sessionId);
-		const resetApplied = this.#resetFailedTurn(bound, report, failedTurnEvidence);
+		const resetApplied = this.#resetFailedTurn(bound, report, failedTurnEvidence, terminalRebind);
+		// A fresh session is the remediation for this failure; its next turn is the
+		// probe, not another reason to hold the origin behind the same error.
+		if (resetApplied) this.#clearTurnFailureBreaker();
 		const completed = resetApplied
 			? 1
 			: this.#manager.database.transaction((tx) => {
@@ -8471,6 +9026,12 @@ class OriginActor {
 		// the operator - never dispatched as a new turn, never silently dropped.
 		for (const held of this.#manager.database.inbox.steersHeld(bound.turn.opRef)) {
 			const clientRef = steerClientRef(this.#manager.instanceId, this.originKey, bound.epoch, held.message_id);
+			if (this.#manager.port.supportsLiveSteer === false) {
+				this.#manager.database.transaction((tx) =>
+					this.#manager.database.inbox.steerRefused(tx, held.message_id, bound.turn.opRef),
+				);
+				continue;
+			}
 			try {
 				await this.#manager.port.steer({
 					sessionId: bound.sessionId,
@@ -8637,6 +9198,14 @@ class OriginActor {
 			held = undefined;
 		}
 		const unresolved = held !== undefined;
+		// Durable across restarts: the effect of the last compaction on this session
+		// and how many consecutive runs failed to reduce its context.
+		const effectKey = compactionEffectKey(this.originKey);
+		let effect = parseCompactionEffectState(database.core.metaGet(effectKey));
+		if (effect !== undefined && effect.sessionId !== sessionId) {
+			database.core.metaDelete(effectKey);
+			effect = undefined;
+		}
 		let usage: SessionContextUsage | undefined;
 		try {
 			usage = await this.#manager.port.contextUsage?.({ sessionId, repo: this.#manager.repo, relay: tail });
@@ -8646,6 +9215,38 @@ class OriginActor {
 				`persona_context_unreadable origin=${this.originKey} session=${sessionId} detail=${safeDiagnostic(error)}`,
 			);
 			if (!unresolved) return { compacted: false };
+		}
+		// Verify an earlier unverified run against the first readable context after
+		// it. A non-reducing run is a noop, not a success; repeated noops rotate.
+		if (effect?.pendingTokensBefore !== undefined && usage !== undefined) {
+			const tokensBefore = effect.pendingTokensBefore;
+			// Backends such as agy can only sample context at the end of a turn, so
+			// this sample already includes the turn that followed the compaction.
+			// Discount that turn's own estimated additions before comparing: an
+			// effective compaction must not be logged as a noop just because the
+			// next turn grew the context by as much or more than it removed.
+			const turnTokensAdded = usage.turnTokensAdded ?? 0;
+			const comparedTokens = usage.tokens - turnTokensAdded;
+			if (comparedTokens < tokensBefore) {
+				database.core.metaDelete(effectKey);
+				effect = undefined;
+				this.#manager.log(
+					`persona_compaction_verified origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} evidence=tokens_reduced status=succeeded`,
+				);
+			} else {
+				const noops = effect.noops + 1;
+				this.#manager.log(
+					`persona_compaction_noop origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} noops=${noops}`,
+					"warn",
+				);
+				if (noops >= COMPACTION_NOOP_ATTEMPTS) {
+					database.core.metaDelete(effectKey);
+					throw new CompactionNoopError(noops);
+				}
+				const nextEffect: CompactionEffectState = { sessionId, noops };
+				database.core.metaSet(effectKey, JSON.stringify(nextEffect));
+				effect = nextEffect;
+			}
 		}
 		const belowLine = usage !== undefined && usage.tokens < PERSONA_COMPACTION_TOKENS;
 		if (unresolved && belowLine) {
@@ -8675,14 +9276,32 @@ class OriginActor {
 			JSON.stringify(held ? { ...held, barrier: true } : { sessionId, attempts: 0, barrier: false }),
 		);
 		const startedAt = this.#manager.now();
-		const { status, code, outcomeUnknown, answered } = await this.#manager.port.runCompaction({
-			sessionId,
-			repo: this.#manager.repo,
-			originKey: this.originKey,
-			relay: tail,
-		});
+		const { status, code, detail, outcomeUnknown, answered, effectUnverified } = await this.#manager.port.runCompaction(
+			{
+				sessionId,
+				repo: this.#manager.repo,
+				originKey: this.originKey,
+				relay: tail,
+			},
+		);
+		let effectiveStatus: string = status;
+		let noops = effect?.noops ?? 0;
+		if (status === "succeeded" && usage !== undefined && effectUnverified === true) {
+			// The backend only reported exit/completion; the next context reading
+			// must prove the run actually reduced tokens before it is a success.
+			effectiveStatus = "pending";
+			const pendingEffect: CompactionEffectState = { sessionId, noops, pendingTokensBefore: usage.tokens };
+			database.core.metaSet(effectKey, JSON.stringify(pendingEffect));
+			effect = pendingEffect;
+		} else if (status === "succeeded") {
+			// A backend that reports completion (gjc compaction.run) is its own
+			// proof; clear any earlier pending/noop state for this session.
+			if (effect !== undefined) database.core.metaDelete(effectKey);
+			effect = undefined;
+			noops = 0;
+		}
 		this.#manager.log(
-			`persona_compaction origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage?.tokens ?? "unknown"} status=${status}${code ? ` code=${code}` : ""}${outcomeUnknown ? " outcome=unknown" : ""}${unresolved ? " after=unresolved" : ""} elapsedMs=${this.#manager.now() - startedAt}`,
+			`persona_compaction origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage?.tokens ?? "unknown"} status=${effectiveStatus}${code ? ` code=${code}` : ""}${detail ? ` detail=${safeDiagnostic(detail)}` : ""}${outcomeUnknown ? " outcome=unknown" : ""}${unresolved ? " after=unresolved" : ""}${effectiveStatus === "pending" ? " evidence=unverified" : ""} elapsedMs=${this.#manager.now() - startedAt}`,
 		);
 		// Behind an unresolved run, only the host dispatcher's answer to this run
 		// proves the earlier one is over (gjc orders them): a refusal before
@@ -8699,10 +9318,9 @@ class OriginActor {
 				unresolved && outcomeUnknown === true,
 				code,
 			);
-		// Answered, or a first run that never reached the host (refused before
-		// dispatch, frame never written): nothing is left compacting.
-		// For compacted results the caller releases the fence after recording intent.
-		if (status === "succeeded") return { compacted: true };
+		// The run is answered and nothing compacting remains, but an unverified
+		// backend still owes its post-run context reading; the send goes ahead.
+		if (effectiveStatus === "pending" || status === "succeeded") return { compacted: true };
 		if (unresolved) {
 			const result = await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
 			if (!result.compacted) database.core.metaDelete(unresolvedKey);
@@ -8816,7 +9434,13 @@ class OriginActor {
 		if (this.#current === bound) {
 			this.#current = undefined;
 			this.#state = "idle";
-			if (bound.stallHostTerminated) {
+			if (resetApplied) {
+				// The failed epoch is durably rotated away; end its host unless a
+				// retired operation or held steer on the same session still needs it.
+				this.#recordPendingHostRetire(bound.sessionId);
+				await this.#retirePendingHosts();
+				if (!this.hostLive) this.#manager.hostFreed();
+			} else if (bound.stallHostTerminated) {
 				if (this.#hostSessionId === bound.sessionId) this.#hostSessionId = undefined;
 			} else if (!bound.stallHostTerminating) this.#touchHost(bound.sessionId);
 			await this.#dispatchNext();
@@ -9572,7 +10196,12 @@ class OriginActor {
 	 * completed, never resent. Quota, rate-limit and policy-refusal failures
 	 * never reset: the session is fine, the request (or the account) is not.
 	 */
-	#resetFailedTurn(bound: BoundTurn, report: StatusReport, evidence: FailedTurnEvidence | undefined): boolean {
+	#resetFailedTurn(
+		bound: BoundTurn,
+		report: StatusReport,
+		evidence: FailedTurnEvidence | undefined,
+		terminalRebind: string | undefined,
+	): boolean {
 		const wedged = isWedgedSubmission(report);
 		const reason = wedged ? "submission_wedged" : evidence?.reason;
 		if (reason !== undefined)
@@ -9632,11 +10261,13 @@ class OriginActor {
 		} else this.#submissionFailures.delete(bound.sessionId);
 		const resetReason = wedged
 			? "submission_wedged"
-			: evidence?.reason === "unsupported_input_status" || evidence?.reason === "context_exhausted"
-				? evidence.reason
-				: repeatedSubmissionFailure
-					? "repeated_submission_failure"
-					: undefined;
+			: terminalRebind
+				? "terminal_rebindable"
+				: evidence?.reason === "unsupported_input_status" || evidence?.reason === "context_exhausted"
+					? evidence.reason
+					: repeatedSubmissionFailure
+						? "repeated_submission_failure"
+						: undefined;
 		if (!resetReason) return false;
 		const nextEpoch = this.#manager.database.transaction((tx) =>
 			resetFailedTurn(this.#manager.database, tx, {
@@ -9668,6 +10299,27 @@ class OriginActor {
 	}
 }
 
+const TERMINAL_ABORT_CODES: ReadonlySet<string> = new Set(["cancelled", "canceled", "aborted"]);
+
+/**
+ * Trusted runtime-owned rebindable terminal code for a failed conversation
+ * turn. Provider-supplied codes are not session-health diagnoses, and explicit
+ * cancellation/abort outcomes prove nothing about session poisoning, so neither
+ * triggers a roll.
+ */
+function terminalRebindCode(report: StatusReport): string | undefined {
+	if (report.status.status !== "failed") return undefined;
+	const outcome = report.status.outcome;
+	if (
+		(outcome?.reason !== undefined && TERMINAL_ABORT_CODES.has(outcome.reason)) ||
+		(outcome?.code !== undefined && TERMINAL_ABORT_CODES.has(outcome.code)) ||
+		(outcome?.providerCode !== undefined && TERMINAL_ABORT_CODES.has(outcome.providerCode))
+	)
+		return undefined;
+	for (const code of [report.status.error?.code, outcome?.code]) if (isRebindableCode(code)) return code;
+	return undefined;
+}
+
 /**
  * gajae-code reports a prompt the host accepted but never got into the agent as
  * `phase=submission` (no start, no activity). An agent-runtime cause there - e.g.
@@ -9683,6 +10335,53 @@ function isWedgedSubmission(report: StatusReport): boolean {
 	if (outcome?.phase !== "submission" || outcome.provenance !== "agent_failed" || outcome.category !== "agent_runtime")
 		return false;
 	return ![report.status.error?.code, outcome.code, outcome.providerCode].includes("aborted");
+}
+
+/** Provider/transport codes that describe an origin-wide outage, not one request. */
+const ORIGIN_BREAKER_CODES = new Set([
+	"provider_down",
+	"provider_unavailable",
+	"upstream_stream_interrupted",
+	"upstream_error",
+	"transport_reset",
+	"stream_first_event_timeout",
+	"empty_response",
+	"server_is_overloaded",
+	"provider_rate_limited",
+	"provider_quota_exhausted",
+]);
+
+/**
+ * agy reports an outage only as prose, with no provider code or category. Offline
+ * it cannot load its model catalog, so it rejects the conversation's own model
+ * selection (#1131). Neither message depends on what the participant wrote.
+ */
+const AGY_OUTAGE_MESSAGE = /^(?:invalid model selection \(|There was a network issue connecting to the server\b)/;
+
+/**
+ * Whether this terminal failure may feed the origin-wide identical-failure
+ * breaker. Only recognized upstream availability or transport failures are
+ * origin-wide; request-specific causes (provider_refusal, context overflow,
+ * invalid input, rejected prompts) affect one message and must not stall other
+ * participants' queued turns.
+ */
+function isOriginBreakerFailure(report: StatusReport, evidence?: FailedTurnEvidence): boolean {
+	if (
+		evidence?.reason === "provider_refusal" ||
+		evidence?.reason === "context_exhausted" ||
+		evidence?.reason === "unsupported_input_status"
+	)
+		return false;
+	if (evidence?.reason === "provider_rate_limited" || evidence?.reason === "provider_quota_exhausted") return true;
+	const outcome = report.status.outcome;
+	if (outcome?.category === "provider_transport") return true;
+	if (outcome?.category === "provider_rejected") return false;
+	const candidates = [outcome?.providerCode, outcome?.code, report.status.error?.code];
+	for (const candidate of candidates) {
+		const code = typeof candidate === "string" ? sanitizeDiagnostic(candidate) : "";
+		if (code && (ORIGIN_BREAKER_CODES.has(code) || /^provider_http_5\d\d$/.test(code))) return true;
+	}
+	return AGY_OUTAGE_MESSAGE.test(report.status.error?.message ?? outcome?.message ?? "");
 }
 
 /**
@@ -9708,11 +10407,15 @@ function terminalError(
 			evidence.retryAfterMs !== undefined && typeof terminalAt === "number" && Number.isFinite(terminalAt)
 				? new Date(terminalAt + evidence.retryAfterMs).toISOString()
 				: undefined;
-		const message = `model provider rate limit reached${retryAt ? `; retry after ${retryAt}` : ""}`;
+		const cause = "model provider rate limit reached";
+		const message = `${cause}${retryAt ? `; retry after ${retryAt}` : ""}`;
 		return new GjcRuntimeError(`provider_rate_limited: ${message}`, {
 			code: "provider_rate_limited",
 			...provider,
 			message,
+			// Breaker identity stays on the stable cause: distinct retry deadlines
+			// for one outage must not reset the consecutive-failure streak.
+			causeIdentity: cause,
 		});
 	}
 	if (evidence?.reason === "provider_quota_exhausted") {
@@ -9826,8 +10529,9 @@ function isRetryableError(status: StatusReport, openTool?: boolean): boolean {
  * A steer that did not address the persona (`directed: false`) is therefore
  * framed as conversation it may answer only when it is meant for it, with the
  * same [SILENT] convention as a normal turn; otherwise the model just continues.
- * The token is offered only as the WHOLE reply: delivery drops any part that
- * contains it, so [SILENT] next to real progress text would swallow that text.
+ * The token is offered as the WHOLE reply: delivery drops any part that begins
+ * or ends with it, so [SILENT] next to real progress text would swallow that
+ * text.
  * The header stays one bracketed line followed by the body in both shapes.
  */
 export function renderSteer(body: string, directed = true): string {
@@ -9954,7 +10658,7 @@ function isStructuredModelNotFoundFailure(error: unknown): boolean {
  */
 function isNonTransientPresetFailure(error: unknown): boolean {
 	const code = sdkStatusErrorCode(error);
-	return code === "invalid_preset" || code === "invalid_input" || code === "internal";
+	return code === "invalid_preset" || code === "invalid_model" || code === "invalid_input" || code === "internal";
 }
 
 /** Keeps raw platform identifiers in SQLite and derives a safe, fixed-length SDK client reference. */

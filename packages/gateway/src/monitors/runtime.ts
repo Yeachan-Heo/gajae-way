@@ -10,7 +10,7 @@ import {
 	normalizedWatcherCheckpointSource,
 	watcherCheckpointIdentity,
 } from "./registry";
-import { type CronCatchUpPolicy, startCron } from "./triggers/cron";
+import { type CronCatchUpPolicy, DEFAULT_CRON_CATCH_UP, startCron } from "./triggers/cron";
 import { startScript } from "./triggers/script";
 import type { WatcherCheckpointEligibility, WatcherFireResult } from "./triggers/watcher";
 import * as watcherTrigger from "./triggers/watcher";
@@ -100,6 +100,7 @@ export class MonitorRuntime {
 	#stops: Stop[] = [];
 	readonly #clock?: () => Date;
 	readonly #catchUp?: CronCatchUpPolicy;
+	readonly #scriptTimeoutMs?: number;
 	#restartTail: Promise<void> = Promise.resolve();
 	#queuedRestart: Promise<void> | null = null;
 	#activeAbort: AbortController | null = null;
@@ -108,13 +109,14 @@ export class MonitorRuntime {
 		config: GatewayConfig,
 		registry: MonitorRegistry,
 		propagator: MonitorPropagator,
-		options: { now?: () => Date; catchUp?: CronCatchUpPolicy } = {},
+		options: { now?: () => Date; catchUp?: CronCatchUpPolicy; scriptTimeoutMs?: number } = {},
 	) {
 		this.#config = config;
 		this.#registry = registry;
 		this.#propagator = propagator;
 		this.#clock = options.now;
 		this.#catchUp = options.catchUp;
+		this.#scriptTimeoutMs = options.scriptTimeoutMs;
 	}
 	/**
 	 * Restart every enabled monitor from the current registry. Restarts run one at a time; a call made
@@ -141,6 +143,7 @@ export class MonitorRuntime {
 	}
 	async #restart(): Promise<void> {
 		this.#stopHandles();
+		this.#registry.reconcilePreAuthorStates();
 		const controller = new AbortController();
 		this.#activeAbort = controller;
 		const { signal } = controller;
@@ -216,7 +219,12 @@ export class MonitorRuntime {
 		if (signal.aborted) return;
 		const eventType = monitor.eventTypes[0];
 		if (eventType === undefined) throw new MonitorRuntimeError("monitor must declare at least one event type");
-		if (monitor.trigger.kind === "cron")
+		if (monitor.trigger.kind === "cron") {
+			// Dedupe monitors inspect state rather than count ticks, so replaying every missed
+			// slot after downtime repeats the same check. Coalesce catch-up to the newest slot
+			// and account the rest through the normal monitor_slots_skipped summary/cursor path.
+			const catchUpPolicy =
+				monitor.burstPolicy === "dedupe" ? { ...(this.#catchUp ?? DEFAULT_CRON_CATCH_UP), maxSlots: 1 } : this.#catchUp;
 			this.#registerStop(
 				startCron(
 					monitor.trigger.schedule,
@@ -265,10 +273,11 @@ export class MonitorRuntime {
 							);
 						},
 					},
-					{ now: this.#clock, policy: this.#catchUp, timezone: monitor.trigger.timezone },
+					{ now: this.#clock, policy: catchUpPolicy, timezone: monitor.trigger.timezone },
 				),
 				signal,
 			);
+		}
 		if (monitor.trigger.kind === "watcher") {
 			if (!this.#config.watcherRoots?.length) throw new MonitorRuntimeError("watcherRoots must be configured");
 			const watcherStates = monitor.continuousCoverage
@@ -324,14 +333,48 @@ export class MonitorRuntime {
 		}
 		if (monitor.trigger.kind === "script") {
 			if (!this.#config.scriptRoot) throw new MonitorRuntimeError("scriptRoot must be configured");
+			const scriptTrigger = monitor.trigger;
 			const stop = await startScript(
-				monitor.trigger.command,
-				monitor.trigger.intervalMs,
+				scriptTrigger.command,
+				scriptTrigger.intervalMs,
 				this.#config.scriptRoot,
-				(stdout, complete) => {
-					if (!monitor.continuousCoverage) this.#propagator.submit(monitor.monitorId, eventType, { stdout });
-					else if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+				(stdout, complete, detail) => {
+					if (monitor.continuousCoverage) {
+						if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+						return;
+					}
+					if (scriptTrigger.preAuthorCheck === "json-v1") {
+						const current = this.#registry.get(monitor.monitorId);
+						if (
+							!current?.enabled ||
+							current.continuousCoverage ||
+							current.eventTypes[0] !== eventType ||
+							current.trigger.kind !== "script" ||
+							JSON.stringify(current.trigger) !== JSON.stringify(scriptTrigger)
+						)
+							return;
+						const nowIso = (this.#clock?.() ?? new Date()).toISOString();
+						const evaluation = this.#registry.evaluateScriptPreAuthor(
+							monitor.monitorId,
+							stdout,
+							complete,
+							detail,
+							nowIso,
+							eventType,
+						);
+						if (evaluation.kind === "unchanged") return;
+						this.#propagator.submitPreAuthor(
+							monitor.monitorId,
+							eventType,
+							evaluation.payload,
+							evaluation.outcome === "changed" ? evaluation.proof : undefined,
+						);
+						return;
+					}
+					this.#propagator.submit(monitor.monitorId, eventType, { stdout });
 				},
+				"skip",
+				this.#scriptTimeoutMs,
 			);
 			this.#registerStop(stop, signal);
 		}

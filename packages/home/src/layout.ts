@@ -27,6 +27,10 @@ export interface HomeLayout {
 	readonly leasesDir: string;
 	lease(name: LeaseName): string;
 	readonly brokerAgentDir: string;
+	/** Broker-authority directory of a CLI engine (`agy`, `claude`, `codex`). */
+	readonly cliStateDir: (engine: string) => string;
+	/** Where a CLI engine's turns find their staged images. */
+	readonly cliTempDir: (engine: string) => string;
 	readonly brokerProvisionDir: string;
 	readonly brokerProvisionManifest: string;
 	readonly backupsDir: string;
@@ -51,6 +55,8 @@ export function homeLayout(home: string): HomeLayout {
 		leasesDir,
 		lease: (name) => join(leasesDir, name),
 		brokerAgentDir: join(brokerDir, "agent"),
+		cliStateDir: (engine) => join(brokerDir, engine),
+		cliTempDir: (engine) => join(home, "tmp", engine),
 		brokerProvisionDir,
 		brokerProvisionManifest: join(brokerProvisionDir, "manifest.json"),
 		backupsDir: join(home, "backups"),

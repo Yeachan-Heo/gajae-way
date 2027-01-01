@@ -2,7 +2,13 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
-import { parseRuntimeConfig, type RuntimeConfig, RuntimeConfigError } from "@gajae-gateway/protocol";
+import {
+	isCliEngine,
+	parseRuntimeConfig,
+	type RuntimeConfig,
+	RuntimeConfigError,
+	type RuntimeEngine,
+} from "@gajae-gateway/protocol";
 import { type GjcInstallRunner, installPinnedGjc } from "./gjc-install";
 import { readPinnedGjcVersion } from "./update";
 
@@ -36,6 +42,17 @@ export type ServiceCommandRunner = (
 	options?: ServiceCommandOptions,
 ) => number | PromiseLike<number>;
 
+async function defaultServiceCommandRunner(
+	command: readonly string[],
+	options?: ServiceCommandOptions,
+): Promise<number> {
+	const child = Bun.spawn([...command], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+	const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+	if (exitCode !== 0 && !options?.allowFailure)
+		throw new Error(`${command.join(" ")} exited with status ${exitCode}${stderr.trim() ? `: ${stderr.trim()}` : ""}`);
+	return exitCode;
+}
+
 export interface InstallServicesOptions {
 	readonly binDir: string;
 	readonly launchAgentsDir?: string;
@@ -52,6 +69,10 @@ export interface InstallServicesOptions {
 	readonly loginPathRunner?: LoginPathRunner;
 	/** Test seam for counting or inspecting the definition writes. */
 	readonly writeFile?: PlistWriter;
+	/** Service manager runner used to retire a broker definition the configured engine does not use. */
+	readonly run?: ServiceCommandRunner;
+	readonly uid?: number;
+	readonly reloadSystemd?: boolean;
 }
 
 interface ServiceSpec {
@@ -278,15 +299,26 @@ function unitPath(path: string): string {
 	return path.replaceAll("%", "%%");
 }
 
-export function renderSystemdUnit(spec: ServiceSpec, binDir: string, home: string, path: string): string {
+export function renderSystemdUnit(
+	spec: ServiceSpec,
+	binDir: string,
+	home: string,
+	path: string,
+	engine: ServiceEngineConfig["engine"] = "gjc",
+	skipBrokerUnit = false,
+): string {
 	const execStart = [join(binDir, spec.binary), ...spec.args].join(" ");
 	const unit = [
 		"[Unit]",
 		`Description=gajaeway ${spec.id}`,
 		...(spec.id === "broker"
-			? [`ConditionPathExists=${unitPath(homeLayout(home).brokerProvisionManifest)}`]
+			? engine === "gjc"
+				? [`ConditionPathExists=${unitPath(homeLayout(home).brokerProvisionManifest)}`]
+				: []
 			: spec.id === "gateway"
-				? [`Wants=${BROKER_UNIT}`, `After=${BROKER_UNIT}`]
+				? skipBrokerUnit
+					? []
+					: [`Wants=${BROKER_UNIT}`, `After=${BROKER_UNIT}`]
 				: spec.dependsOnGateway
 					? [`BindsTo=${GATEWAY_UNIT}`, `After=${GATEWAY_UNIT}`, `PartOf=${GATEWAY_UNIT}`]
 					: []),
@@ -355,6 +387,52 @@ export interface RemoveStaleServicesOptions extends Pick<InstallServicesOptions,
 	readonly run: ServiceCommandRunner;
 }
 
+export interface RetireBrokerServiceOptions
+	extends Pick<InstallServicesOptions, "launchAgentsDir" | "unitDir" | "uid" | "reloadSystemd" | "env"> {
+	readonly platform: ServicePlatform;
+	readonly run: ServiceCommandRunner;
+}
+
+/**
+ * Stops and removes an installed broker definition for an engine that runs no
+ * broker process. Unlike stale-binary cleanup this checks the definition, not
+ * the executable: the broker and gateway share the `gajaeway-gateway` binary.
+ * Returns true when a definition existed and was removed.
+ */
+export async function retireBrokerService(options: RetireBrokerServiceOptions): Promise<boolean> {
+	const env = options.env ?? process.env;
+	const userHome = env.HOME || homedir();
+	const definitionDir =
+		options.platform === "darwin"
+			? (options.launchAgentsDir ?? join(userHome, "Library", "LaunchAgents"))
+			: (options.unitDir ?? systemdUnitDir(env, userHome));
+	const expandedDefinitionDir = expandHome(definitionDir, userHome);
+	const broker = SERVICE_SPECS.find((spec) => spec.id === "broker");
+	if (!broker) throw new Error("broker service specification missing");
+	const brokerPath =
+		options.platform === "darwin"
+			? launchAgentPlistPath(broker, expandedDefinitionDir)
+			: systemdUnitPath(broker, expandedDefinitionDir);
+	if (!(await Bun.file(brokerPath).exists())) return false;
+	const execute = async (command: readonly string[], allowFailure = false): Promise<number> => {
+		const exitCode = await options.run(command, allowFailure ? { allowFailure: true } : undefined);
+		if (exitCode !== 0 && !allowFailure) throw new Error(`${command.join(" ")} exited with status ${exitCode}`);
+		return exitCode;
+	};
+	if (options.platform === "linux") {
+		await execute(["systemctl", "--user", "disable", "--now", systemdUnitName(broker)]);
+		await rm(brokerPath, { force: true });
+		if (options.reloadSystemd ?? true) await execute(["systemctl", "--user", "daemon-reload"]);
+		return true;
+	}
+	const target = `gui/${options.uid ?? process.getuid?.() ?? 0}`;
+	const serviceTarget = `${target}/${broker.label}`;
+	if ((await execute(["launchctl", "print", serviceTarget], true)) === 0)
+		await execute(["launchctl", "bootout", serviceTarget]);
+	await rm(brokerPath, { force: true });
+	return true;
+}
+
 /** Stops and removes service definitions whose executable is no longer installed. */
 export async function removeStaleServices(options: RemoveStaleServicesOptions): Promise<void> {
 	const env = options.env ?? process.env;
@@ -403,22 +481,37 @@ export async function removeStaleServices(options: RemoveStaleServicesOptions): 
  * restarted while the old gateway still holds the admission drain, then the
  * gateway is restarted last.
  */
-export function restartStackCommands(platform: ServicePlatform, uid?: number): readonly (readonly string[])[] {
+export interface RestartStackSelection {
+	readonly skipBrokerUnit?: boolean;
+}
+
+export function restartStackCommands(
+	platform: ServicePlatform,
+	uid?: number,
+	selection: RestartStackSelection = {},
+): readonly (readonly string[])[] {
 	if (platform === "linux")
 		return [
-			["systemctl", "--user", "restart", BROKER_UNIT],
+			...(selection.skipBrokerUnit ? [] : [["systemctl", "--user", "restart", BROKER_UNIT] as const]),
 			["systemctl", "--user", "restart", GATEWAY_UNIT],
 		];
 	if (platform === "darwin") {
 		const target = uid ?? process.getuid?.() ?? 0;
-		return restartOrder(platform).map((spec) => ["launchctl", "kickstart", "-k", `gui/${target}/${spec.label}`]);
+		return restartOrder(platform, selection).map((spec) => [
+			"launchctl",
+			"kickstart",
+			"-k",
+			`gui/${target}/${spec.label}`,
+		]);
 	}
 	throw new Error(`unsupported service platform: ${platform}`);
 }
 
 /** Platform-specific order; launchd keeps the draining gateway alive until dependents restart. */
-export function restartOrder(platform: ServicePlatform): readonly ServiceSpec[] {
-	const core = SERVICE_SPECS.filter((spec) => !spec.dependsOnGateway && spec.id !== "gateway");
+export function restartOrder(platform: ServicePlatform, selection: RestartStackSelection = {}): readonly ServiceSpec[] {
+	const core = SERVICE_SPECS.filter(
+		(spec) => !spec.dependsOnGateway && spec.id !== "gateway" && !(selection.skipBrokerUnit && spec.id === "broker"),
+	);
 	const gateway = SERVICE_SPECS.filter((spec) => spec.id === "gateway");
 	const dependents = SERVICE_SPECS.filter((spec) => spec.dependsOnGateway);
 	return platform === "darwin" ? [...core, ...dependents, ...gateway] : [...core, ...gateway, ...dependents];
@@ -432,6 +525,47 @@ function requirePlatform(platform: string): ServicePlatform {
 export function currentPlatform(): ServicePlatform {
 	if (process.platform === "darwin" || process.platform === "linux") return process.platform;
 	throw new Error(`unsupported service platform: ${process.platform}`);
+}
+
+export interface ServiceEngineConfig {
+	readonly engine: RuntimeEngine;
+	readonly skipBrokerUnit: boolean;
+}
+
+/**
+ * Reads `engine` and broker-unit preference from `<home>/config.json`.
+ * Defaults to `{ engine: "gjc", skipBrokerUnit: false }` when absent.
+ */
+export async function readServiceEngineConfig(home: string): Promise<ServiceEngineConfig> {
+	const configPath = join(home, "config.json");
+	let raw: string;
+	try {
+		raw = await readFile(configPath, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { engine: "gjc", skipBrokerUnit: false };
+		throw error;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return { engine: "gjc", skipBrokerUnit: false };
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		return { engine: "gjc", skipBrokerUnit: false };
+	}
+	const record = parsed as Record<string, unknown>;
+	const engine = isCliEngine(record.engine) ? record.engine : "gjc";
+	const agy =
+		record.agy && typeof record.agy === "object" && !Array.isArray(record.agy)
+			? (record.agy as Record<string, unknown>)
+			: undefined;
+	// Only gjc and an agy server the gateway manages run as a broker process.
+	const skipBrokerUnit =
+		engine === "claude" ||
+		engine === "codex" ||
+		(engine === "agy" && (agy?.attachExternalServer === true || agy?.serverMode === "embedded"));
+	return { engine, skipBrokerUnit };
 }
 
 async function readRuntime(home: string): Promise<RuntimeConfig | undefined> {
@@ -516,6 +650,7 @@ export async function installServices(options: InstallServicesOptions): Promise<
 			? expandHome(options.launchAgentsDir ?? join(userHome, "Library", "LaunchAgents"), userHome)
 			: expandHome(options.unitDir ?? systemdUnitDir(env, userHome), userHome);
 	const runtime = await readRuntime(home);
+	const engineConfig = await readServiceEngineConfig(home);
 	const path = await resolvePath({
 		binDir,
 		home: userHome,
@@ -524,8 +659,20 @@ export async function installServices(options: InstallServicesOptions): Promise<
 		loginPathRunner: options.loginPathRunner,
 	});
 	await mkdir(targetDir, { recursive: true, mode: 0o700 });
+	if (engineConfig.skipBrokerUnit) {
+		await retireBrokerService({
+			platform,
+			...(options.launchAgentsDir === undefined ? {} : { launchAgentsDir: options.launchAgentsDir }),
+			...(options.unitDir === undefined ? {} : { unitDir: options.unitDir }),
+			...(options.uid === undefined ? {} : { uid: options.uid }),
+			...(options.reloadSystemd === undefined ? {} : { reloadSystemd: options.reloadSystemd }),
+			env,
+			run: options.run ?? defaultServiceCommandRunner,
+		});
+	}
 	const specs: ServiceSpec[] = [];
 	for (const spec of SERVICE_SPECS) {
+		if (spec.id === "broker" && engineConfig.skipBrokerUnit) continue;
 		if (!(await Bun.file(join(binDir, spec.binary)).exists())) continue;
 		const adapterConfig = adapterConfigPath(home, spec.id);
 		if (options.configuredAdaptersOnly && adapterConfig !== undefined && !(await Bun.file(adapterConfig).exists()))
@@ -538,7 +685,10 @@ export async function installServices(options: InstallServicesOptions): Promise<
 					path: join(targetDir, `dev.gajaeway.${spec.id}.plist`),
 					contents: renderLaunchAgent(spec, binDir, home, path),
 				}
-			: { path: join(targetDir, systemdUnitName(spec)), contents: renderSystemdUnit(spec, binDir, home, path) },
+			: {
+					path: join(targetDir, systemdUnitName(spec)),
+					contents: renderSystemdUnit(spec, binDir, home, path, engineConfig.engine, engineConfig.skipBrokerUnit),
+				},
 	);
 	const write = options.writeFile;
 	for (const definition of definitions) {

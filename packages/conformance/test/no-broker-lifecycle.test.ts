@@ -5,6 +5,7 @@ import { join, relative } from "node:path";
 const ROOT = join(import.meta.dir, "..", "..", "..");
 const GATEWAY_SRC = join(ROOT, "packages", "gateway", "src");
 const BROKER = "packages/gateway/src/orchestrator/broker.ts";
+const CLI_CLIENT = "packages/gateway/src/orchestrator/cli-client.ts";
 const BROKER_HOST = "packages/gateway/src/broker-host.ts";
 
 function sourceFiles(): string[] {
@@ -79,6 +80,23 @@ describe("single broker lifecycle authority (AC6)", () => {
 
 	test("the scan includes both lifecycle owners", () => {
 		expect(paths).toContain(BROKER);
+		expect(paths).toContain(CLI_CLIENT);
 		expect(paths).toContain(BROKER_HOST);
+	});
+
+	test("only cli-client and broker-host launch a CLI engine executable and only broker-host runs agy server run", () => {
+		const nonCliOwners = files.filter((file) => {
+			const path = relative(ROOT, file);
+			return path !== CLI_CLIENT && path !== BROKER_HOST;
+		});
+		expect(
+			hits(
+				nonCliOwners,
+				/(?:cmd\s*:\s*\[\s*["'](?:agy|claude|codex)["']|Bun\.spawn(?:Sync)?\s*\(\s*\[\s*["'](?:agy|claude|codex)["'])/,
+			),
+		).toEqual([]);
+		const agyServerRunLocations = hits(files, /"server",\s*"run"/).map((hit) => hit.split(":", 1)[0]);
+		expect(agyServerRunLocations.length).toBeGreaterThan(0);
+		expect(agyServerRunLocations.every((path) => path === BROKER_HOST)).toBe(true);
 	});
 });

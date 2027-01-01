@@ -56,21 +56,21 @@ export class LaneJobError extends Error {
  * Wire/storage version of the persisted LaneJobRecord.
  *
  * Version 2 added the optional repository identity; version 3 added the
- * managed repository path. Versions 4 and 5 are dev's meanings: v4 added
- * private hold receipts (#934), and v5 added retained report receipts and
- * dispositions (#945) so v4 writers cannot silently drop them.
+ * managed repository path. Versions 4, 5, and 6 are dev's meanings: v4 added
+ * private hold receipts (#934), v5 added retained report receipts and
+ * dispositions (#945) so v4 writers cannot silently drop them, and v6 added
+ * the explicit unproven execution-end marker on dispositions so v5 writers
+ * cannot silently drop it.
  *
- * #834 originally reused 4 for terminal-worktree reclamation and 5 for lane
- * integration provenance (`integrationRef`/`integrationUrl`), colliding with
- * deployed dev meanings. Version 6 is #834's combined schema: it keeps the
- * dev v4/v5 fields and adds reclamation and integration provenance. Records
- * carrying those #834 fields are written as v6 so dev v4/v5 readers refuse
- * them instead of normalizing and silently dropping the landing-proof state.
- * Dev v4/v5 records remain readable and upgrade to v6 on parse; earlier
- * records remain readable without newer fields.
+ * Version 7 is #834's combined schema: it keeps dev v4/v5/v6 fields and adds
+ * terminal-worktree reclamation and integration provenance (`integrationRef` /
+ * `integrationUrl`). Records carrying those #834 fields are written as v7 so
+ * dev v6 readers refuse them instead of normalizing and silently dropping the
+ * landing-proof state. Dev v4/v5/v6 records remain readable and upgrade to v7
+ * on parse; earlier records remain readable without newer fields.
  */
-export const LANE_JOB_SCHEMA_VERSION = 6 as const;
-const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, 5, LANE_JOB_SCHEMA_VERSION];
+export const LANE_JOB_SCHEMA_VERSION = 7 as const;
+const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, 5, 6, LANE_JOB_SCHEMA_VERSION];
 
 /** Issue #9's exact evidence vocabulary. No synonyms. */
 export type WorkEvidenceClass = "work_committed_report_lost" | "work_in_progress_uncommitted" | "no_work_produced";
@@ -220,6 +220,8 @@ export type LaneJobRecord = {
 		readonly evidence: string;
 		readonly at: string;
 		readonly priorState: "awaiting_operator";
+		/** Present only when a local operator disposed without proof that execution ended. */
+		readonly executionEndUnproven?: true;
 	};
 	readonly schemaVersion: typeof LANE_JOB_SCHEMA_VERSION;
 	/** Stable job identity: `lanejob-<laneSessionKey>`. Outlives every op. */
@@ -473,6 +475,11 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 				throw new LaneJobError(`invalid disposition ${key}`);
 		if (value.priorState !== "awaiting_operator" || value.opRef !== attempts.at(-1)?.opRef || !attempts.at(-1)?.endedAt)
 			throw new LaneJobError("disposition attempt mismatch");
+		if (
+			value.executionEndUnproven !== undefined &&
+			(value.executionEndUnproven !== true || value.actor !== "local-operator")
+		)
+			throw new LaneJobError("invalid disposition executionEndUnproven");
 		disposition = Object.freeze({
 			key: value.key as string,
 			opRef: value.opRef as string,
@@ -481,6 +488,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 			evidence: value.evidence as string,
 			at: assertRequiredTimestamp(value.at, "disposition.at"),
 			priorState: "awaiting_operator",
+			...(value.executionEndUnproven === true ? { executionEndUnproven: true as const } : {}),
 		});
 	}
 	if (record.state === "disposed" && !disposition) throw new LaneJobError("disposed job requires disposition");
@@ -1208,10 +1216,10 @@ export function transitionToAwaitingChecks(input: AwaitingChecksInput): LaneJobR
 	});
 }
 
-/** Counts one re-steer on red checks; the record stays in its checks cycle. */
+/** Counts one re-steer on the checks cycle; the cycle survives into the started attempt. */
 export function recordChecksRetry(record: LaneJobRecord, at: string): LaneJobRecord {
-	if (record.state !== "awaiting_checks" || !record.awaitingChecks) {
-		throw new LaneJobError(`${record.jobId} is not awaiting checks`);
+	if (!record.awaitingChecks) {
+		throw new LaneJobError(`${record.jobId} has no awaiting checks cycle`);
 	}
 	return Object.freeze({
 		...record,

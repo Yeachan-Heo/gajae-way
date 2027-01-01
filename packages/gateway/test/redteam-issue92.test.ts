@@ -917,10 +917,14 @@ test("red-team coverage fuzz: exact-boundary fragments plus steer-failure and br
 	}
 });
 
-test("red-team non-goal probes: no running-turn abort or coexistence control remains, and inbound persistence has only ratified turn metadata", async () => {
-	const source = (await Promise.all((await sourceFiles(SOURCE_ROOT)).map((path) => readFile(path, "utf8")))).join("\n");
-	for (const forbidden of ["turn.abort", "turn.replace", "--resume", "keyed-queue"])
-		expect(source).not.toContain(forbidden);
+test("red-team non-goal probes: no coexistence control remains, and inbound persistence has only ratified turn metadata", async () => {
+	const files = await sourceFiles(SOURCE_ROOT);
+	const read = async (paths: readonly string[]) =>
+		(await Promise.all(paths.map((path) => readFile(path, "utf8")))).join("\n");
+	const source = await read(files);
+	for (const forbidden of ["turn.replace", "keyed-queue"]) expect(source).not.toContain(forbidden);
+	// Claude Code's own resume flag is not the removed gjc argv path.
+	expect(await read(files.filter((path) => !path.endsWith("/claude-engine.ts")))).not.toContain("--resume");
 	for (const field of ["legacyTurn", "persistentTurn", "turnPath", "turnMode", "turnTransport"] as const) {
 		const parsed = parseConfigFile({ schemaVersion: 1, [field]: true });
 		expect(parsed).not.toHaveProperty(field);

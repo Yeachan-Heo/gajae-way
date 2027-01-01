@@ -34,7 +34,7 @@ export class ReactionBudget {
 	readonly #owned = new Map<string, Set<string>>();
 	readonly #limit: number;
 
-	constructor(limit = 2_000) {
+	constructor(limit = 50_000) {
 		this.#limit = limit;
 	}
 
@@ -92,9 +92,11 @@ export class ReactionBudget {
 		if (!owned?.has(emojiKey)) return false;
 		// Remove from owned and applied
 		owned.delete(emojiKey);
+		if (owned.size === 0) this.#owned.delete(messageKey);
 		const applied = this.#messages.get(messageKey);
 		if (applied) {
 			applied.delete(emojiKey);
+			if (applied.size === 0) this.#messages.delete(messageKey);
 		}
 		return true;
 	}

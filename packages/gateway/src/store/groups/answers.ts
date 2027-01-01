@@ -1,16 +1,17 @@
 import { createHash } from "node:crypto";
 import {
 	isChatPlatform,
-	isSilentOutput,
 	type OriginRef,
 	originKey,
 	ProtocolError,
 	type RequesterAnswer,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
+import { visibleReplyText } from "../../delivery/delivery";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 import { editedOriginalId } from "./inbox";
+import type { OutboxGroup } from "./outbox";
 import { resolveLaneReportOrigin } from "./work";
 
 export const ANSWER_CHECK_MS = 15 * 60_000;
@@ -57,8 +58,10 @@ function answerDeliveryOrigin(origin: OriginRef, replyToMessageId?: unknown): Or
 /** Request obligations are independent of attempts, parent inbox consumption, and human acknowledgement. */
 export class AnswersGroup {
 	readonly #db: GroupDb;
-	constructor(core: StoreCore) {
+	readonly #outbox: OutboxGroup | undefined;
+	constructor(core: StoreCore, outbox?: OutboxGroup) {
 		this.#db = core.groupDb("answers");
+		this.#outbox = outbox;
 	}
 
 	get(requestId: string): RequesterAnswer | undefined {
@@ -72,7 +75,7 @@ export class AnswersGroup {
 		return (
 			this.#db
 				.prepare(
-					"SELECT 1 FROM broker_quarantine q WHERE (q.kind = 'inbound' AND q.subject_id = ?) OR (q.kind = 'work' AND EXISTS (SELECT 1 FROM requester_answers a, json_each(a.record_json, '$.work') link WHERE a.request_id = ? AND json_extract(link.value, '$.jobId') = q.subject_id)) LIMIT 1",
+					"SELECT 1 WHERE EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = ?) OR EXISTS (SELECT 1 FROM requester_answers a, json_each(a.record_json, '$.work') link JOIN broker_quarantine q ON q.kind = 'work' AND q.subject_id = json_extract(link.value, '$.jobId') WHERE a.request_id = ?) LIMIT 1",
 				)
 				.get(requestId, requestId) !== null
 		);
@@ -230,13 +233,12 @@ export class AnswersGroup {
 			originKey(validateOriginRef(payload.origin as Parameters<typeof validateOriginRef>[0])) !== delivery.origin_key
 		)
 			throw new ProtocolError("invalid_params", "answer delivery origin evidence is inconsistent");
-		const answerOriginKey = originKey(
-			answerDeliveryOrigin(validateOriginRef(payload.origin as OriginRef), payload.replyToMessageId),
-		);
+		const answerOrigin = answerDeliveryOrigin(validateOriginRef(payload.origin as OriginRef), payload.replyToMessageId);
+		const answerOriginKey = originKey(answerOrigin);
 		if (
 			typeof payload.text !== "string" ||
 			!payload.text.trim() ||
-			isSilentOutput(payload.text) ||
+			visibleReplyText(payload.text, answerOrigin.platform) === undefined ||
 			payload.reaction !== undefined
 		)
 			throw new ProtocolError("invalid_params", "answer delivery must contain a coordinator response");
@@ -245,20 +247,51 @@ export class AnswersGroup {
 			if (!row || this.quarantined(id) || row.originKey !== owner || row.answerOriginKey !== answerOriginKey)
 				throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
 			if (row.deliveryId && row.deliveryId !== deliveryId) {
-				const expired = this.#db
-					.prepare("SELECT 1 FROM deliveries WHERE delivery_id = ? AND state = 'expired'")
-					.get(row.deliveryId);
-				if (expired) throw expiredAnswerError(row.deliveryId);
-				throw new ProtocolError(
-					"invalid_params",
-					"request already has a correlated delivery; reconcile it rather than resend",
-				);
+				const previous = this.#db
+					.prepare("SELECT state, attempts, handed_off FROM deliveries WHERE delivery_id = ?")
+					.get(row.deliveryId) as { state: string; attempts: number; handed_off: number } | null;
+				// markInflight is the handoff fence: a pending row with zero attempts and no
+				// handoff proves no adapter could have posted it. An expired row is terminal and
+				// never replayed automatically; a separately confirmed same-route delivery is
+				// positive evidence that the request was answered, so it can settle the open
+				// obligation while preserving the expired row as evidence. Inflight or ambiguous
+				// rows that have not expired remain blocked.
+				const supersedable =
+					delivery.state === "confirmed" &&
+					previous !== null &&
+					(previous.state === "expired" ||
+						(previous.state === "pending" && previous.attempts === 0 && previous.handed_off === 0));
+				if (!supersedable) {
+					if (previous?.state === "expired") throw expiredAnswerError(row.deliveryId);
+					throw new ProtocolError(
+						"invalid_params",
+						"request already has a correlated delivery; reconcile it rather than resend",
+					);
+				}
+				return { row, supersedes: row.deliveryId };
 			}
-			return row;
+			return { row, supersedes: undefined };
 		});
 		if (delivery.state === "expired") throw expiredAnswerError(deliveryId);
-		for (const row of rows) {
-			const confirmed = delivery.state === "confirmed";
+		const confirmed = delivery.state === "confirmed";
+		const superseded = new Set(rows.flatMap((entry) => (entry.supersedes === undefined ? [] : [entry.supersedes])));
+		const updates = new Map(rows.map(({ row }) => [row.requestId, row]));
+		// One resolution can link a shared delivery to several requests. Re-home every still-open
+		// request before expiring it; expiring with a remaining open link would either strand that
+		// request or leave the superseded payload dispatchable alongside the replacement.
+		for (const oldDeliveryId of superseded) {
+			const remaining = this.#db
+				.prepare("SELECT request_id FROM requester_answers WHERE delivery_id = ? AND state = 'open'")
+				.all(oldDeliveryId) as Array<{ request_id: string }>;
+			for (const { request_id } of remaining) {
+				if (updates.has(request_id)) continue;
+				const row = this.get(request_id);
+				if (!row || this.quarantined(request_id) || row.originKey !== owner || row.answerOriginKey !== answerOriginKey)
+					throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
+				updates.set(request_id, row);
+			}
+		}
+		for (const row of updates.values()) {
 			this.put(tx, {
 				...row,
 				deliveryId,
@@ -267,6 +300,28 @@ export class AnswersGroup {
 				nextCheckAt: at,
 				blocker: confirmed ? null : "delivery_unconfirmed",
 				nextAction: confirmed ? "none" : "reconcile_delivery",
+			});
+		}
+		for (const oldDeliveryId of superseded) this.#outbox?.expireSuperseded(tx, oldDeliveryId);
+	}
+
+	/**
+	 * A replay-suppressed silent delivery never reached an adapter; detach it from
+	 * its open obligation so a corrected `work.answers.resolve --text` can link a
+	 * fresh delivery instead of failing against the expired one.
+	 */
+	releaseSilentDelivery(tx: WriteTx, deliveryId: string): void {
+		const rows = this.#db
+			.prepare("SELECT record_json FROM requester_answers WHERE delivery_id = ? AND state = 'open'")
+			.all(deliveryId) as Array<{ record_json: string }>;
+		for (const row of rows) {
+			const answer = decodeAnswer(row.record_json);
+			this.put(tx, {
+				...answer,
+				deliveryId: null,
+				deliveredAt: null,
+				blocker: "answer_unverified",
+				nextAction: "retrieve_result_or_blocker",
 			});
 		}
 	}

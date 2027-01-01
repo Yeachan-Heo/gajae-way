@@ -34,6 +34,7 @@ export interface InboundMessageRow {
 	readonly body: string;
 	readonly engagement_json: string | null;
 	readonly images_json: string | null;
+	readonly history_json: string | null;
 	readonly state: "pending" | "processing" | "done";
 	readonly received_at: string;
 	readonly turn_role: InboundTurnRole | null;
@@ -43,6 +44,12 @@ export interface InboundMessageRow {
 	readonly bound_session_id: string | null;
 	readonly dispatched_at: string | null;
 	readonly terminal_delivery_id: string | null;
+}
+
+/** Claim fences on one inbound row used to decide whether a cross-origin retry may move it. */
+export interface InboundAdmissionRow extends InboundMessageRow {
+	readonly send_attempted_at: string | null;
+	readonly send_context_json: string | null;
 }
 
 /** The original platform message an edit row (`edit:<id>:<hash>`) carries new text for. */
@@ -73,6 +80,8 @@ export type WatchRegistration =
 	| { readonly kind: "already_watching"; readonly watch: CrossSessionWatchRow };
 
 export type TerminalUnlinkedReason = "silent" | "loopback" | "turn_failed" | "retired" | "no_delivery";
+
+export const SUMMON_MIRROR_CLAIM_KEY = "summon-mirror";
 
 export function terminalDeliveryIds(json: string | null): string[] {
 	if (!json) return [];
@@ -149,7 +158,14 @@ const REPLAYABLE_INBOUND =
 const ESCALATION_NOTICE_KEY_SQL =
 	"'escalation-notice:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref";
 const INBOUND_COLUMNS =
-	"message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, state, received_at, turn_role, turn_epoch, turn_state, turn_op_ref, bound_session_id, dispatched_at, terminal_delivery_id";
+	"message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, history_json, state, received_at, turn_role, turn_epoch, turn_state, turn_op_ref, bound_session_id, dispatched_at, terminal_delivery_id";
+/**
+ * A Discord thread's starter message is the root row whose message id equals the
+ * thread id. It must run before replies in that thread even when a reconciled
+ * parent-channel row has a later `received_at` than a child already queued.
+ */
+const DISCORD_THREAD_STARTER_FIRST =
+	"CASE WHEN json_extract(origin_ref_json, '$.platform') = 'discord' AND json_extract(origin_ref_json, '$.kind') = 'thread' AND json_extract(origin_ref_json, '$.conversationId') = message_id THEN 0 ELSE 1 END";
 
 /** Persistence for inbound queueing, turn lifecycle, conversation context, and recall. */
 export class InboxGroup {
@@ -196,6 +212,82 @@ export class InboxGroup {
 					"SELECT 1 FROM inbound_messages WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'done'",
 				)
 				.get(messageId, originKey) !== null
+		);
+	}
+
+	/** One inbound row by global message id, including the claim fences a retry must respect. */
+	admissionMessage(messageId: string): InboundAdmissionRow | undefined {
+		const row = this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS}, send_attempted_at, send_context_json FROM inbound_messages WHERE message_id = ?`,
+			)
+			.get(messageId) as InboundAdmissionRow | null;
+		return row ?? undefined;
+	}
+
+	/**
+	 * Moves a pending, never-bound platform row and its conversation-context entry
+	 * from the parent-channel origin that first accepted it to the thread-root
+	 * origin a retry resolved to. Every claim fence is in the WHERE clause so a row
+	 * that started dispatching is never moved underneath its actor; the caller
+	 * retries those rows instead of reconciling them.
+	 */
+	reconcilePendingThreadRoot(
+		tx: WriteTx,
+		input: {
+			readonly messageId: string;
+			readonly fromOriginKey: string;
+			readonly toOriginKey: string;
+			readonly toOriginRefJson: string;
+			readonly body: string;
+			readonly engagementJson: string | null;
+			readonly imagesJson: string | null;
+			readonly historyJson: string | null;
+		},
+	): boolean {
+		const changed = this.#db
+			.prepare(
+				`UPDATE inbound_messages
+				 SET origin_key = ?, origin_ref_json = ?, body = ?, engagement_json = ?, images_json = ?, history_json = COALESCE(?, history_json)
+				 WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'pending'
+				   AND turn_role IS NULL AND turn_epoch IS NULL AND turn_state IS NULL AND turn_op_ref IS NULL
+				   AND bound_session_id IS NULL AND dispatched_at IS NULL AND send_attempted_at IS NULL
+				   AND send_context_json IS NULL AND terminal_delivery_id IS NULL`,
+			)
+			.run(
+				tx,
+				input.toOriginKey,
+				input.toOriginRefJson,
+				input.body,
+				input.engagementJson,
+				input.imagesJson,
+				input.historyJson,
+				input.messageId,
+				input.fromOriginKey,
+			).changes;
+		if (changed !== 1) return false;
+		this.#db
+			.prepare("UPDATE conversation_context SET origin_key = ?, body = ? WHERE message_id = ? AND origin_key = ?")
+			.run(tx, input.toOriginKey, input.body, input.messageId, input.fromOriginKey);
+		return true;
+	}
+
+	/**
+	 * Preserves a joined-thread history snapshot supplied by a retrying root whose
+	 * terminal row already ran under the parent-channel origin. The root is not
+	 * redisplayed; the first turn in the joined thread reads it as reference context.
+	 */
+	retainTerminalThreadRootHistory(
+		tx: WriteTx,
+		input: { readonly messageId: string; readonly originKey: string; readonly historyJson: string },
+	): boolean {
+		return (
+			this.#db
+				.prepare(
+					`UPDATE inbound_messages SET history_json = ?
+					 WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'done'`,
+				)
+				.run(tx, input.historyJson, input.messageId, input.originKey).changes === 1
 		);
 	}
 
@@ -298,6 +390,7 @@ export class InboxGroup {
 			readonly body: string;
 			readonly engagementJson?: string | null;
 			readonly imagesJson?: string | null;
+			readonly historyJson?: string | null;
 			readonly receivedAt?: string;
 			readonly source?: "platform" | "lane_report";
 		},
@@ -320,10 +413,23 @@ export class InboxGroup {
 		}
 		if (source === "lane_report" && imagesJson !== null)
 			throw new Error("lane report inbound rows cannot carry images");
+		let historyJson = row.historyJson ?? null;
+		if (historyJson !== null) {
+			let history: unknown;
+			try {
+				history = JSON.parse(historyJson);
+			} catch {
+				throw new Error("inbound historyJson must be valid JSON");
+			}
+			if (!Array.isArray(history)) throw new Error("inbound historyJson must contain a JSON array");
+			if (history.length === 0) historyJson = null;
+		}
+		if (source === "lane_report" && historyJson !== null)
+			throw new Error("lane report inbound rows cannot carry a history snapshot");
 		return (
 			this.#db
 				.prepare(
-					"INSERT INTO inbound_messages (message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, state, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(message_id) DO NOTHING",
+					"INSERT INTO inbound_messages (message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, history_json, state, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(message_id) DO NOTHING",
 				)
 				.run(
 					tx,
@@ -334,6 +440,7 @@ export class InboxGroup {
 					row.body,
 					row.engagementJson ?? null,
 					imagesJson,
+					historyJson,
 					receivedAt,
 				).changes > 0
 		);
@@ -470,7 +577,7 @@ export class InboxGroup {
 	pendingOldest(originKey: string): InboundMessageRow | undefined {
 		const row = this.#db
 			.prepare(
-				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid LIMIT 1`,
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY ${DISCORD_THREAD_STARTER_FIRST}, received_at, rowid LIMIT 1`,
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
@@ -484,7 +591,7 @@ export class InboxGroup {
 	pendingOldestSteerable(originKey: string): InboundMessageRow | undefined {
 		const row = this.#db
 			.prepare(
-				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} AND NOT (source = 'lane_report' AND message_id LIKE 'agent-run/%') ORDER BY received_at, rowid LIMIT 1`,
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} AND NOT (source = 'lane_report' AND message_id LIKE 'agent-run/%') ORDER BY ${DISCORD_THREAD_STARTER_FIRST}, received_at, rowid LIMIT 1`,
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
@@ -504,7 +611,7 @@ export class InboxGroup {
 		return this.#db
 			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages
 			WHERE state = 'pending' AND turn_role = 'trigger' AND turn_state IN ('bound', 'accepted')
-			AND turn_epoch IS NOT NULL AND turn_op_ref IS NOT NULL AND received_at <= ?
+			AND turn_epoch IS NOT NULL AND +turn_op_ref IS NOT NULL AND received_at <= ?
 			AND ${REPLAYABLE_INBOUND}
 			ORDER BY (received_at, message_id) <= (json_extract(?, '$[0]'), json_extract(?, '$[1]')),
 				received_at, message_id LIMIT 100`)
@@ -750,6 +857,36 @@ export class InboxGroup {
 		return deliveryId;
 	}
 
+	/**
+	 * Link the automatic summon-mirror delivery to the source trigger's terminal
+	 * claim under an auxiliary key (ignored by terminalDeliveryIds) so outbox
+	 * pruning keeps the confirmed mirror receipt while the trigger is still
+	 * recoverable. Sealed terminal-plan validation accepts this auxiliary key
+	 * alongside the numeric terminal part slots.
+	 */
+	linkSummonMirror(tx: WriteTx, opRef: string, deliveryId: string): void {
+		this.#assertNotQuarantinedByOpRef(opRef);
+		const row = this.#db
+			.prepare("SELECT terminal_delivery_id FROM inbound_messages WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+			.get(opRef) as { terminal_delivery_id: string | null } | null;
+		if (!row) throw new Error(`turn ${opRef} has no trigger`);
+		let claims: Record<string, string> = {};
+		if (row.terminal_delivery_id) {
+			try {
+				const parsed: unknown = JSON.parse(row.terminal_delivery_id);
+				if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed))
+					claims = parsed as Record<string, string>;
+			} catch {
+				claims = {};
+			}
+		}
+		if (claims[SUMMON_MIRROR_CLAIM_KEY] === deliveryId) return;
+		claims[SUMMON_MIRROR_CLAIM_KEY] = deliveryId;
+		this.#db
+			.prepare("UPDATE inbound_messages SET terminal_delivery_id = ? WHERE turn_op_ref = ? AND turn_role = 'trigger'")
+			.run(tx, JSON.stringify(claims), opRef);
+	}
+
 	markUnlinked(tx: WriteTx, opRef: string, reason: TerminalUnlinkedReason): void {
 		this.#db
 			.prepare(
@@ -892,7 +1029,7 @@ export class InboxGroup {
 	steersHeldAfterTerminal(originKey: string): readonly InboundMessageRow[] {
 		return this.#db
 			.prepare(
-				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND turn_role = 'steer' AND state = 'pending' AND turn_state = 'bound' AND ${REPLAYABLE_INBOUND} AND turn_op_ref IN (SELECT turn_op_ref FROM inbound_messages WHERE turn_role = 'trigger' AND turn_state = 'done') ORDER BY received_at, rowid`,
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND turn_role = 'steer' AND state = 'pending' AND turn_state = 'bound' AND ${REPLAYABLE_INBOUND} AND EXISTS (SELECT 1 FROM inbound_messages t WHERE t.turn_op_ref = inbound_messages.turn_op_ref AND t.turn_role = 'trigger' AND t.turn_state = 'done') ORDER BY received_at, rowid`,
 			)
 			.all(originKey) as InboundMessageRow[];
 	}
@@ -1119,6 +1256,14 @@ export class InboxGroup {
 			.map((row) => (row as { origin_key: string }).origin_key);
 	}
 
+	pendingRows(): InboundMessageRow[] {
+		return this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid`,
+			)
+			.all() as InboundMessageRow[];
+	}
+
 	hasQuarantinedNonterminalTurn(originKey: string): boolean {
 		return (
 			this.#db
@@ -1256,19 +1401,36 @@ export class InboxGroup {
 		);
 	}
 
-	/** Pending lane-report rows whose trigger or steer has not been sent and is not quarantined. */
-	pendingUnsubmittedLaneReportIds(): readonly string[] {
+	/** Pending lane-report rows with their persisted bodies for legacy replay revalidation. */
+	pendingUnsubmittedLaneReports(): readonly {
+		readonly messageId: string;
+		readonly body: string;
+		readonly receivedAt: string;
+	}[] {
 		return (
 			this.#db
 				.prepare(
-					`SELECT i.message_id FROM inbound_messages i
+					`SELECT i.message_id, i.body, i.received_at FROM inbound_messages i
 					WHERE i.source = 'lane_report' AND i.state = 'pending'
 						AND (i.turn_state IS NULL OR (i.turn_state = 'bound' AND i.send_attempted_at IS NULL))
 						AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
 					ORDER BY i.rowid`,
 				)
-				.all() as Array<{ message_id: string }>
-		).map((row) => row.message_id);
+				.all() as Array<{ message_id: string; body: string; received_at: string }>
+		).map((row) => ({ messageId: row.message_id, body: row.body, receivedAt: row.received_at }));
+	}
+
+	/** Refresh a pending lane-report trigger body after legacy silence reclassification. */
+	updatePendingLaneReportBody(tx: WriteTx, messageId: string, body: string): boolean {
+		if (Buffer.byteLength(body, "utf8") > 2048) return false;
+		if (this.cancelableLaneReportIds([messageId]).length === 0) return false;
+		return (
+			this.#db
+				.prepare(
+					"UPDATE inbound_messages SET body = ? WHERE message_id = ? AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))",
+				)
+				.run(tx, body, messageId).changes === 1
+		);
 	}
 
 	/**
@@ -1278,13 +1440,12 @@ export class InboxGroup {
 	cancelableLaneReportIds(messageIds: readonly string[]): readonly string[] {
 		const ids = [...new Set(messageIds)];
 		if (ids.length === 0) return [];
-		const placeholders = ids.map(() => "?").join(", ");
 		return (
 			this.#db
 				.prepare(
-					`SELECT message_id FROM inbound_messages WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
+					"SELECT message_id FROM inbound_messages WHERE message_id IN (SELECT value FROM json_each(?)) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))",
 				)
-				.all(...ids) as Array<{ message_id: string }>
+				.all(JSON.stringify(ids)) as Array<{ message_id: string }>
 		).map((row) => row.message_id);
 	}
 
@@ -1298,12 +1459,11 @@ export class InboxGroup {
 	cancelPendingLaneReports(tx: WriteTx, messageIds: readonly string[]): number {
 		const ids = [...new Set(messageIds)];
 		if (ids.length === 0) return 0;
-		const placeholders = ids.map(() => "?").join(", ");
 		return this.#db
 			.prepare(
-				`UPDATE inbound_messages SET state = 'done', turn_state = CASE WHEN turn_state = 'bound' THEN 'done' ELSE turn_state END WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
+				"UPDATE inbound_messages SET state = 'done', turn_state = CASE WHEN turn_state = 'bound' THEN 'done' ELSE turn_state END WHERE message_id IN (SELECT value FROM json_each(?)) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))",
 			)
-			.run(tx, ...ids).changes;
+			.run(tx, JSON.stringify(ids)).changes;
 	}
 
 	/** Retains history/dedupe and a no-delivery receipt without inventing a dispatched turn. */
@@ -1685,9 +1845,13 @@ export class InboxGroup {
 					.get(originKey) as { row_id: number } | null
 			)?.row_id ?? 0;
 		const carriedIds = this.#unansweredTailRowIds(originKey, floorAt, failedOps);
-		const keep = carriedIds.length > 0 ? ` AND rowid NOT IN (${carriedIds.map(() => "?").join(",")})` : "";
-		const expireWhere = `origin_key = ? AND consumed_at IS NULL AND (received_at < ? OR rowid <= ?)${keep}`;
-		const expireParams = [originKey, floorAt, maxRowId, ...carriedIds];
+		const carriedJson = carriedIds.length > 0 ? JSON.stringify(carriedIds) : null;
+		const expireWhere =
+			carriedJson !== null
+				? "origin_key = ? AND consumed_at IS NULL AND (received_at < ? OR rowid <= ?) AND rowid NOT IN (SELECT value FROM json_each(?))"
+				: "origin_key = ? AND consumed_at IS NULL AND (received_at < ? OR rowid <= ?)";
+		const expireParams: (string | number)[] =
+			carriedJson !== null ? [originKey, floorAt, maxRowId, carriedJson] : [originKey, floorAt, maxRowId];
 		const expired = this.#contextAggregate(tx, expireWhere, expireParams);
 		if (expired.count > 0)
 			this.#db
@@ -1698,10 +1862,8 @@ export class InboxGroup {
 		let stateFloorRowId = maxRowId;
 		if (oldestCarried !== undefined) {
 			this.#db
-				.prepare(
-					`UPDATE conversation_context SET consumed_at = NULL WHERE rowid IN (${carriedIds.map(() => "?").join(",")})`,
-				)
-				.run(tx, ...carriedIds);
+				.prepare("UPDATE conversation_context SET consumed_at = NULL WHERE rowid IN (SELECT value FROM json_each(?))")
+				.run(tx, carriedJson);
 			stateFloorAt =
 				(
 					this.#db.prepare("SELECT received_at FROM conversation_context WHERE rowid = ?").get(oldestCarried) as {
@@ -1775,10 +1937,61 @@ export class InboxGroup {
 	}
 
 	contextDiagnosticsByOrigin(): Map<string, ConversationContextDiagnostics> {
+		const unreadByOrigin = new Map<string, number>();
+		const unreadRows = this.#db
+			.prepare(
+				"SELECT origin_key, COUNT(*) AS n FROM conversation_context WHERE consumed_at IS NULL GROUP BY origin_key",
+			)
+			.all() as Array<{ origin_key: string; n: number }>;
+		for (const row of unreadRows) unreadByOrigin.set(row.origin_key, row.n);
+		const stateByOrigin = new Map<
+			string,
+			{ expired: number; truncated: number; oldest: string | null; newest: string | null; floor: string | null }
+		>();
+		const stateRows = this.#db
+			.prepare(
+				"SELECT origin_key, expired_count AS expired, truncated_count AS truncated, omitted_oldest_at AS oldest, omitted_newest_at AS newest, floor_at AS floor FROM conversation_context_state",
+			)
+			.all() as Array<{
+			origin_key: string;
+			expired: number;
+			truncated: number;
+			oldest: string | null;
+			newest: string | null;
+			floor: string | null;
+		}>;
+		for (const row of stateRows) stateByOrigin.set(row.origin_key, row);
 		const origins = this.#db
 			.prepare("SELECT origin_key FROM conversation_context UNION SELECT origin_key FROM conversation_context_state")
 			.all() as Array<{ origin_key: string }>;
-		return new Map(origins.map((row) => [row.origin_key, this.contextDiagnostics(row.origin_key)]));
+		const result = new Map<string, ConversationContextDiagnostics>();
+		for (const { origin_key } of origins) {
+			const state = stateByOrigin.get(origin_key);
+			result.set(origin_key, {
+				unread: unreadByOrigin.get(origin_key) ?? 0,
+				expired: state?.expired ?? 0,
+				truncated: state?.truncated ?? 0,
+				omittedOldestAt: state?.oldest ?? null,
+				omittedNewestAt: state?.newest ?? null,
+				floorAt: state?.floor ?? null,
+			});
+		}
+		return result;
+	}
+
+	/**
+	 * Remove a suppressed cross-post's context projection and any aliases that point
+	 * at it, so later prompt context selection and history cannot admit it.
+	 */
+	suppressPostContext(tx: WriteTx, originKey: string, deliveryId: string): number {
+		const messageId = `post/${deliveryId}`;
+		const removed = this.#db
+			.prepare("DELETE FROM conversation_context WHERE origin_key = ? AND message_id = ?")
+			.run(tx, originKey, messageId).changes;
+		this.#db
+			.prepare("DELETE FROM message_id_aliases WHERE origin_key = ? AND alias_target = ?")
+			.run(tx, originKey, messageId);
+		return removed;
 	}
 
 	contextConsume(tx: WriteTx, messageIds: readonly string[]): void {
@@ -1851,7 +2064,7 @@ export class InboxGroup {
 		return (
 			this.#db
 				.prepare(
-					"SELECT 1 FROM inbound_messages i JOIN broker_quarantine q ON q.kind = 'inbound' AND q.subject_id = i.message_id WHERE i.turn_op_ref = ? LIMIT 1",
+					"SELECT 1 FROM inbound_messages i WHERE i.turn_op_ref = ? AND EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id) LIMIT 1",
 				)
 				.get(opRef) !== null
 		);
@@ -1860,9 +2073,9 @@ export class InboxGroup {
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
 		const deleted = this.#db
 			.prepare(
-				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.request_id = inbound_messages.message_id AND a.state = 'open') AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
+				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.request_id = inbound_messages.message_id AND a.state = 'open') AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
 			)
-			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.batch) as {
+			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.historyCutoff, cutoffs.batch) as {
 			message_id: string;
 			origin_key: string;
 			source: string;
@@ -1907,7 +2120,31 @@ export class InboxGroup {
 			.run(tx, originKey, originKey);
 	}
 
-	recallRows(): Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }> {
+	recallRows(options?: {
+		readonly excludeOriginKey?: string;
+		readonly limit?: number;
+	}): Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }> {
+		const exclude = options?.excludeOriginKey;
+		const limit = options?.limit;
+		if (exclude !== undefined && limit !== undefined) {
+			return this.#db
+				.prepare(
+					"SELECT origin_key, origin_ref_json, text, at FROM recall_snippets WHERE origin_key <> ? ORDER BY id DESC LIMIT ?",
+				)
+				.all(exclude, limit) as Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }>;
+		}
+		if (limit !== undefined) {
+			return this.#db
+				.prepare("SELECT origin_key, origin_ref_json, text, at FROM recall_snippets ORDER BY id DESC LIMIT ?")
+				.all(limit) as Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }>;
+		}
+		if (exclude !== undefined) {
+			return this.#db
+				.prepare(
+					"SELECT origin_key, origin_ref_json, text, at FROM recall_snippets WHERE origin_key <> ? ORDER BY id DESC",
+				)
+				.all(exclude) as Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }>;
+		}
 		return this.#db
 			.prepare("SELECT origin_key, origin_ref_json, text, at FROM recall_snippets ORDER BY id DESC")
 			.all() as Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }>;
@@ -1977,9 +2214,9 @@ export class InboxGroup {
 		if (carryOps.length === 0) return [];
 		return this.#db
 			.prepare(
-				`SELECT c.rowid AS row_id FROM conversation_context c WHERE c.origin_key = ? AND c.received_at >= ? AND c.received_at < ? AND c.message_id IN (SELECT message_id FROM inbound_messages WHERE origin_key = ? AND turn_op_ref IN (${carryOps.map(() => "?").join(",")})) ORDER BY c.rowid`,
+				"SELECT c.rowid AS row_id FROM conversation_context c WHERE c.origin_key = ? AND c.received_at >= ? AND c.received_at < ? AND c.message_id IN (SELECT message_id FROM inbound_messages WHERE origin_key = ? AND turn_op_ref IN (SELECT value FROM json_each(?))) ORDER BY c.rowid",
 			)
-			.all(originKey, relevanceCutoff, floorAt, originKey, ...carryOps)
+			.all(originKey, relevanceCutoff, floorAt, originKey, JSON.stringify(carryOps))
 			.map((value) => (value as { row_id: number }).row_id);
 	}
 
@@ -2086,7 +2323,9 @@ export class InboxGroup {
 					)
 					AND NOT EXISTS (
 						SELECT 1 FROM deliveries d
-						WHERE d.origin_key = a.origin_key AND 'post/' || d.delivery_id = a.alias_target
+						WHERE a.alias_target LIKE 'post/%'
+							AND d.delivery_id = substr(a.alias_target, 6)
+							AND d.origin_key = a.origin_key
 					)
 					LIMIT ?
 				)`,

@@ -6,7 +6,9 @@ import {
 	type OriginRef,
 	originKey,
 	parseOriginKey,
+	splitBreakParts,
 	validateOriginRef,
+	WORK_REASON_CODES,
 } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
@@ -17,9 +19,11 @@ import {
 	retainedReportReason,
 } from "@gajae-gateway/subsession";
 import { buildDeliveryPayload } from "../../delivery/delivery";
+import { reclassifyLegacyWorkReportText, utf8Prefix } from "../../work-output";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { OpenWorkRows, OpenWorkScope } from "../open-work";
+import { activeQuarantineSql } from "../quarantine-provenance";
 import type { WriteTx } from "../tx";
 import { JOURNAL_PROJECTIONS, JournalGroup, type JournalRows, staleJournalKeys } from "./journal";
 
@@ -120,6 +124,21 @@ export interface WorkAttemptTerminalEvidence {
 	readonly status?: PromptStatusBody;
 }
 
+/**
+ * Durable held-wait abort intent and acknowledgement. The expected turn and
+ * hold generation bind the operator abort so a resume cannot be stopped by an
+ * in-flight request; the outcome reconciles `held_wait_exceeded` (or the
+ * fail-closed `terminal_uncertain` hold) across gateway crashes.
+ */
+export interface WorkAttemptHeldWaitAbort {
+	readonly expectedTurnId: string;
+	readonly holdGeneration: number;
+	readonly abortSeq: number;
+	readonly attemptedAt: string;
+	readonly outcome?: "acknowledged" | "owned_uncertain" | "stale";
+	readonly acknowledgedAt?: string;
+}
+
 /** Classified SDK tokens only: never persist provider messages or diagnostics. */
 export const WORK_OUTCOME_TOKENS = {
 	kind: ["stopped", "success", "failure", "failed", "cancelled", "completed"],
@@ -210,6 +229,7 @@ export interface WorkAttemptRuntime {
 	readonly sendEvidence: { readonly source: "receipt" | "status"; readonly observedAt: string } | null;
 	/** Turn-end proof from lifecycle or live idle reconciliation; a missing receipt alone is not proof. */
 	readonly turnEndObservedAt?: string;
+	readonly heldWaitAbort?: WorkAttemptHeldWaitAbort;
 	readonly terminal: WorkAttemptTerminalEvidence | null;
 	readonly output: WorkAttemptOutput;
 	readonly parent: WorkParent | null;
@@ -224,7 +244,10 @@ export interface WorkAttemptRuntime {
 }
 
 export type WorkAttemptPatch = Partial<
-	Pick<WorkAttemptRuntime, "sendPhase" | "sendEvidence" | "turnEndObservedAt" | "terminal" | "output" | "successor">
+	Pick<
+		WorkAttemptRuntime,
+		"sendPhase" | "sendEvidence" | "turnEndObservedAt" | "heldWaitAbort" | "terminal" | "output" | "successor"
+	>
 >;
 export interface WorkAttemptSettlement extends WorkAttemptPatch {
 	readonly decision: WorkAttemptRequestedDecision;
@@ -363,28 +386,6 @@ export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 	return runtime.sendPhase === "accepted" || runtime.output.proof !== null || runtime.output.knownSilence !== null;
 }
 
-const WORK_REASON_CODES = new Set([
-	"end_turn",
-	"prompt_deadline_exceeded",
-	"provider_transport",
-	"cancelled",
-	"max_tokens",
-	"max_turn_requests",
-	"refusal",
-	"stopped_incomplete",
-	"sdk_failed",
-	"send_rejected",
-	"send_undelivered",
-	"terminal_missing_receipt",
-	"terminal_uncertain",
-	"session_dead",
-	"session_disowned",
-	"host_lost",
-	"recovery_indeterminate",
-	"output_unavailable",
-	"operator_abandoned",
-]);
-
 export function workAssert(condition: unknown, assertion = "work attempt payload validation"): asserts condition {
 	if (!condition) throw new WorkAttemptStateError(undefined, assertion);
 }
@@ -511,6 +512,16 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	}
 	workAssert(value.sendPhase !== "accepted" || value.sendEvidence !== null);
 	workAssert(value.turnEndObservedAt === undefined || workTime(value.turnEndObservedAt));
+	if (value.heldWaitAbort !== undefined) {
+		const abort = value.heldWaitAbort;
+		workAssert(abort && typeof abort === "object" && !Array.isArray(abort));
+		workAssert(typeof abort.expectedTurnId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(abort.expectedTurnId));
+		workAssert(Number.isSafeInteger(abort.holdGeneration) && abort.holdGeneration >= 0);
+		workAssert(Number.isSafeInteger(abort.abortSeq) && abort.abortSeq >= 0);
+		workAssert(workTime(abort.attemptedAt));
+		workAssert(abort.outcome === undefined || ["acknowledged", "owned_uncertain", "stale"].includes(abort.outcome));
+		workAssert(abort.outcome === "acknowledged" ? workTime(abort.acknowledgedAt) : abort.acknowledgedAt === undefined);
+	}
 	if (value.terminal !== null) {
 		const terminal = value.terminal;
 		workAssert(["broker", "local"].includes(terminal.kind) && workTime(terminal.observedAt));
@@ -613,6 +624,35 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		if (value.decision === "recovery_indeterminate") workAssert(output.knownSilence === null);
 	}
 	workAssert(Buffer.byteLength(JSON.stringify(value), "utf8") <= 16384);
+}
+
+/** Current per-part policy reclassifies a stale whole-text silent reply as available, dropping any clipped tail. */
+function reclassifiedVisibleOutput(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {
+	if (
+		current.output.disposition !== "silent" ||
+		current.output.knownSilence === null ||
+		next.output.knownSilence !== null
+	)
+		return false;
+	if (
+		current.output.excerpt === null ||
+		current.output.proof === null ||
+		next.output.proof === null ||
+		next.output.disposition !== "available" ||
+		next.output.excerpt === null ||
+		JSON.stringify(current.output.proof) !== JSON.stringify(next.output.proof)
+	)
+		return false;
+	const clipped = Buffer.byteLength(current.output.excerpt, "utf8") < current.output.proof.byteLength;
+	const rawParts = splitBreakParts(current.output.excerpt);
+	const trailingDelimiter = rawParts.length > 1 && (rawParts[rawParts.length - 1] ?? "").trim().length === 0;
+	const parts = rawParts.map((part) => part.trim()).filter((part) => part.length > 0);
+	const visibleParts = parts.filter(
+		(part, index) => (!clipped || index < parts.length - 1 || trailingDelimiter) && !isSilentOutput(part),
+	);
+	if (visibleParts.length === 0) return false;
+	const expectedExcerpt = clipped ? utf8Prefix(visibleParts.join("\n[BREAK]\n")) : current.output.excerpt;
+	return next.output.excerpt === expectedExcerpt;
 }
 
 function lateReceiptReconciled(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {
@@ -772,7 +812,7 @@ export class WorkGroup {
 	}
 
 	#assertNotQuarantined(jobId: string): void {
-		if (this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?").get(jobId))
+		if (this.#db.prepare(`SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "?")}`).get(jobId))
 			throw new BrokerAuthorityError("quarantined");
 	}
 
@@ -807,6 +847,135 @@ export class WorkGroup {
 		}
 	}
 
+	/** Distinguish an absent runtime from a corrupt record so replay can fail closed. */
+	workAttemptLookup(opRef: string): WorkAttemptRuntime | null | undefined {
+		try {
+			return this.workAttemptGet(opRef);
+		} catch {
+			return null;
+		}
+	}
+
+	#settledLookup(lookup: WorkAttemptRuntime | null | undefined): WorkAttemptRuntime | null {
+		if (!lookup || lookup.settledAt === null) return null;
+		return lookup;
+	}
+
+	#attemptAtOrBefore(runtimes: readonly WorkAttemptRuntime[], at?: string): WorkAttemptRuntime | undefined {
+		if (at === undefined) return runtimes.at(-1);
+		for (let index = runtimes.length - 1; index >= 0; index--) {
+			const runtime = runtimes[index];
+			if (runtime && runtime.settledAt !== null && runtime.settledAt <= at) return runtime;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Resolve a persisted report id to its settled attempt for legacy replay
+	 * reclassification. Undefined means absent, null means corrupt/inconsistent,
+	 * and a runtime means settled source output. Synthetic checks/completion/hold
+	 * reports map to the latest attempt settled at or before the report timestamp.
+	 */
+	workAttemptForReportId(reportId: string, jobId?: string, at?: string): WorkAttemptRuntime | null | undefined {
+		let corrupt = false;
+		let fallback: WorkAttemptRuntime | undefined;
+		if (jobId !== undefined) {
+			const json = this.laneJobJson(jobId);
+			if (json !== undefined) {
+				try {
+					const record = parseLaneJobRecord(json);
+					const settled: WorkAttemptRuntime[] = [];
+					for (const attempt of record.attempts) {
+						const lookup = this.workAttemptLookup(attempt.opRef);
+						const matched = workAttemptReportId(this.instanceId, jobId, attempt.opRef) === reportId;
+						if (matched) {
+							// A pending runtime is still the right source: its null proof keeps
+							// revalidation conservative for hidden silent prose.
+							return lookup ?? null;
+						}
+						if (!lookup) corrupt = true;
+						else if (lookup.settledAt !== null) settled.push(lookup);
+					}
+					if (corrupt) return null;
+					fallback = this.#attemptAtOrBefore(settled, at);
+				} catch {
+					corrupt = true;
+				}
+			}
+		}
+		const row = this.#db
+			.prepare(
+				"SELECT op_ref FROM work_attempt_runtime WHERE json_valid(record_json) AND json_extract(record_json, '$.reportId') = ? LIMIT 1",
+			)
+			.get(reportId) as { op_ref: string } | null;
+		if (row) return this.#settledLookup(this.workAttemptLookup(row.op_ref));
+		if (fallback) return fallback;
+		return corrupt ? null : undefined;
+	}
+
+	/**
+	 * Source attempt runtime for a lane report row. Undefined means the source job
+	 * exists but has no settled attempt yet, while null means the source records are
+	 * missing or corrupt and the report must fail closed.
+	 */
+	laneReportSourceRuntime(row: LaneReportRow): WorkAttemptRuntime | null | undefined {
+		const direct = this.workAttemptLookup(row.child_op_ref);
+		if (direct === null) return null;
+		if (direct) return direct;
+		// Synthetic checks/completion/hold report refs map to the latest attempt
+		// settled at or before the report row, not a later successor attempt.
+		const json = this.laneJobJson(laneJobDatabaseId(row.child_name));
+		if (json === undefined) return null;
+		try {
+			const settled: WorkAttemptRuntime[] = [];
+			for (const attempt of parseLaneJobRecord(json).attempts) {
+				const lookup = this.workAttemptLookup(attempt.opRef);
+				if (!lookup) return null;
+				if (lookup.settledAt !== null && lookup.settledAt <= row.created_at) settled.push(lookup);
+			}
+			return settled.at(-1);
+		} catch {
+			return null;
+		}
+	}
+
+	/** Resolve a work fallback delivery id to the settled attempt that produced it. */
+	workAttemptByDeliveryId(
+		deliveryId: string,
+		opRef: string,
+		reportText?: string,
+		at?: string,
+	): WorkAttemptRuntime | null | undefined {
+		const row = this.#db
+			.prepare("SELECT op_ref FROM work_attempt_runtime WHERE op_ref = ? AND delivery_id = ? LIMIT 1")
+			.get(opRef, deliveryId) as { op_ref: string } | null;
+		if (row) return this.#settledLookup(this.workAttemptLookup(row.op_ref));
+		if (reportText === undefined) return undefined;
+		const header = /^\[lane ([^\]\n]+)\] /.exec(reportText);
+		if (!header) return undefined;
+		const jobId = laneJobDatabaseId(header[1]!);
+		// Prove the delivery id is a deterministic work-fallback identity before
+		// treating the lane header as evidence; ordinary messages may start with
+		// `[lane <name>] ` too and must stay with the generic classifier.
+		if (workAttemptDeliveryId(this.instanceId, jobId, opRef) !== deliveryId) return undefined;
+		const json = this.laneJobJson(jobId);
+		if (json === undefined) return null;
+		try {
+			const record = parseLaneJobRecord(json);
+			const settled: WorkAttemptRuntime[] = [];
+			let corrupt = false;
+			for (const attempt of record.attempts) {
+				const lookup = this.workAttemptLookup(attempt.opRef);
+				if (!lookup) corrupt = true;
+				else if (lookup.settledAt !== null) settled.push(lookup);
+			}
+			if (corrupt) return null;
+			return this.#attemptAtOrBefore(settled, at) ?? null;
+		} catch {
+			return null;
+		}
+	}
+
 	/** Keyset pagination keeps recovery reads bounded; invalid rows can be quarantined by the caller. */
 	workAttemptOpen(
 		limit = 100,
@@ -816,7 +985,7 @@ export class WorkGroup {
 		workAssert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 1000);
 		const rows = this.#db
 			.prepare(
-				"SELECT op_ref, job_id FROM work_attempt_runtime WHERE settled_at IS NULL AND op_ref > ? AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id) ORDER BY op_ref LIMIT ?",
+				`SELECT op_ref, job_id FROM work_attempt_runtime WHERE settled_at IS NULL AND op_ref > ? AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "work_attempt_runtime.job_id")}) ORDER BY op_ref LIMIT ?`,
 			)
 			.all(afterOpRef, limit) as Array<{ op_ref: string; job_id: string }>;
 
@@ -834,10 +1003,10 @@ export class WorkGroup {
 		return attempts;
 	}
 
-	workAttemptOpenByLane(laneKey: string): WorkAttemptRuntime | undefined {
+	workAttemptOpenByLane(laneKey: string, includeQuarantined = false): WorkAttemptRuntime | undefined {
 		const row = this.#db
 			.prepare(
-				"SELECT op_ref FROM work_attempt_runtime WHERE lane_key = ? AND settled_at IS NULL AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id)",
+				`SELECT op_ref FROM work_attempt_runtime WHERE lane_key = ? AND settled_at IS NULL${includeQuarantined ? "" : ` AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "work_attempt_runtime.job_id")})`}`,
 			)
 			.get(laneKey) as { op_ref: string } | null;
 
@@ -986,6 +1155,7 @@ export class WorkGroup {
 			"sendPhase",
 			"sendEvidence",
 			"turnEndObservedAt",
+			"heldWaitAbort",
 			"terminal",
 			"output",
 			"successor",
@@ -1230,7 +1400,7 @@ export class WorkGroup {
 
 	laneParentAvailable(name: string): boolean {
 		const jobId = laneJobDatabaseId(name);
-		if (this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?").get(jobId))
+		if (this.#db.prepare(`SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "?")}`).get(jobId))
 			return false;
 		const json = this.laneJobJsonByLaneKey(`work-${name}`);
 		if (json === undefined) return false;
@@ -1257,6 +1427,19 @@ export class WorkGroup {
 		}
 	}
 
+	#revalidatedLaneReportBody(row: LaneReportRow): string | undefined {
+		const runtime = this.laneReportSourceRuntime(row);
+		if (runtime === null) return undefined;
+		if (runtime === undefined)
+			return reclassifyLegacyWorkReportText(row.body, { disposition: "pending", excerpt: null, proof: null });
+		return reclassifyLegacyWorkReportText(
+			row.body,
+			runtime.output,
+			runtime.reportId === row.report_id,
+			runtime.terminal?.reasonCode,
+		);
+	}
+
 	#settleWakeReport(
 		tx: WriteTx,
 		runtime: WorkAttemptRuntime,
@@ -1278,6 +1461,7 @@ export class WorkGroup {
 		let clearClaim = false;
 		let childFallback: ChatMessagePayload | undefined;
 		let requeuedParent: string | undefined;
+		let body = row.body;
 		if (this.laneReportChildDisposed(row.child_name)) {
 			// A disposed source must never fall back to a public root or requeue.
 			state = "undeliverable";
@@ -1290,21 +1474,27 @@ export class WorkGroup {
 			clearClaim = true;
 			requeuedParent = row.parent_name;
 		} else if (row.root_json !== null) {
-			state = "fallback";
 			const root = laneReportRoot(row);
 			workAssert(root !== null);
-			const deliveryId = workAttemptDeliveryId(this.instanceId, laneJobDatabaseId(row.child_name), row.child_op_ref);
-			childFallback = buildDeliveryPayload(row.child_op_ref, root.origin, row.body, deliveryId);
-			workAssert(childFallback !== undefined);
+			const revalidated = this.#revalidatedLaneReportBody(row);
+			if (revalidated === undefined || Buffer.byteLength(revalidated, "utf8") > 2048) {
+				state = "undeliverable";
+			} else {
+				body = revalidated;
+				const deliveryId = workAttemptDeliveryId(this.instanceId, laneJobDatabaseId(row.child_name), row.child_op_ref);
+				childFallback = buildDeliveryPayload(row.child_op_ref, root.origin, body, deliveryId);
+				state = childFallback === undefined ? "undeliverable" : "fallback";
+			}
 		} else {
 			state = "undeliverable";
 		}
 		const changed = this.#db
 			.prepare(
-				"UPDATE lane_reports SET state = ?, claim_kind = ?, claim_ref = ?, claim_target_op_ref = ?, hold_reason = ?, consumed_op_ref = NULL, updated_at = ? WHERE report_id = ? AND state = ? AND claim_kind = 'wake' AND claim_ref = ? AND claim_seq = ?",
+				"UPDATE lane_reports SET body = ?, state = ?, claim_kind = ?, claim_ref = ?, claim_target_op_ref = ?, hold_reason = ?, consumed_op_ref = NULL, updated_at = ? WHERE report_id = ? AND state = ? AND claim_kind = 'wake' AND claim_ref = ? AND claim_seq = ?",
 			)
 			.run(
 				tx,
+				body,
 				state,
 				clearClaim ? null : row.claim_kind,
 				clearClaim ? null : row.claim_ref,
@@ -1342,7 +1532,15 @@ export class WorkGroup {
 	}
 
 	#workPatched(current: WorkAttemptRuntime, patch: WorkAttemptPatch): WorkAttemptRuntime {
-		const allowed = new Set(["sendPhase", "sendEvidence", "turnEndObservedAt", "terminal", "output", "successor"]);
+		const allowed = new Set([
+			"sendPhase",
+			"sendEvidence",
+			"turnEndObservedAt",
+			"heldWaitAbort",
+			"terminal",
+			"output",
+			"successor",
+		]);
 		workAssert(Object.keys(patch).every((key) => allowed.has(key)));
 		const next = { ...current, ...patch, version: current.version + 1 };
 		validateWorkRuntime(next, this.instanceId);
@@ -1356,7 +1554,13 @@ export class WorkGroup {
 		);
 		workAssert(current.sendPhase !== "accepted" || next.sendPhase === "accepted");
 		workAssert(current.sendPhase === "prepared" || next.sendPhase !== "prepared");
-		workAssert(current.turnEndObservedAt === undefined || next.turnEndObservedAt === current.turnEndObservedAt);
+		// New execution invalidates an earlier end observation; rewriting a
+		// recorded timestamp to a different timestamp is still refused.
+		workAssert(
+			current.turnEndObservedAt === undefined ||
+				next.turnEndObservedAt === undefined ||
+				next.turnEndObservedAt === current.turnEndObservedAt,
+		);
 		workAssert(
 			current.terminal === null ||
 				JSON.stringify(current.terminal) === JSON.stringify(next.terminal) ||
@@ -1364,7 +1568,8 @@ export class WorkGroup {
 		);
 		workAssert(
 			current.output.knownSilence === null ||
-				JSON.stringify(current.output.knownSilence) === JSON.stringify(next.output.knownSilence),
+				JSON.stringify(current.output.knownSilence) === JSON.stringify(next.output.knownSilence) ||
+				reclassifiedVisibleOutput(current, next),
 		);
 		workAssert(next.output.reads >= current.output.reads && next.output.reads <= current.output.reads + 1);
 		workAssert(next.output.reads === current.output.reads || next.terminal !== null);
@@ -1547,6 +1752,26 @@ export class WorkGroup {
 		}>;
 	}
 
+	/**
+	 * Lanes a recovery pass may have to act on: an open attempt, an interrupted
+	 * completion re-steer, or a hold that never got an attempt. Settled lanes are
+	 * kept forever, so a pass must not load and validate every one of them.
+	 */
+	laneJobRecoveryKeys(): string[] {
+		return (
+			this.#db
+				.prepare(
+					`SELECT lane_key FROM lane_jobs WHERE json_valid(record_json)
+					 AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "lane_jobs.job_id")})
+					 AND (json_extract(record_json, '$.completionCheck.pendingResteer') IS NOT NULL
+						OR (state = 'awaiting_operator' AND json_array_length(record_json, '$.attempts') = 0)
+						OR EXISTS (SELECT 1 FROM json_each(record_json, '$.attempts') attempt WHERE json_type(record_json, attempt.fullkey || '.endedAt') IS NULL))
+					 ORDER BY updated_at DESC, job_id DESC`,
+				)
+				.all() as Array<{ lane_key: string }>
+		).map((row) => row.lane_key);
+	}
+
 	laneJobRows(includeQuarantined = false): Array<{
 		job_id: string;
 		lane_key: string;
@@ -1557,7 +1782,7 @@ export class WorkGroup {
 	}> {
 		return this.#db
 			.prepare(
-				`SELECT job_id, lane_key, state, branch, worktree_path, updated_at FROM lane_jobs WHERE ${includeQuarantined ? "1=1" : "NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = lane_jobs.job_id)"} ORDER BY updated_at DESC, job_id DESC`,
+				`SELECT job_id, lane_key, state, branch, worktree_path, updated_at FROM lane_jobs WHERE ${includeQuarantined ? "1=1" : `NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "lane_jobs.job_id")})`} ORDER BY updated_at DESC, job_id DESC`,
 			)
 			.all() as Array<{
 			job_id: string;
@@ -1573,12 +1798,12 @@ export class WorkGroup {
 		const quarantine = (table: string, id: string): string => {
 			if (scope === "all") return "1 = 1";
 			const exists = scope === "quarantined" ? "EXISTS" : "NOT EXISTS";
-			return `${exists} (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = ${table}.${id})`;
+			return `${exists} (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", `${table}.${id}`)})`;
 		};
 		const reportQuarantine =
 			scope === "all"
 				? "1 = 1"
-				: `${scope === "quarantined" ? "EXISTS" : "NOT EXISTS"} (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'lanejob-' || lower(hex(lane_reports.child_name)))`;
+				: `${scope === "quarantined" ? "EXISTS" : "NOT EXISTS"} (SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "'lanejob-' || lower(hex(lane_reports.child_name))")})`;
 		const read = <T>(sql: string): T[] => {
 			try {
 				return this.#db.prepare(sql).all() as T[];
@@ -1589,13 +1814,13 @@ export class WorkGroup {
 		};
 		return {
 			laneJobs: read<OpenWorkRows["laneJobs"][number]>(
-				`SELECT job_id, lane_key, branch, worktree_path, state, record_json, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = lane_jobs.job_id) AS cutover_id FROM lane_jobs WHERE ${quarantine("lane_jobs", "job_id")} ORDER BY job_id`,
+				`SELECT job_id, lane_key, branch, worktree_path, state, record_json, (SELECT q.cutover_id FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "lane_jobs.job_id")}) AS cutover_id FROM lane_jobs WHERE ${quarantine("lane_jobs", "job_id")} ORDER BY job_id`,
 			),
 			attempts: read<OpenWorkRows["attempts"][number]>(
-				`SELECT op_ref, job_id, lane_key, session_id, version, settled_at, delivery_id, record_json, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = work_attempt_runtime.job_id) AS cutover_id FROM work_attempt_runtime WHERE ${quarantine("work_attempt_runtime", "job_id")} ORDER BY op_ref`,
+				`SELECT op_ref, job_id, lane_key, session_id, version, settled_at, delivery_id, record_json, (SELECT q.cutover_id FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "work_attempt_runtime.job_id")}) AS cutover_id FROM work_attempt_runtime WHERE ${quarantine("work_attempt_runtime", "job_id")} ORDER BY op_ref`,
 			),
 			laneReports: read<OpenWorkRows["laneReports"][number]>(
-				`SELECT report_id, parent_name, child_name, state, body, (SELECT q.cutover_id FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'lanejob-' || lower(hex(lane_reports.child_name)) LIMIT 1) AS cutover_id FROM lane_reports WHERE state IN ('pending','claimed') AND ${reportQuarantine} ORDER BY report_id`,
+				`SELECT report_id, parent_name, child_name, state, body, (SELECT q.cutover_id FROM broker_quarantine q WHERE ${activeQuarantineSql("work", "'lanejob-' || lower(hex(lane_reports.child_name))")} LIMIT 1) AS cutover_id FROM lane_reports WHERE state IN ('pending','claimed') AND ${reportQuarantine} ORDER BY report_id`,
 			),
 		};
 	}
@@ -1616,7 +1841,8 @@ export class WorkGroup {
 			.prepare(
 				`DELETE FROM lane_reports WHERE rowid IN (
 					SELECT r.rowid FROM lane_reports r
-					WHERE r.updated_at < ?
+					WHERE r.state IN ('consumed','fallback','undeliverable')
+					AND r.updated_at < ?
 					AND (
 						r.state IN ('consumed','fallback')
 						OR (
@@ -1792,11 +2018,12 @@ export class WorkGroup {
 	cancelableLaneReportIds(reportIds: readonly string[]): readonly string[] {
 		const ids = [...new Set(reportIds)];
 		if (ids.length === 0) return [];
-		const placeholders = ids.map(() => "?").join(", ");
 		return (
 			this.#db
-				.prepare(`SELECT report_id FROM lane_reports WHERE report_id IN (${placeholders}) AND state = 'pending'`)
-				.all(...ids) as Array<{ report_id: string }>
+				.prepare(
+					"SELECT report_id FROM lane_reports WHERE report_id IN (SELECT value FROM json_each(?)) AND state = 'pending'",
+				)
+				.all(JSON.stringify(ids)) as Array<{ report_id: string }>
 		).map((row) => row.report_id);
 	}
 
@@ -1944,6 +2171,18 @@ export class WorkGroup {
 			)
 			.run(tx, new Date().toISOString(), reportId, current.claim_seq).changes;
 		return changed === 1;
+	}
+
+	/** Update a pending report body after legacy replay reclassification of the raw output. */
+	laneReportRevalidateBody(tx: WriteTx, reportId: string, body: string): LaneReportRow | undefined {
+		if (Buffer.byteLength(body, "utf8") > 2048) return undefined;
+		const current = this.#laneReportGetInside(reportId);
+		if (!current || ["consumed", "fallback", "undeliverable"].includes(current.state)) return undefined;
+		if (current.body === body) return current;
+		const changed = this.#db
+			.prepare("UPDATE lane_reports SET body = ?, updated_at = ? WHERE report_id = ? AND state = ? AND claim_seq = ?")
+			.run(tx, body, new Date().toISOString(), reportId, current.state, current.claim_seq).changes;
+		return changed === 1 ? this.#laneReportGetInside(reportId) : undefined;
 	}
 
 	laneReportUndeliverable(tx: WriteTx, reportId: string): boolean {

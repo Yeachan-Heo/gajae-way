@@ -50,7 +50,10 @@ export class CorpusWriter {
 		this.#root = root;
 	}
 	async stageFiles(...paths: string[]): Promise<void> {
-		for (const path of paths) await memoryGit(this.#root, ["add", path]);
+		const CHUNK_SIZE = 100;
+		for (let i = 0; i < paths.length; i += CHUNK_SIZE) {
+			await memoryGit(this.#root, ["add", "--", ...paths.slice(i, i + CHUNK_SIZE)]);
+		}
 	}
 	async commit(
 		message: string,
@@ -668,12 +671,26 @@ async function regenerateMapFiles(root: string, registry?: AxisRegistry): Promis
 	};
 
 	const fit = (compact: boolean): string => {
-		const allowances = indexed.map(({ entries }) => entries.length);
-		let map = render(allowances, compact);
+		const maxAllowances = indexed.map(({ entries }) => entries.length);
+		let map = render(maxAllowances, compact);
 		if (Buffer.byteLength(map, "utf8") <= NAVIGATION_SOURCE_MAX_BYTES) return map;
-		// Shrink the highest per-axis allowance first. Once caps converge, ties are
-		// reduced round-robin, so pressure cannot make one registered axis disappear
-		// while later axes retain their full allowance.
+		const maxCap = maxAllowances.reduce((max, allowance) => Math.max(max, allowance), 0);
+		// Binary search the uniform ceiling `cap` (matching the exact highest-first
+		// shrink order) before stepping down the final tie-breaking round-robin row.
+		let lo = 0;
+		let hi = maxCap;
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >>> 1;
+			const candidate = maxAllowances.map((a) => Math.min(a, mid));
+			if (Buffer.byteLength(render(candidate, compact), "utf8") <= NAVIGATION_SOURCE_MAX_BYTES) lo = mid;
+			else hi = mid - 1;
+		}
+		// Start one tier above `lo` and finish with the exact round-robin tie-break
+		// so output stays byte-for-byte identical to decrementing the highest entries.
+		const startTier = Math.min(maxCap, lo + 1);
+		const allowances = maxAllowances.map((a) => Math.min(a, startTier));
+		map = render(allowances, compact);
+		if (Buffer.byteLength(map, "utf8") <= NAVIGATION_SOURCE_MAX_BYTES) return map;
 		outer: while (Buffer.byteLength(map, "utf8") > NAVIGATION_SOURCE_MAX_BYTES) {
 			let reduced = false;
 			const highest = allowances.reduce((max, allowance) => Math.max(max, allowance), 0);
@@ -734,6 +751,8 @@ export const CAPTURE_TEXT_MAX_CHARS = 16_000;
  * never split, and a cut always says how much it left out.
  */
 function capturedText(text: string): string {
+	// UTF-16 code units >= Unicode code points, so short strings never need Array.from().
+	if (text.length <= CAPTURE_TEXT_MAX_CHARS) return text;
 	const points = Array.from(text);
 	if (points.length <= CAPTURE_TEXT_MAX_CHARS) return text;
 	return `${points.slice(0, CAPTURE_TEXT_MAX_CHARS).join("")} [cut: ${points.length - CAPTURE_TEXT_MAX_CHARS} more characters]`;
@@ -785,6 +804,7 @@ export async function appendDaily(
 	replyText: string,
 	intentId?: string,
 	capturedAt?: string | Date,
+	options?: { readonly skipMapRegen?: boolean },
 ): Promise<string> {
 	const timestamp = captureTimestamp(capturedAt);
 	const date = timestamp.slice(0, 10);
@@ -793,10 +813,29 @@ export async function appendDaily(
 	// turn would lose its capture to ENOENT.
 	const registry = await loadRegistry(root);
 	const path = join(root, await captureRoot(root, registry), `${date}.md`);
+	const rel = relative(root, path).replaceAll("\\", "/");
 	const fields = captureEntryFields(originRefJson, userText, replyText, intentId);
 	const intentMarker = fields.intentId ? `- intent-id: ${fields.intentId}\n` : "";
 	const entry = `\n## ${timestamp}\n\n- origin: ${fields.origin}\n${intentMarker}- user: ${fields.user}\n- reply: ${fields.reply}\n`;
+	let existed = false;
+	try {
+		await stat(path);
+		existed = true;
+	} catch {
+		existed = false;
+	}
 	await appendFile(path, entry, { encoding: "utf8" });
-	await regenerateMap(root, registry);
-	return relative(root, path).replaceAll("\\", "/");
+	if (!options?.skipMapRegen) {
+		let needsRegen = !existed;
+		if (!needsRegen) {
+			try {
+				const map = await readFile(join(root, "MEMORY.md"), "utf8");
+				needsRegen = !mapMatchesIndexPolicy(map, registry) || !map.includes(`(${rel})`);
+			} catch {
+				needsRegen = true;
+			}
+		}
+		if (needsRegen) await regenerateMap(root, registry);
+	}
+	return rel;
 }

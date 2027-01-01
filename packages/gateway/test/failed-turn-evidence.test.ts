@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type FailedTurnEvidenceInput, readFailedTurnEvidence } from "../src/orchestrator/failed-turn-evidence";
+import {
+	type FailedTurnEvidenceInput,
+	locateSavedTranscript,
+	readFailedTurnEvidence,
+} from "../src/orchestrator/failed-turn-evidence";
 
 type Row = Record<string, unknown>;
 let directory: string;
@@ -399,5 +403,19 @@ test("generic error codes require exact measured context envelope on first line"
 			failure("user", { transportFailure: { providerCode: "error", anthropicErrorType: "error" }, errorMessage }),
 		]);
 		expect(await evidence()).toBeUndefined();
+	}
+});
+
+test("a second transcript for the same session withdraws the path returned earlier", async () => {
+	const agentDir = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-transcript-unique-")));
+	try {
+		const scope = join(agentDir, "sessions", "scope");
+		await mkdir(scope, { recursive: true });
+		await writeFile(join(scope, "1_session-u.jsonl"), "{}\n");
+		expect(await locateSavedTranscript(agentDir, "session-u")).toBe(join(scope, "1_session-u.jsonl"));
+		await writeFile(join(scope, "2_session-u.jsonl"), "{}\n");
+		expect(await locateSavedTranscript(agentDir, "session-u")).toBeUndefined();
+	} finally {
+		await rm(agentDir, { recursive: true, force: true });
 	}
 });

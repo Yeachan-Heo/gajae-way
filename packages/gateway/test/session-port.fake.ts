@@ -13,6 +13,8 @@ import type { FailedTurnEvidence } from "../src/orchestrator/failed-turn-evidenc
 import type { SessionContainmentStatus } from "../src/orchestrator/session-cgroup";
 import type {
 	RunningHostJob,
+	SessionAbortInput,
+	SessionAbortOutcome,
 	SessionActivity,
 	SessionBindInput,
 	SessionBinding,
@@ -29,7 +31,7 @@ import type {
 	WorkerOutputInput,
 	WorkerOutputResult,
 } from "../src/orchestrator/session-port";
-import { BrokerSessionPort, isSilentReply, parseWorkerOutputResponse } from "../src/orchestrator/session-port";
+import { BrokerSessionPort, isDeliverableReply, parseWorkerOutputResponse } from "../src/orchestrator/session-port";
 import {
 	RelayClosedError,
 	type RelayRequestOptions,
@@ -152,9 +154,16 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly resumes: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
 	readonly inspections: Array<{ sessionId: string; repo: string }> = [];
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
+	readonly clearedModels: Array<{ sessionId: string; repo: string }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
 	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
 	readonly principalChecks: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
+	/** Live progress fingerprint returned to startup stalled-evidence revalidation. */
+	busyProgressSample?: (input: {
+		sessionId: string;
+		repo: string;
+		opRef?: string;
+	}) => string | undefined | Promise<string | undefined>;
 	/** Injects a principal readiness failure for the next check. */
 	principalCheckFailure?: (input: {
 		sessionId: string;
@@ -175,9 +184,14 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly #tailFrames = new Map<string, TailFrame[]>();
 	/** Relay that submitted each op (undefined: a throwaway send relay, so nobody observes the content). */
 	readonly #owner = new Map<string, ScriptedTailHandle | undefined>();
+	readonly #abortOutcomes = new Map<string, SessionAbortOutcome>();
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
 	readonly onSteer?: (input: SessionSteerInput, port: ScriptedSessionPort) => void | Promise<void>;
+	readonly onAbort?: (
+		input: SessionAbortInput,
+		port: ScriptedSessionPort,
+	) => boolean | SessionAbortOutcome | void | Promise<boolean | SessionAbortOutcome | void>;
 	readonly #onBind:
 		| ((
 				input: SessionBindInput,
@@ -189,6 +203,10 @@ export class ScriptedSessionPort implements SessionPort {
 		options: {
 			onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
 			onSteer?: (input: SessionSteerInput, port: ScriptedSessionPort) => void | Promise<void>;
+			onAbort?: (
+				input: SessionAbortInput,
+				port: ScriptedSessionPort,
+			) => boolean | SessionAbortOutcome | void | Promise<boolean | SessionAbortOutcome | void>;
 			onBind?: (
 				input: SessionBindInput,
 			) => string | { readonly sessionId: string } | Promise<string | { readonly sessionId: string }>;
@@ -197,6 +215,7 @@ export class ScriptedSessionPort implements SessionPort {
 	) {
 		this.onSend = options.onSend;
 		this.onSteer = options.onSteer;
+		this.onAbort = options.onAbort;
 		this.#onBind = options.onBind;
 		this.#sessionIdForBind = options.sessionIdForBind;
 	}
@@ -394,12 +413,14 @@ export class ScriptedSessionPort implements SessionPort {
 		return matches[matches.length - 1];
 	}
 
-	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<void> {
+	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<boolean> {
 		const receipt = this.#exitReceipts.find(
 			(candidate) => candidate.sessionId === input.sessionId && candidate.receiptId === input.receiptId,
 		);
-		if (receipt && !this.acknowledgedExitReceipts.includes(receipt.receiptId))
+		if (!receipt) return false;
+		if (!this.acknowledgedExitReceipts.includes(receipt.receiptId))
 			this.acknowledgedExitReceipts.push(receipt.receiptId);
+		return true;
 	}
 
 	/** The host process identity `session inspect` reports; a revived host gets a new one. */
@@ -507,6 +528,38 @@ export class ScriptedSessionPort implements SessionPort {
 		return { sessionId: input.sessionId, operationRef: input.opRef, ...correlation } as SendReceipt;
 	}
 
+	readonly aborts: SessionAbortInput[] = [];
+
+	/**
+	 * Aborts the in-flight turn and owned work like gjc's owned terminal abort.
+	 * Outcomes are recorded and replayed by idempotency key, like gjc's durable
+	 * abort records. `onAbort` can return false to model a definitive no-effect
+	 * reply while the turn keeps running; void acknowledges the callback's own
+	 * scripted turn change.
+	 */
+	async abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome> {
+		this.aborts.push(input);
+		const key = `${input.sessionId}\u0000${input.opRef}\u0000${input.abortSeq}`;
+		const recorded = this.#abortOutcomes.get(key);
+		if (recorded) return { ...recorded };
+		let outcome: SessionAbortOutcome;
+		if (this.onAbort) {
+			const scripted = await this.onAbort(input, this);
+			if (scripted === false) outcome = { aborted: false };
+			else if (scripted === true || scripted === undefined) outcome = { aborted: true, ownedWork: "stopped" };
+			else outcome = scripted;
+		} else {
+			const opRef = this.#inFlightOpRef(input.sessionId);
+			if (!opRef) outcome = { aborted: false };
+			else {
+				this.fail(opRef, "cancelled", { code: "cancelled" });
+				outcome = { aborted: true, ownedWork: "stopped" };
+			}
+		}
+		this.#abortOutcomes.set(key, { ...outcome });
+		return { ...outcome };
+	}
+
 	/** Like gjc, an accepted steer is echoed on the running turn's tail as a user row. */
 	async steer(input: SessionSteerInput): Promise<void> {
 		input.beforeWrite?.();
@@ -530,6 +583,19 @@ export class ScriptedSessionPort implements SessionPort {
 	}): Promise<{ readonly changed: boolean }> {
 		if (relay) this.relayedRequests.push("setModel");
 		this.models.push(input);
+		return { changed: true };
+	}
+
+	async clearModel({
+		relay,
+		...input
+	}: {
+		sessionId: string;
+		repo: string;
+		relay?: TailHandle;
+	}): Promise<{ readonly changed: boolean }> {
+		if (relay) this.relayedRequests.push("clearModel");
+		this.clearedModels.push(input);
 		return { changed: true };
 	}
 
@@ -607,6 +673,10 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.failedTransportCauseMap.get(input.sessionId);
 	}
 
+	async busyProgress(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined> {
+		return await this.busyProgressSample?.(input);
+	}
+
 	async status(input: { sessionId: string; repo: string; opRef: string; relay?: unknown }): Promise<StatusReport> {
 		const relayUsed = input.relay !== undefined;
 		this.statusReads.push({ sessionId: input.sessionId, repo: input.repo, opRef: input.opRef, relayUsed });
@@ -633,6 +703,7 @@ export class ScriptedSessionPort implements SessionPort {
 						? {
 								status: "failed",
 								...startedAt,
+								clientRef: input.opRef,
 								commandId: operation.commandId,
 								turnId: operation.turnId,
 								terminalAt: operation.terminalAt,
@@ -710,6 +781,7 @@ export class ScriptedSessionPort implements SessionPort {
 		notAfterMs?: number;
 		preferSpoken?: boolean;
 		strictLowerBound?: boolean;
+		deliverable?: (text: string) => boolean;
 	}) {
 		const rows = this.#assistantRows.get(input.sessionId);
 		if (rows) {
@@ -718,8 +790,9 @@ export class ScriptedSessionPort implements SessionPort {
 					(input.strictLowerBound ? row.at >= input.notBeforeMs : row.at + 2_000 >= input.notBeforeMs) &&
 					(input.notAfterMs === undefined || row.at <= input.notAfterMs),
 			);
+			const deliverable = input.deliverable ?? isDeliverableReply;
 			const chosen =
-				(input.preferSpoken ? eligible.filter((row) => !isSilentReply(row.text)).at(-1) : undefined) ?? eligible.at(-1);
+				(input.preferSpoken ? eligible.filter((row) => deliverable(row.text)).at(-1) : undefined) ?? eligible.at(-1);
 			return chosen ? { text: chosen.text, pages: 1, complete: true, stopReason: chosen.stopReason } : undefined;
 		}
 		const operation = [...this.#operations.values()]
@@ -886,6 +959,17 @@ export class ScriptedSessionPort implements SessionPort {
 			payload: { outcome: { reason: "end_turn" } },
 			steerEcho: false,
 			idle: true,
+		});
+	}
+
+	/** gjc's awaited-jobs hold boundary notice, streamed to the turn's owner relay. */
+	emitNotice(sessionId: string, source: "awaited-jobs-wait" | "awaited-jobs-resume", opRef?: string): void {
+		this.#emit(sessionId, opRef ?? this.#inFlightOpRef(sessionId), {
+			kind: "notice",
+			rawKind: "notice",
+			payload: { source },
+			steerEcho: false,
+			idle: false,
 		});
 	}
 
@@ -1245,6 +1329,7 @@ export class ScriptedTailHandle implements TailHandle {
 	#flush: Promise<void> = Promise.resolve();
 	#opRef: string | undefined;
 	#correlation: TurnCorrelation = {};
+	#authoritativeCorrelation = false;
 	readonly #previousCommandIds = new Set<string>();
 	readonly #previousTurnIds = new Set<string>();
 	#running = false;
@@ -1291,10 +1376,12 @@ export class ScriptedTailHandle implements TailHandle {
 		}
 		this.#opRef = opRef;
 		this.#correlation = { ...correlation };
+		this.#authoritativeCorrelation = correlation.commandId !== undefined || correlation.turnId !== undefined;
 	}
 
 	correlate(opRef: string, correlation: TurnCorrelation): void {
 		if (this.#opRef !== opRef) return;
+		if (correlation.commandId !== undefined || correlation.turnId !== undefined) this.#authoritativeCorrelation = true;
 		this.#correlation = { ...this.#correlation, ...correlation };
 	}
 
@@ -1333,6 +1420,7 @@ export class ScriptedTailHandle implements TailHandle {
 				)
 			)
 				return;
+			if (!this.#authoritativeCorrelation) frame = { ...frame, correlationProvisional: true };
 		} else if (!frame.idle) return;
 		if (!frame.idle) this.#input.onTurnActivity?.();
 		this.#flush = this.#flush.then(async () => {

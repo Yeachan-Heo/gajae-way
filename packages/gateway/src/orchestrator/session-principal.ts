@@ -18,12 +18,17 @@ export interface SessionPrincipal {
 	readonly sessionId: string;
 }
 
+const principalKeyCache = new WeakMap<Store, string>();
+
 function sessionPrincipalKey(store: Store): string {
+	const cached = principalKeyCache.get(store);
+	if (cached) return cached;
 	let key = store.core.metaGet(SESSION_PRINCIPAL_KEY);
 	if (!key) {
 		key = randomBytes(32).toString("hex");
 		store.core.metaSet(SESSION_PRINCIPAL_KEY, key);
 	}
+	principalKeyCache.set(store, key);
 	return key;
 }
 
@@ -57,7 +62,13 @@ export function verifySessionPrincipalToken(store: Store, token: unknown): Sessi
 	const payloadPart = parts[1];
 	const macPart = parts[2];
 	if (!payloadPart || !macPart) return undefined;
-	const secret = store.core.metaGet(SESSION_PRINCIPAL_KEY);
+	let secret: string | undefined;
+	try {
+		secret = principalKeyCache.get(store) ?? store.core.metaGet(SESSION_PRINCIPAL_KEY);
+		if (secret) principalKeyCache.set(store, secret);
+	} catch {
+		return undefined;
+	}
 	if (!secret) return undefined;
 	const expected = createHmac("sha256", secret).update(payloadPart).digest();
 	let provided: Buffer;
@@ -84,7 +95,12 @@ export function verifySessionPrincipalToken(store: Store, token: unknown): Sessi
 		e < 0
 	)
 		return undefined;
-	const binding = store.bindings.getSessionRecord(o);
+	let binding: { readonly sessionId: string; readonly epoch: number } | undefined;
+	try {
+		binding = store.bindings.getSessionRecord(o);
+	} catch {
+		return undefined;
+	}
 	if (!binding?.sessionId || binding.epoch !== e) return undefined;
 	return { originKey: o, epoch: e, sessionId: binding.sessionId };
 }

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +28,7 @@ import {
 	SessionCreateHeldError,
 	SessionReadinessTimeoutError,
 	SessionRequestTimeoutError,
+	spokenParts,
 	WORK_LANE_SCOPE_ENV,
 } from "../src/orchestrator/session-port";
 import {
@@ -52,6 +53,12 @@ import {
 
 let home = "";
 let database: Store | undefined;
+
+test("spokenParts keeps [REPLY:] examples inside fenced code", () => {
+	const reply = ["Example:", "```text", "[REPLY:123]", "```", "visible answer"].join("\n");
+	expect(spokenParts(reply)).toEqual([reply]);
+	expect(spokenParts("[REPLY:123] visible answer")).toEqual(["visible answer"]);
+});
 
 test("opt-in fake ownership records only successful binds and refuses unknown saved sessions", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-fake-ownership-"));
@@ -452,6 +459,99 @@ for (const scenario of [
 		});
 	});
 }
+
+test("repeated ambiguous session.create failures retain the pending intent and legacy fence", async () => {
+	const originKey = "discord/dm/retired-reconciliation-repeated-failure";
+	const scope = JSON.stringify([originKey, 0]);
+	const operationRef = "gw-retired-reconciliation-failing";
+	const creates: string[] = [];
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		const rawCli: CliRunner = async (args) => {
+			if (args.includes("session.create")) {
+				const key = args[args.indexOf("--idempotency-key") + 1] ?? "";
+				creates.push(key);
+				if (key === operationRef)
+					return {
+						exitCode: 0,
+						stdout: JSON.stringify({
+							ok: false,
+							error: {
+								code: "operation_failed",
+								message: "The requested operation failed.",
+								outcomeCertainty: "unknown",
+								retryability: "unknown",
+								references: [],
+							},
+							diagnostics: [{ code: "lifecycle_legacy_history_ambiguous" }],
+						}),
+						stderr: "",
+					};
+				return createSuccess("fresh-reconciliation-session");
+			}
+			if (args.includes("inspect"))
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({
+						ok: true,
+						result: { session: { live: true, deleted: false, locator: { cwd: repo } } },
+					}),
+					stderr: "",
+				};
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		};
+		const cli: CliRunner = async (args) => answerCloseAuthorityLookup(args) ?? rawCli(args);
+		const { port, repo, database, authority } = await brokerPortFixture(cli);
+		database.transaction((tx) => {
+			database.bindings.beginBrokerOperation(tx, authority, {
+				operation: "session.create",
+				scope,
+				operationRef,
+				requestJson: JSON.stringify({ cwd: repo }),
+			});
+			database.bindings.rotateEpoch(tx, originKey);
+		});
+
+		await expect(port.bind({ originKey, epoch: 1, repo })).resolves.toMatchObject({
+			sessionId: "fresh-reconciliation-session",
+			epoch: 1,
+		});
+		for (let attempt = 0; attempt < 100 && creates.filter((key) => key === operationRef).length < 1; attempt++)
+			await Bun.sleep(10);
+		await Bun.sleep(10);
+		expect(database.bindings.brokerOperation(authority, "session.create", scope)).toMatchObject({
+			operationRef,
+			state: "pending",
+		});
+
+		// A repeated replay after restart still cannot prove the create was not
+		// applied, so the only durable intent and the legacy fence stay intact.
+		const restarted = new BrokerSessionPort({
+			database,
+			authority,
+			cli,
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			sleep: async () => {},
+		});
+		await expect(restarted.bind({ originKey, epoch: 1, repo })).resolves.toMatchObject({
+			sessionId: "fresh-reconciliation-session",
+			epoch: 1,
+		});
+		for (let attempt = 0; attempt < 100 && creates.filter((key) => key === operationRef).length < 2; attempt++)
+			await Bun.sleep(10);
+		await Bun.sleep(10);
+		expect(database.bindings.brokerOperation(authority, "session.create", scope)).toMatchObject({
+			operationRef,
+			state: "pending",
+		});
+		expect(creates.filter((key) => key === operationRef)).toHaveLength(2);
+		expect(
+			errors.mock.calls.some((call) => String(call[0]).includes("pending session.create reconciliation terminalized")),
+		).toBe(false);
+	} finally {
+		errors.mockRestore();
+	}
+});
 
 function createFailure(code: string, message: string) {
 	return {
@@ -2209,6 +2309,21 @@ test("fetchAssistantSince with preferSpoken skips a trailing silent row and hono
 			row(4_000, "[SILENT]"),
 		];
 		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("the real answer");
+		// A trailing silent reply that carries a MEDIA directive is deliverable, not skipped for an earlier row.
+		items = [row(1_000, "interim"), row(2_000, "[SILENT] routine note\nMEDIA:/absolute/report.txt")];
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe(
+			"[SILENT] routine note\nMEDIA:/absolute/report.txt",
+		);
+		// A silent reply with no attachment stays silent and is still skipped for the earlier spoken row.
+		items = [row(1_000, "interim"), row(2_000, "[SILENT] routine note")];
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("interim");
+		items = [
+			row(-60_000, "before the turn"),
+			row(1_000, "interim"),
+			row(2_000, "the real answer"),
+			row(3_000, "nothing to add.\n\n[SILENT]"),
+			row(4_000, "[SILENT]"),
+		];
 		// Without the preference the newest row wins, silent or not (unchanged contract).
 		expect((await port.fetchAssistantSince(target))?.text).toBe("[SILENT]");
 		// Only silent rows since the floor: the silent row is still reported, never an older turn's answer.
@@ -2315,6 +2430,36 @@ test("liveness carries the host's activity {state, at} from session inspect, and
 	expect(await port.liveness(target)).toEqual({ live: undefined, disowned: false });
 	ok = true;
 	expect(await port.liveness(target)).toEqual({ live: false, disowned: false });
+});
+
+test("liveness forwards the deleted marker only for an exclusive non-ambiguous row (#1022)", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-deleted-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database!, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database!, authority, { sessionId: "owned", originKey: "origin", epoch: 0, repo });
+	let session: Record<string, unknown> = {};
+	const run: CliRunner = async (args) => {
+		if (!args.includes("inspect")) throw new Error(`unexpected command ${args.join(" ")}`);
+		return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: { session } }), stderr: "" };
+	};
+	const port = new BrokerSessionPort({
+		database: database!,
+		authority,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const target = { sessionId: "owned", repo };
+	session = { sessionId: "owned", live: false, deleted: true };
+	expect(await port.liveness(target)).toEqual({ live: false, disowned: false, deleted: true });
+	// An ambiguous row that claims deleted proves nothing about this session's hosts.
+	session = { sessionId: "owned", ambiguous: true, live: false, deleted: true };
+	expect(await port.liveness(target)).toEqual({ live: undefined, disowned: false, unprovenDead: true });
+	// A mismatched row is not this session at all, deleted marker included.
+	session = { sessionId: "other", live: false, deleted: true };
+	expect(await port.liveness(target)).toEqual({ live: undefined, disowned: false, unprovenDead: true });
+	session = { sessionId: "other", deleted: true };
+	expect(await port.liveness(target)).toEqual({ live: undefined, disowned: false });
 });
 
 test("close uses the global lifecycle route: the per-session control route prohibits session.close for the daemon CLI", async () => {
@@ -4457,7 +4602,7 @@ test("BrokerSessionPort queries and acknowledges a durable session exit receipt 
 		hostIncarnation: "linux:4242",
 	});
 
-	await port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" });
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBe(true);
 	const ack = calls.find((args) => args.includes("session.acknowledge_exit_receipt"));
 	expect(ack).toEqual(
 		expect.arrayContaining(["raw", "global", "--op", "session.acknowledge_exit_receipt", "--json-input"]),
@@ -4474,7 +4619,7 @@ test("BrokerSessionPort queries and acknowledges a durable session exit receipt 
 	await expect(port.exitReceipt(target)).resolves.toBeUndefined();
 });
 
-test("BrokerSessionPort skips exit-receipt operations on the pinned GJC 0.23.3 runtime (#970)", async () => {
+test("BrokerSessionPort skips exit-receipt operations on a GJC runtime that predates them (#970)", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-exit-receipt-pinned-"));
 	database = await Store.open(join(home, "gateway.db"));
 	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
@@ -4500,7 +4645,7 @@ test("BrokerSessionPort skips exit-receipt operations on the pinned GJC 0.23.3 r
 	const target = { sessionId: "exit-session", repo };
 
 	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
-	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBeUndefined();
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBe(false);
 	expect(calls).toHaveLength(0);
 });
 
@@ -4544,7 +4689,7 @@ test("BrokerSessionPort caches an unsupported exit-receipt operation per broker 
 	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
 	expect(calls).toHaveLength(1);
 	await expect(port.exitReceipt({ ...target, hostIncarnation: "linux:4242" })).resolves.toBeUndefined();
-	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBeUndefined();
+	await expect(port.acknowledgeExitReceipt({ ...target, receiptId: "receipt-1" })).resolves.toBe(false);
 	expect(calls).toHaveLength(1);
 
 	generation = 1;

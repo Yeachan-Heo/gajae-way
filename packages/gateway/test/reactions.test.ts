@@ -144,6 +144,13 @@ function textEvents(frames: any[]): any[] {
 	return frames.filter((frame) => frame.type === "event" && frame.event === "chat.message" && !frame.payload.reaction);
 }
 
+/** Written after every chat.message for the turn, so it fences the exact event assertions. */
+function turnFinished(frames: any[]): boolean {
+	return frames.some(
+		(frame) => frame.type === "event" && frame.event === "chat.progress" && frame.payload?.final === true,
+	);
+}
+
 test("an accepted steer is acknowledged with 👀 on the steered message at once, before the model answers", async () => {
 	let finish!: () => void;
 	const running = new Promise<void>((resolve) => {
@@ -166,7 +173,7 @@ test("an accepted steer is acknowledged with 👀 on the steered message at once
 	} finally {
 		finish();
 	}
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	expect(reactionEvents(client.frames)).toHaveLength(1);
 });
 
@@ -208,7 +215,7 @@ test("the model's own [REACT:👀] on a steered message the gateway already ackn
 	expect(steers).toHaveLength(1);
 	finish();
 	for (let attempt = 0; attempt < 200 && textEvents(client.frames).length === 0; attempt++) await Bun.sleep(5);
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const eyes = reactionEvents(client.frames).filter(
 		(frame) => frame.payload.reaction.emoji === "👀" && frame.payload.reaction.targetMessageId === "m2",
 	);
@@ -362,7 +369,7 @@ test("engagement.reaction rejects a missing target, a bad action and a loopback 
 test("a reaction-only reply acknowledges without speaking, as a ledger delivery", async () => {
 	const { client, database } = await gateway("[REACT:👍]");
 	sendMessage(client, "c1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	expect(reactions).toHaveLength(1);
 	expect(reactions[0].payload.reaction).toEqual({ targetMessageId: "m1", emoji: "👍", emojiName: "thumbsup" });
@@ -372,7 +379,10 @@ test("a reaction-only reply acknowledges without speaking, as a ledger delivery"
 	const deliveryId = reactions[0].payload.deliveryId as string;
 	expect(deliveryId).toBeString();
 	client.send({ v: "0.1", type: "request", id: "d1", verb: "delivery.confirm", params: { deliveryId } });
-	await settle();
+	await waitUntil(
+		() => client.frames.some((frame) => frame.type === "response" && frame.id === "d1"),
+		"delivery.confirm did not settle",
+	);
 	expect(client.frames.find((frame) => frame.type === "response" && frame.id === "d1").result).toEqual({
 		settled: true,
 	});
@@ -382,7 +392,7 @@ test("a reaction-only reply acknowledges without speaking, as a ledger delivery"
 test("a reaction that fails on the platform is a reportable ledger failure, never a silent drop", async () => {
 	const { client, database } = await gateway("[REACT:👍]");
 	sendMessage(client, "c1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const deliveryId = reactionEvents(client.frames)[0].payload.deliveryId as string;
 	client.send({
 		v: "0.1",
@@ -391,7 +401,10 @@ test("a reaction that fails on the platform is a reportable ledger failure, neve
 		verb: "delivery.fail",
 		params: { deliveryId, reason: "Unknown Message", ambiguous: false },
 	});
-	await settle();
+	await waitUntil(
+		() => client.frames.some((frame) => frame.type === "response" && frame.id === "d1"),
+		"delivery.fail did not settle",
+	);
 	expect(client.frames.find((frame) => frame.type === "response" && frame.id === "d1").result).toEqual({
 		recorded: true,
 	});
@@ -403,7 +416,7 @@ test("a reaction that fails on the platform is a reportable ledger failure, neve
 test("a reaction reply may also speak: the token is consumed and the rest is delivered", async () => {
 	const { client } = await gateway("[REACT:👀] 확인했습니다");
 	sendMessage(client, "c1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	expect(reactionEvents(client.frames)[0].payload.reaction.emoji).toBe("👀");
 	const texts = textEvents(client.frames);
 	expect(texts).toHaveLength(1);
@@ -413,7 +426,7 @@ test("a reaction reply may also speak: the token is consumed and the rest is del
 test("a token may target a specific message instead of the trigger", async () => {
 	const { client } = await gateway("[REACT:fire@999888777]");
 	sendMessage(client, "c1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	expect(reactionEvents(client.frames)[0].payload.reaction).toEqual({
 		targetMessageId: "999888777",
 		emoji: "🔥",
@@ -434,7 +447,7 @@ test("a malformed reaction token sends the text verbatim instead of dropping the
 test("the silence token still suppresses everything, with no reaction leaking out", async () => {
 	const { client, database } = await gateway("[SILENT]");
 	sendMessage(client, "c1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	expect(client.frames.some((frame) => frame.type === "event" && frame.event === "chat.message")).toBe(false);
 	expect(database.outbox.rows()).toHaveLength(0);
 	expect(database.inbox.pendingCount(ORIGIN_KEY)).toBe(0);
@@ -443,14 +456,14 @@ test("the silence token still suppresses everything, with no reaction leaking ou
 test("the per-turn cap bounds how many reactions one reply can emit", async () => {
 	const { client } = await gateway("[REACT:👍@1][REACT:🎉@2][REACT:🔥@3][REACT:👀@4]");
 	sendMessage(client, "c1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	expect(reactionEvents(client.frames).map((frame) => frame.payload.reaction.targetMessageId)).toEqual(["1", "2", "3"]);
 });
 
 test("the per-message cap and duplicate detection bound reactions on one message", async () => {
 	const { client } = await gateway("[REACT:👍@same][REACT:🎉@same][REACT:👍@same]");
 	sendMessage(client, "c1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	expect(reactionEvents(client.frames).map((frame) => frame.payload.reaction.emoji)).toEqual(["👍"]);
 });
 
@@ -715,7 +728,7 @@ test("a reaction token Telegram cannot express is skipped while the reply still 
 			engagement: { mentioned: true, group: true, authorId: "human-1" },
 		},
 	});
-	await settle();
+	await waitUntil(() => textEvents(client.frames).length >= 1, "the reply text was not delivered");
 	expect(reactionEvents(client.frames)).toHaveLength(0);
 	const texts = textEvents(client.frames);
 	expect(texts).toHaveLength(1);
@@ -740,7 +753,7 @@ test("a slack channel origin is a chat platform: send, react, and inbound reacti
 			engagement: { mentioned: true, group: true, authorId: "U1", authorName: "형님" },
 		},
 	});
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	expect(client.frames.find((frame) => frame.type === "response" && frame.id === "s1").result.engaged).toBe(true);
 	expect(turns).toHaveLength(1);
 	// ✅ is undeliverable on Telegram but Slack expresses the whole allowlist.
@@ -767,7 +780,12 @@ test("a slack channel origin is a chat platform: send, react, and inbound reacti
 			engagement: { mentioned: false, group: true, authorId: "U1", authorName: "형님", authorIsBot: false },
 		},
 	});
-	await settle();
+	await waitUntil(
+		() =>
+			client.frames.some((frame) => frame.type === "response" && frame.id === "s2") &&
+			client.frames.some((frame) => frame.type === "response" && frame.id === "s3"),
+		"reaction requests did not settle",
+	);
 	expect(client.frames.find((frame) => frame.type === "response" && frame.id === "s2").result.emoji).toBe("🦞");
 	expect(client.frames.find((frame) => frame.type === "response" && frame.id === "s3").result).toEqual({
 		recorded: true,
@@ -781,7 +799,7 @@ test("a slack channel origin is a chat platform: send, react, and inbound reacti
 test("[UNREACT:...] fails if the emoji was never added by the persona in this turn", async () => {
 	const { client } = await gateway("[UNREACT:👍@m1] text");
 	sendMessage(client, "c1", "message", "m1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	// The remove fails because 👍 was never added, so no reaction event
 	expect(reactions).toHaveLength(0);
@@ -794,7 +812,7 @@ test("[UNREACT:...] fails if the emoji was never added by the persona in this tu
 test("[REACT:...][UNREACT:...] in one reply transitions the emoji on a message", async () => {
 	const { client } = await gateway("[REACT:👍@m1][UNREACT:👍@m1][REACT:👎@m1] done");
 	sendMessage(client, "c1", "message", "m1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	// All three operations should succeed: add 👍, remove 👍, add 👎
 	expect(reactions).toHaveLength(3);
@@ -815,7 +833,7 @@ test("removing a reaction frees the per-message slot so a second add succeeds", 
 	// turn, the remove frees the slot for the new add.
 	const { client } = await gateway("[REACT:👍@m1][UNREACT:👍@m1][REACT:👎@m1]");
 	sendMessage(client, "c1", "message", "m1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	// All three succeed: add 👍, remove 👍 (frees slot), add 👎
 	expect(reactions).toHaveLength(3);
@@ -826,7 +844,7 @@ test("removing a reaction frees the per-message slot so a second add succeeds", 
 test("[UNREACT:...] without a target message id makes the entire reply plain text", async () => {
 	const { client } = await gateway("[UNREACT:\ud83d\udc4d] plain text because no target");
 	sendMessage(client, "c1", "message", "m1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	// UNREACT without a target is malformed, so no reactions
 	expect(reactions).toHaveLength(0);
@@ -839,7 +857,7 @@ test("[UNREACT:...] without a target message id makes the entire reply plain tex
 test("UNREACT in reply-token form requires a target message id", async () => {
 	const { client } = await gateway("[UNREACT:\ud83d\udc4d] this is plain text because token has no target");
 	sendMessage(client, "c1", "message", "m1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	// UNREACT without a target is malformed, so no reactions
 	expect(reactions).toHaveLength(0);
@@ -852,12 +870,7 @@ test("UNREACT in reply-token form requires a target message id", async () => {
 test("a malformed [UNREACT:...] token invalidates the entire reply text", async () => {
 	const { client } = await gateway("[UNREACT:🚀@m1] invalid emoji");
 	sendMessage(client, "c1", "bad unreact", "m1");
-	for (
-		let attempt = 0;
-		attempt < 400 && textEvents(client.frames).length === 0 && reactionEvents(client.frames).length === 0;
-		attempt++
-	)
-		await Bun.sleep(5);
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	expect(reactions).toHaveLength(0);
 	const texts = textEvents(client.frames);
@@ -869,7 +882,7 @@ test("a malformed [UNREACT:...] token invalidates the entire reply text", async 
 test("[UNREACT:...] without a target message id invalidates the entire reply (treated as plain text)", async () => {
 	const { client } = await gateway("[UNREACT:👍] this should be plain text");
 	sendMessage(client, "c1", "message", "m1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	// No reactions because the token is invalid (no target)
 	expect(reactions).toHaveLength(0);
@@ -892,7 +905,7 @@ test("REACTIONS_PER_TURN_CAP is still enforced when a single reply mixes UNREACT
 	// but only 3 adds (cap enforced) plus 1 remove.
 	const { client } = await gateway("[REACT:👍@m1][UNREACT:👍@m1][REACT:👎@m2][REACT:✅@m3][REACT:❌@m4]");
 	sendMessage(client, "c1", "test message", "m1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	// Expect 4 operations: REACT 👍, UNREACT 👍, REACT 👎, REACT ✅ (the 5th REACT ❌ hits the cap)
 	expect(reactions).toHaveLength(4);
@@ -912,7 +925,7 @@ test("a reaction added in an earlier part of the turn can be removed in a later 
 	// a reaction added early in the reply can be removed and replaced later.
 	const { client } = await gateway("[REACT:👍@m1][UNREACT:👍@m1][REACT:✅@m1]");
 	sendMessage(client, "c1", "test message", "m1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	// Expect all three operations: add 👍, remove 👍, add ✅
 	expect(reactions).toHaveLength(3);
@@ -927,7 +940,7 @@ test("a reaction added in an earlier part of the turn can be removed in a later 
 test("custom emoji names are allowed on Discord and reach the adapter with empty emoji field", async () => {
 	const { client } = await gateway("[REACT:custom_emoji_name]");
 	sendMessage(client, "c1");
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	expect(reactions).toHaveLength(1);
 	const reaction = reactions[0].payload.reaction;
@@ -941,7 +954,7 @@ test("reply-token removals only release the matching custom emoji name", async (
 		"[REACT:custom_emoji_name@same][UNREACT:other_custom_emoji@same][UNREACT:custom_emoji_name@same][REACT:other_custom_emoji@same]",
 	);
 	sendMessage(client, "c1");
-	for (let attempt = 0; attempt < 400 && reactionEvents(client.frames).length < 3; attempt++) await Bun.sleep(5);
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	const reactions = reactionEvents(client.frames);
 	expect(reactions.map((frame) => [frame.payload.reaction.emojiName, frame.payload.reaction.action])).toEqual([
 		["custom_emoji_name", undefined],
@@ -954,7 +967,7 @@ test("reply-token custom emoji are skipped on Telegram while the text is deliver
 	const telegram: OriginRef = { platform: "telegram", kind: "channel", conversationId: "chan-1" };
 	const { client, database } = await gateway("[REACT:custom_emoji_name] still here", undefined, telegram);
 	sendMessage(client, "c1", "message", "m1", { mentioned: true, group: true, authorId: "human-1" }, telegram);
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	expect(reactionEvents(client.frames)).toHaveLength(0);
 	expect(textEvents(client.frames).map((frame) => frame.payload.text)).toEqual(["still here"]);
 	expect(database.outbox.rows()).toHaveLength(1);
@@ -969,7 +982,7 @@ test("reply-token custom emoji are skipped in Discord DMs while the text is deli
 	};
 	const { client, database } = await gateway("[REACT:custom_emoji_name] still here", undefined, discordDm);
 	sendMessage(client, "c1", "message", "m1", { mentioned: false, group: false, authorId: "human-1" }, discordDm);
-	await settle();
+	await waitUntil(() => turnFinished(client.frames), "turn did not finish");
 	expect(reactionEvents(client.frames)).toHaveLength(0);
 	expect(textEvents(client.frames).map((frame) => frame.payload.text)).toEqual(["still here"]);
 	expect(database.outbox.rows()).toHaveLength(1);
@@ -1020,7 +1033,7 @@ test("upgrade retires pending legacy bot reaction rows before the next unread pr
 	expect(h.database.inbox.contextUnread(ORIGIN_KEY).map((row) => row.body)).not.toContain(legacyBody);
 	expect(h.database.inbox.contextUnread(ORIGIN_KEY).map((row) => row.body)).toContain("[reaction] literal human text");
 	sendMessage(h.client, "c1");
-	await settle();
+	await waitUntil(() => h.turns.length === 1, "turn was not dispatched");
 	expect(h.turns).toHaveLength(1);
 	expect(h.turns[0]).not.toContain(legacyBody);
 	expect(h.turns[0]).toContain("[reaction] literal human text");

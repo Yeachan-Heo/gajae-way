@@ -4,6 +4,8 @@ import { RelayStreamUnwrittenError, type SessionRelayStream } from "./broker";
 import { isSessionGoneCode } from "./gjc-contract";
 import { runtimeErrorOfLine, sanitizeDiagnostic } from "./rebind";
 
+export { deterministicPostMemoryIntentId } from "../delivery/delivery";
+
 /**
  * Relay-owned session transport.
  *
@@ -46,6 +48,7 @@ export type TailEventKind =
 	| "tool_execution_end"
 	| "activity"
 	| "progress"
+	| "notice"
 	| "unknown";
 
 /**
@@ -81,6 +84,12 @@ export interface TailFrame {
 	/** Host correlation, present on every frame the host attributes to a turn. */
 	readonly commandId?: string;
 	readonly turnId?: string;
+	/**
+	 * True when the correlation came only from provisional first-frame adoption
+	 * rather than an authoritative seed or correlate. Provisional adoption cannot
+	 * independently prove a recovered operation's execution ended.
+	 */
+	readonly correlationProvisional?: boolean;
 	/** Stable host identity of the underlying message/tool call, when it carries one. */
 	readonly eventId?: string;
 	readonly payload: Record<string, unknown>;
@@ -325,7 +334,10 @@ export class TailRunner {
 	readonly #sleep: (ms: number) => Promise<void>;
 	readonly #log: (line: string, level?: LogLevel) => void;
 	readonly #handles = new Set<ManagedTailHandle>();
-	readonly #waiters: Array<() => void> = [];
+	readonly #heartbeatHandles = new Set<ManagedTailHandle>();
+	#sharedHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
+	readonly #waiters: Array<(() => void) | undefined> = [];
+	#waiterHead = 0;
 	#reservedSlots = 0;
 	#lastSaturationAlertAt: number | undefined;
 
@@ -461,11 +473,16 @@ export class TailRunner {
 				this.#logSaturation();
 				throw new TailCapacityError();
 			}
-			const evictable = [...this.#handles]
-				.filter((handle) => !handle.running)
-				.sort(
-					(left, right) => (left.idleSince ?? Number.POSITIVE_INFINITY) - (right.idleSince ?? Number.POSITIVE_INFINITY),
-				)[0];
+			let evictable: ManagedTailHandle | undefined;
+			let oldestIdle = Number.POSITIVE_INFINITY;
+			for (const handle of this.#handles) {
+				if (handle.running) continue;
+				const idleSince = handle.idleSince ?? Number.POSITIVE_INFINITY;
+				if (evictable === undefined || idleSince < oldestIdle) {
+					evictable = handle;
+					oldestIdle = idleSince;
+				}
+			}
 			if (evictable) {
 				await evictable.close();
 				signal?.throwIfAborted();
@@ -475,14 +492,19 @@ export class TailRunner {
 			if (priority !== "current") throw new TailCapacityError();
 			signal?.throwIfAborted();
 			await new Promise<void>((resolve, reject) => {
+				let settled = false;
 				const wake = () => {
+					if (settled) return;
+					settled = true;
 					signal?.removeEventListener("abort", onAbort);
 					resolve();
 				};
 				const onAbort = () => {
-					const index = this.#waiters.indexOf(wake);
-					if (index !== -1) this.#waiters.splice(index, 1);
+					if (settled) return;
+					settled = true;
 					signal?.removeEventListener("abort", onAbort);
+					const queued = this.#waiters.indexOf(wake, this.#waiterHead);
+					if (queued !== -1) this.#waiters[queued] = undefined;
 					reject(signal?.reason);
 				};
 				this.#waiters.push(wake);
@@ -495,13 +517,51 @@ export class TailRunner {
 		this.#reservedSlots++;
 	}
 
+	#wakeNextWaiter(): void {
+		while (this.#waiterHead < this.#waiters.length) {
+			const wake = this.#waiters[this.#waiterHead];
+			this.#waiters[this.#waiterHead++] = undefined;
+			if (this.#waiterHead > 64 && this.#waiterHead * 2 >= this.#waiters.length) {
+				this.#waiters.splice(0, this.#waiterHead);
+				this.#waiterHead = 0;
+			}
+			if (wake) {
+				wake();
+				return;
+			}
+		}
+		if (this.#waiterHead > 0) {
+			this.#waiters.length = 0;
+			this.#waiterHead = 0;
+		}
+	}
+
 	notifyEvictable(): void {
-		this.#waiters.shift()?.();
+		this.#wakeNextWaiter();
+	}
+
+	registerHeartbeat(handle: ManagedTailHandle): void {
+		this.#heartbeatHandles.add(handle);
+		if (this.#sharedHeartbeatTimer) return;
+		this.#sharedHeartbeatTimer = setInterval(() => {
+			const now = this.#now();
+			for (const candidate of this.#heartbeatHandles) candidate.tickHeartbeat(now);
+		}, 3000);
+		this.#sharedHeartbeatTimer.unref?.();
+	}
+
+	unregisterHeartbeat(handle: ManagedTailHandle): void {
+		this.#heartbeatHandles.delete(handle);
+		if (this.#heartbeatHandles.size === 0 && this.#sharedHeartbeatTimer) {
+			clearInterval(this.#sharedHeartbeatTimer);
+			this.#sharedHeartbeatTimer = undefined;
+		}
 	}
 
 	release(handle: ManagedTailHandle): void {
 		this.#handles.delete(handle);
-		this.#waiters.shift()?.();
+		this.unregisterHeartbeat(handle);
+		this.#wakeNextWaiter();
 	}
 
 	#logSaturation(): void {
@@ -550,6 +610,7 @@ class ManagedTailHandle implements TailHandle {
 	#deliveries: Promise<void> = Promise.resolve();
 	#opRef: string | undefined;
 	#correlation: TurnCorrelation = {};
+	#authoritativeCorrelation = false;
 	readonly #previousCommandIds = new Set<string>();
 	readonly #previousTurnIds = new Set<string>();
 	#droppedForeign = 0;
@@ -558,8 +619,6 @@ class ManagedTailHandle implements TailHandle {
 	#providerLeases = new Map<string, string>();
 	/** Map of leaseId -> expiresAt for tracking lease expiry */
 	#leaseExpiryTimes = new Map<string, number>();
-	/** Timer for provider heartbeats to keep leases alive */
-	#heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
 	constructor(runner: TailRunner, input: TailAttachInput) {
 		this.#runner = runner;
@@ -601,11 +660,20 @@ class ManagedTailHandle implements TailHandle {
 
 	beginTurn(opRef: string, correlation: TurnCorrelation = {}): void {
 		if (this.#opRef !== opRef) {
-			if (this.#correlation.commandId) this.#previousCommandIds.add(this.#correlation.commandId);
-			if (this.#correlation.turnId) this.#previousTurnIds.add(this.#correlation.turnId);
+			if (this.#correlation.commandId) {
+				this.#previousCommandIds.add(this.#correlation.commandId);
+				if (this.#previousCommandIds.size > 256)
+					this.#previousCommandIds.delete(this.#previousCommandIds.values().next().value!);
+			}
+			if (this.#correlation.turnId) {
+				this.#previousTurnIds.add(this.#correlation.turnId);
+				if (this.#previousTurnIds.size > 256)
+					this.#previousTurnIds.delete(this.#previousTurnIds.values().next().value!);
+			}
 		}
 		this.#opRef = opRef;
 		this.#correlation = { ...correlation };
+		this.#authoritativeCorrelation = correlation.commandId !== undefined || correlation.turnId !== undefined;
 		this.#droppedForeign = 0;
 		// Register providers only on the turn-owning relay, and only once per relay
 		if (this.#stream && this.#stream !== this.#streamWithRegisteredProviders) {
@@ -615,6 +683,7 @@ class ManagedTailHandle implements TailHandle {
 
 	correlate(opRef: string, correlation: TurnCorrelation): void {
 		if (this.#opRef !== opRef) return;
+		if (correlation.commandId !== undefined || correlation.turnId !== undefined) this.#authoritativeCorrelation = true;
 		this.#correlation = {
 			...(this.#correlation.commandId ? { commandId: this.#correlation.commandId } : {}),
 			...(this.#correlation.turnId ? { turnId: this.#correlation.turnId } : {}),
@@ -1066,6 +1135,8 @@ class ManagedTailHandle implements TailHandle {
 					"warn",
 				);
 			return;
+		} else if (!this.#authoritativeCorrelation) {
+			frame = { ...frame, correlationProvisional: true };
 		}
 		// Only the turn's own activity moves the stall clock: hello, request
 		// replies, unrelated notifications and uncorrelated lifecycle/idle
@@ -1148,46 +1219,40 @@ class ManagedTailHandle implements TailHandle {
 	}
 
 	#startHeartbeat(): void {
-		if (this.#heartbeatTimer) return;
-		// Send heartbeat every 3 seconds (before the 5s SDK heartbeat interval)
-		const HEARTBEAT_INTERVAL_MS = 3000;
-		this.#heartbeatTimer = setInterval(() => {
-			if (this.#closed || !this.#stream) {
-				if (this.#heartbeatTimer) {
-					clearInterval(this.#heartbeatTimer);
-					this.#heartbeatTimer = undefined;
-				}
-				return;
-			}
-			const now = this.#runner.now();
-			// Send heartbeat for each active lease that is not expired
-			for (const [leaseId, expiresAt] of this.#leaseExpiryTimes.entries()) {
-				if (expiresAt <= now) {
-					// Lease is expired, remove it
-					this.#leaseExpiryTimes.delete(leaseId);
-					for (const [cap, lid] of this.#providerLeases.entries()) {
-						if (lid === leaseId) {
-							this.#providerLeases.delete(cap);
-						}
-					}
-					continue;
-				}
-				// Send heartbeat if lease will expire in less than 2 seconds
-				if (expiresAt - now < 2000) {
-					try {
-						this.#stream?.write(
-							JSON.stringify({
-								type: "provider_heartbeat",
-								leaseId,
-							}),
-						);
-					} catch (_error) {
-						// Stream write failed; will be handled by stream error handlers
+		this.#runner.registerHeartbeat(this);
+	}
+
+	tickHeartbeat(now: number): void {
+		if (this.#closed || !this.#stream) {
+			this.#runner.unregisterHeartbeat(this);
+			return;
+		}
+		// Send heartbeat for each active lease that is not expired
+		for (const [leaseId, expiresAt] of this.#leaseExpiryTimes.entries()) {
+			if (expiresAt <= now) {
+				// Lease is expired, remove it
+				this.#leaseExpiryTimes.delete(leaseId);
+				for (const [cap, lid] of this.#providerLeases.entries()) {
+					if (lid === leaseId) {
+						this.#providerLeases.delete(cap);
 					}
 				}
+				continue;
 			}
-		}, HEARTBEAT_INTERVAL_MS);
-		this.#heartbeatTimer.unref?.();
+			// Send heartbeat if lease will expire in less than 2 seconds
+			if (expiresAt - now < 2000) {
+				try {
+					this.#stream?.write(
+						JSON.stringify({
+							type: "provider_heartbeat",
+							leaseId,
+						}),
+					);
+				} catch (_error) {
+					// Stream write failed; will be handled by stream error handlers
+				}
+			}
+		}
 	}
 
 	#handleLeaseState(frame: Record<string, unknown>): void {
@@ -1246,11 +1311,7 @@ class ManagedTailHandle implements TailHandle {
 		if (this.#closed) return;
 		this.#closed = true;
 		this.#input.onClosed?.();
-		// Clear heartbeat timer
-		if (this.#heartbeatTimer) {
-			clearInterval(this.#heartbeatTimer);
-			this.#heartbeatTimer = undefined;
-		}
+		this.#runner.unregisterHeartbeat(this);
 		// Release all active leases
 		await this.#releaseAllLeases();
 		this.#stream?.close();
@@ -1371,6 +1432,18 @@ function decodeEvent(kind: string, event: Record<string, unknown>, correlation: 
 			idle: false,
 		};
 	}
+	// gjc streams only its awaited-jobs hold notices (`awaited-jobs-wait`,
+	// `awaited-jobs-resume`) as turn content; the source names the transition.
+	if (kind === "notice") {
+		return {
+			kind: "notice",
+			rawKind: kind,
+			...correlation,
+			payload: typeof event.source === "string" ? { source: event.source } : {},
+			steerEcho: false,
+			idle: false,
+		};
+	}
 	// message_update (streaming deltas): known progress, no semantics. Anything
 	// else is a frame this gateway does not understand and must be diagnosed.
 	return {
@@ -1432,13 +1505,11 @@ export function deterministicInterimDeliveryId(
 }
 
 /**
- * Identity of the turn's ONE terminal reply slot per part: the inbound trigger
- * and the part index, never the text. A regenerated or reconciled second answer
- * for the same trigger hashes to the same row and is dropped by the ledger.
+ * Re-exported for callers that already import delivery identities from the
+ * tail runner; the pure identity helper lives in delivery-identity.ts so the
+ * outbox can recognize legacy failure rows without importing the orchestrator.
  */
-export function deterministicTerminalDeliveryId(originKey: string, triggerMessageId: string, part: number): string {
-	return `gw-t-${createHash("sha256").update(`${originKey}|${triggerMessageId}|${part}`).digest("hex").slice(0, 32)}`;
-}
+export { deterministicTerminalDeliveryId } from "../delivery-identity";
 
 /**
  * Identity of a terminal part posted to ANOTHER conversation ([POST:]): the
@@ -1480,4 +1551,17 @@ export function deterministicHeldPostDeliveryId(
 export function deterministicHeldLocalDeliveryId(originKey: string, triggerMessageId: string, text: string): string {
 	const digest = createHash("sha256").update(`${originKey}|${triggerMessageId}|held-local|`).update(text).digest("hex");
 	return `gw-hl-${digest.slice(0, 32)}`;
+}
+
+/**
+ * Identity of a thread-root summon's mirrored copy posted to its parent channel
+ * root (auto-mirror, never a model-written [POST:]): keyed ONLY on the summon
+ * thread's origin and the target root, never on trigger message, part index, or
+ * text. A restart redelivery, a definitive-failure retry, and every follow-up
+ * turn in the same thread hash to this one row, so the ledger's ordinary
+ * idempotent INSERT OR IGNORE (OutboxGroup#create) keeps it to exactly one post
+ * for the lifetime of that (thread, target) pair.
+ */
+export function deterministicSummonMirrorDeliveryId(originKey: string, targetOriginKey: string): string {
+	return `gw-sm-${createHash("sha256").update(`${originKey}|${targetOriginKey}|summon-mirror`).digest("hex").slice(0, 32)}`;
 }

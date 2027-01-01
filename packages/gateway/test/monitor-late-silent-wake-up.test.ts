@@ -75,7 +75,7 @@ test("a late [SILENT] from async-result wake-up does not replace already-authore
 
 	// First turn authorizes with a real answer
 	const authored = (database as Store).transaction((tx) =>
-		(database as Store).monitors.authorFenced(tx, eventId, "", "real answer", false),
+		(database as Store).monitors.authorFenced(tx, eventId, "", "real answer", true),
 	);
 	if (!authored) throw new Error("First author failed");
 	expect(authored).toBe(true);

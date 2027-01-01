@@ -2,8 +2,10 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+	type CliEngine,
 	eventTypeOrigin,
 	isChatPlatform,
+	isCliEngine,
 	type MonitorChannelTarget,
 	type MonitorInvalidRecord,
 	type MonitorPublication,
@@ -16,11 +18,39 @@ import {
 	type TriggerSpec,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
-import type { Store } from "../store";
+import {
+	CLI_ENGINE_SERVICE_TIERS,
+	type GatewayEngine,
+	type GjcModelSelection,
+	type GjcServiceTier,
+	isServiceTierSupportedByEngine,
+} from "../config";
+import { validateCliModelSelectionSync } from "../orchestrator/cli-profiles";
+import { sanitizeDiagnostic } from "../orchestrator/rebind";
+import {
+	monitorRepoFollowupTokens,
+	normalizeRepositoryIdentity,
+	repositoryTokenMatchesIdentity,
+} from "../repository-identity";
+import type { Store, WriteTx } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
+import {
+	clearPreAuthorEventProofs,
+	evaluateScriptPreAuthorCheck,
+	invalidatePreAuthorState,
+	PRE_AUTHOR_META_PREFIX,
+	PRE_AUTHOR_PROOF_META_PREFIX,
+	type PreAuthorEvaluation,
+	preAuthorStateKey,
+	readPreAuthorEventProof,
+	readPreAuthorState,
+	recordPreAuthorSettlement,
+	savePreAuthorState,
+} from "./pre-author-check";
 import { validateProcedureFiles } from "./procedure";
 import { cronMatches, cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
+import type { ScriptRunDetail } from "./triggers/script";
 import * as watcherPath from "./triggers/watcher-path";
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
@@ -188,6 +218,8 @@ function watcherCheckpointEligibility(source: string): WatcherCheckpointEligibil
 	}
 }
 const monitorReportToProvenanceMetaKey = (monitorId: string) => `monitor_report_to_provenance:${monitorId}`;
+const monitorCanonicalRepositoryProvenanceMetaKey = (monitorId: string) =>
+	`monitor_canonical_repository_provenance:${monitorId}`;
 
 type ReportToProvenance = "follow" | "null";
 
@@ -252,13 +284,38 @@ function legacyPublication(target: MonitorSpec["channelTarget"]): MonitorPublica
 
 export class MonitorRegistry {
 	readonly #database: Store;
-	constructor(database: Store) {
+	readonly #engine: GatewayEngine;
+	readonly #agentDir: string | undefined;
+	constructor(database: Store, options: { readonly engine?: GatewayEngine; readonly agentDir?: string } = {}) {
 		this.#database = database;
+		this.#engine = options.engine ?? "gjc";
+		this.#agentDir = options.agentDir;
 	}
-	add(spec: MonitorSpec): MonitorRecord {
+	#validateEngineOverrides(spec: MonitorSpec): void {
+		if (!isCliEngine(this.#engine)) return;
+		if (!isServiceTierSupportedByEngine(this.#engine, spec.serviceTier))
+			throw new Error(
+				`monitor serviceTier "${spec.serviceTier}" is not supported by the ${this.#engine} engine; only ${CLI_ENGINE_SERVICE_TIERS.join(", ")} are accepted`,
+			);
+		if (spec.model !== undefined) {
+			const validation = validateCliModelSelectionSync(this.#engine, spec.model as GjcModelSelection, this.#agentDir);
+			if (!validation.ok)
+				throw new Error(`monitor model is not supported by the ${this.#engine} engine: ${validation.error}`);
+		}
+	}
+	add(
+		spec: MonitorSpec,
+		options: {
+			/** Only an explicit server-derived operator authority grants canonical repository scope. */
+			readonly canonicalRepositoryAuthority?: boolean;
+		} = {},
+	): MonitorRecord {
+		if (options.canonicalRepositoryAuthority !== true && spec.canonicalRepository !== undefined)
+			throw new Error("monitor canonicalRepository requires operator authority");
 		const createdAt = new Date().toISOString();
 		const normalizedTrigger = normalizeWatcherTrigger(spec.trigger);
 		validateSpec(normalizedTrigger === spec.trigger ? spec : { ...spec, trigger: normalizedTrigger });
+		this.#validateEngineOverrides(spec);
 		if (normalizedTrigger.kind === "cron") {
 			validateCronSchedule(normalizedTrigger.schedule, normalizedTrigger.timezone);
 			validateCronCheckpointReachability(normalizedTrigger, createdAt);
@@ -270,6 +327,10 @@ export class MonitorRegistry {
 					? { ...normalizedTrigger, timezone: normalizedTrigger.timezone ?? localTimezone() }
 					: normalizedTrigger;
 		const instruction = spec.instruction?.trim() || undefined;
+		const canonicalRepository =
+			spec.canonicalRepository === undefined ? undefined : normalizeRepositoryIdentity(spec.canonicalRepository);
+		if (spec.canonicalRepository !== undefined && canonicalRepository === undefined)
+			throw new Error("monitor canonicalRepository must identify a canonical repository identity");
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
 		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
 		const publication = spec.publication ?? legacyPublication(spec.channelTarget);
@@ -282,6 +343,7 @@ export class MonitorRegistry {
 			enabled: spec.enabled ?? true,
 			changeOnlyPolicy: spec.changeOnlyPolicy ?? false,
 			instruction,
+			canonicalRepository,
 			procedureFiles,
 			reportTo,
 			publication,
@@ -291,6 +353,8 @@ export class MonitorRegistry {
 		const persistedCreatedAt = this.#database.transaction((tx) => {
 			const reportToKey = monitorReportToMetaKey(record.monitorId);
 			const provenanceKey = monitorReportToProvenanceMetaKey(record.monitorId);
+			const canonicalProvenanceKey = monitorCanonicalRepositoryProvenanceMetaKey(record.monitorId);
+			if (canonicalRepository !== undefined) this.#database.core.metaSet(canonicalProvenanceKey, "operator");
 			if (record.continuousCoverage) this.#database.core.metaSet(coverageEnabledKey(record.monitorId), "true");
 			const insertedAt = this.#database.monitors.create(tx, {
 				id: record.monitorId,
@@ -308,6 +372,7 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
 				changeOnlyPolicy: record.changeOnlyPolicy,
+				canonicalRepository: canonicalRepository ?? null,
 			});
 			if (spec.reportTo !== undefined) {
 				this.#database.core.metaSet(reportToKey, JSON.stringify(spec.reportTo));
@@ -443,6 +508,10 @@ export class MonitorRegistry {
 		if (!params || typeof params !== "object" || typeof params.monitorId !== "string" || !params.monitorId)
 			throw new Error("monitorId is required");
 		const { monitorId, schedule, ...patch } = params;
+		if (Object.hasOwn(patch, "canonicalRepository"))
+			throw new Error(
+				"monitor canonicalRepository is immutable for an existing monitor; create a new monitor ID to bind or change repository scope",
+			);
 		for (const field of Object.keys(patch))
 			if (!MONITOR_UPDATE_FIELDS.has(field)) throw new Error(`unknown monitor update field: ${field}`);
 		if (schedule !== undefined && typeof schedule !== "string") throw new Error("monitor schedule must be a string");
@@ -478,6 +547,7 @@ export class MonitorRegistry {
 			const instruction = Object.hasOwn(patch, "instruction")
 				? patch.instruction?.trim() || undefined
 				: current.instruction;
+			const canonicalRepository = current.canonicalRepository;
 			if (patch.procedureFiles !== undefined) validateProcedureFiles(patch.procedureFiles);
 			const procedureFiles = Object.hasOwn(patch, "procedureFiles")
 				? patch.procedureFiles?.length
@@ -522,12 +592,14 @@ export class MonitorRegistry {
 				...routing,
 				trigger,
 				instruction,
+				canonicalRepository,
 				procedureFiles,
 				contextRollTokens,
 				reportTo,
 			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			this.#validateEngineOverrides(updated);
 			// Never persist the inferred mode as an explicit publication on unrelated edits.
 			const publicationJson =
 				patch.publication !== undefined
@@ -600,6 +672,7 @@ export class MonitorRegistry {
 					watcherStatesChanged = true;
 				}
 			}
+			const beforeFingerprint = this.#database.monitors.preAuthorConfigFingerprint(current.monitorId);
 			const persisted = this.#database.monitors.update(tx, {
 				id: current.monitorId,
 				name: updated.name,
@@ -615,11 +688,14 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
 				changeOnlyPolicy: updated.changeOnlyPolicy,
+				canonicalRepository: canonicalRepository ?? null,
 			});
 			if (!persisted) return undefined;
 			const coverageKey = coverageEnabledKey(current.monitorId);
 			if (updated.continuousCoverage) this.#database.core.metaSet(coverageKey, "true");
 			else this.#database.core.metaDelete(coverageKey);
+			const canonicalProvenanceKey = monitorCanonicalRepositoryProvenanceMetaKey(current.monitorId);
+			if (canonicalRepository === undefined) this.#database.core.metaDelete(canonicalProvenanceKey);
 			if (binding !== undefined) {
 				if (binding.raw === null) this.#database.core.metaDelete(reportToKey);
 				else this.#database.core.metaSet(reportToKey, binding.raw);
@@ -635,6 +711,16 @@ export class MonitorRegistry {
 				);
 			if (watcherStatesChanged)
 				this.#database.core.metaSet(monitorWatcherMetaKey(current.monitorId), JSON.stringify(nextWatcherStates));
+			const afterFingerprint = this.#database.monitors.preAuthorConfigFingerprint(current.monitorId);
+			if (!afterFingerprint) {
+				this.#database.core.metaDelete(preAuthorStateKey(current.monitorId));
+				clearPreAuthorEventProofs(this.#database.core, current.monitorId);
+			} else if (
+				beforeFingerprint !== afterFingerprint &&
+				this.#database.core.metaGet(preAuthorStateKey(current.monitorId)) !== undefined
+			) {
+				invalidatePreAuthorState(this.#database.core, current.monitorId, afterFingerprint);
+			}
 			if (options.pendingSessionReset)
 				this.#database.core.metaSet(monitorPendingSessionResetKey(current.monitorId), "true");
 			options.beforeCommit?.(updated);
@@ -659,9 +745,12 @@ export class MonitorRegistry {
 			this.#database.core.metaDelete(monitorWatcherMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorCoverageSourcesMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToProvenanceMetaKey(monitorId));
+			this.#database.core.metaDelete(monitorCanonicalRepositoryProvenanceMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
+			this.#database.core.metaDelete(preAuthorStateKey(monitorId));
+			clearPreAuthorEventProofs(this.#database.core, monitorId);
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
-			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:"]) {
+			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:", "monitor_terminal_rebind_arm:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
 					try {
 						const originKey = key.slice(prefix.length);
@@ -730,6 +819,155 @@ export class MonitorRegistry {
 		return raw === undefined ? undefined : (JSON.parse(raw) as MonitorCronState);
 	}
 
+	reconcilePreAuthorStates(): void {
+		this.#database.transaction(() => {
+			for (const key of this.#database.core.metaKeysInRange(
+				PRE_AUTHOR_META_PREFIX,
+				`${PRE_AUTHOR_META_PREFIX}\uffff`,
+			)) {
+				const monitorId = key.slice(PRE_AUTHOR_META_PREFIX.length);
+				const binding = this.#database.monitors.preAuthorMonitorBinding(monitorId);
+				if (!binding) {
+					this.#database.core.metaDelete(key);
+					clearPreAuthorEventProofs(this.#database.core, monitorId);
+					continue;
+				}
+				const currentFingerprint = binding.configFingerprint;
+				const state = readPreAuthorState(this.#database.core, monitorId);
+				if (state.configFingerprint !== currentFingerprint) {
+					if (
+						state.processedRevision !== undefined ||
+						state.lastAdmittedSequence > 0 ||
+						state.configFingerprint !== undefined
+					) {
+						invalidatePreAuthorState(this.#database.core, monitorId, currentFingerprint);
+					} else {
+						savePreAuthorState(this.#database.core, monitorId, { ...state, configFingerprint: currentFingerprint });
+					}
+				}
+			}
+			const settledProofs: Array<{
+				readonly monitorId: string;
+				readonly eventId: string;
+				readonly eventType: string;
+				readonly currentEventType: string;
+				readonly configFingerprint: string;
+				readonly sequence: number;
+				readonly settledAt: string;
+			}> = [];
+			const nowIso = new Date().toISOString();
+			for (const key of this.#database.core.metaKeysInRange(
+				PRE_AUTHOR_PROOF_META_PREFIX,
+				`${PRE_AUTHOR_PROOF_META_PREFIX}\uffff`,
+			)) {
+				const rest = key.slice(PRE_AUTHOR_PROOF_META_PREFIX.length);
+				const sep = rest.indexOf(":");
+				if (sep <= 0) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				const monitorId = rest.slice(0, sep);
+				const eventId = rest.slice(sep + 1);
+				const binding = eventId ? this.#database.monitors.preAuthorMonitorBinding(monitorId) : undefined;
+				if (!binding) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				const parsedProof = readPreAuthorEventProof(this.#database.core, monitorId, eventId);
+				if (
+					!parsedProof ||
+					readPreAuthorState(this.#database.core, monitorId).epoch !== parsedProof.epoch ||
+					parsedProof.eventType !== binding.eventType ||
+					parsedProof.configFingerprint !== binding.configFingerprint
+				) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				const event = this.#database.monitors.eventGet(eventId);
+				if (!event || event.monitor_id !== monitorId || event.event_type !== binding.eventType) {
+					this.#database.core.metaDelete(key);
+					continue;
+				}
+				if (event.stage === "delivered" || event.stage === "authored_no_delivery") {
+					settledProofs.push({
+						monitorId,
+						eventId,
+						eventType: event.event_type,
+						currentEventType: binding.eventType,
+						configFingerprint: binding.configFingerprint,
+						sequence: parsedProof.sequence,
+						settledAt: event.updated_at || nowIso,
+					});
+					continue;
+				}
+				const isOpen =
+					event.stage === "admitted" ||
+					event.stage === "batched" ||
+					event.stage === "dispatched" ||
+					event.stage === "authored" ||
+					event.stage === "failed";
+				const provenanceInvalid =
+					(parsedProof.dispatchedConfigFingerprint !== undefined &&
+						parsedProof.dispatchedConfigFingerprint !== binding.configFingerprint) ||
+					(parsedProof.authoredConfigFingerprint !== undefined &&
+						parsedProof.authoredConfigFingerprint !== binding.configFingerprint) ||
+					(event.stage === "dispatched" && parsedProof.dispatchedConfigFingerprint !== binding.configFingerprint) ||
+					(event.stage === "authored" &&
+						(parsedProof.dispatchedConfigFingerprint !== binding.configFingerprint ||
+							parsedProof.authoredConfigFingerprint !== binding.configFingerprint));
+				if (!isOpen || provenanceInvalid) {
+					this.#database.core.metaDelete(key);
+				}
+			}
+			settledProofs.sort((left, right) => left.sequence - right.sequence);
+			for (const item of settledProofs) {
+				recordPreAuthorSettlement(
+					this.#database.core,
+					item.monitorId,
+					item.eventId,
+					item.eventType,
+					item.currentEventType,
+					item.configFingerprint,
+					item.settledAt,
+					{ requireAuthoredProvenance: true },
+				);
+			}
+		});
+	}
+
+	evaluateScriptPreAuthor(
+		monitorId: string,
+		stdout: string,
+		complete: boolean,
+		detail: ScriptRunDetail,
+		nowIso: string,
+		expectedEventType?: string,
+	): PreAuthorEvaluation {
+		return this.#database.transaction(() => {
+			const binding = this.#database.monitors.preAuthorMonitorBinding(monitorId);
+			if (!binding) throw new Error(`monitor ${monitorId} does not have preAuthorCheck json-v1 enabled`);
+			if (expectedEventType !== undefined && binding.eventType !== expectedEventType)
+				throw new Error(`stale pre-author eventType ${expectedEventType} for monitor ${monitorId}`);
+			const prior = readPreAuthorState(this.#database.core, monitorId);
+			const hasUnresolvedBacklog =
+				this.#database.monitors.hasOpenEvents(monitorId) || this.#database.monitors.hasUnresolvedCoverageGap(monitorId);
+			const evaluation = evaluateScriptPreAuthorCheck(
+				monitorId,
+				binding.eventType,
+				binding.configFingerprint,
+				stdout,
+				complete,
+				detail,
+				prior,
+				hasUnresolvedBacklog,
+				nowIso,
+			);
+			if (evaluation.nextState.epoch !== prior.epoch) clearPreAuthorEventProofs(this.#database.core, monitorId);
+			savePreAuthorState(this.#database.core, monitorId, evaluation.nextState);
+			return evaluation;
+		});
+	}
+
 	recordCoverageObligation(monitorId: string, obligation: MonitorCoverageObligation): string {
 		return this.#database.transaction((tx) =>
 			this.#database.monitors.recordCoverageObligation(tx, {
@@ -780,27 +1018,114 @@ export class MonitorRegistry {
 		recordedAt: string,
 		obligations: readonly MonitorCoverageObligation[] = [],
 	): MonitorCronState {
-		return this.#database.transaction((tx) => {
-			const previous = this.cronState(monitorId);
-			const state: MonitorCronState = {
-				cursor: skip.newest,
-				skippedTotal: (previous?.skippedTotal ?? 0) + skip.count,
-				lastSkip: { ...skip, recordedAt },
-			};
-			for (const obligation of obligations) {
-				this.#database.monitors.recordCoverageObligation(tx, {
-					monitorId,
-					eventType: obligation.eventType,
-					payloadJson: JSON.stringify(obligation.payload ?? null),
-					firedAt: obligation.firedAt,
-					code: obligation.code,
-					detail: obligation.detail,
-				});
+		return this.#database.transaction((tx) =>
+			this.recordCronSkipInTransaction(tx, monitorId, skip, recordedAt, obligations),
+		);
+	}
+
+	recordCronSkipInTransaction(
+		tx: WriteTx,
+		monitorId: string,
+		skip: { count: number; oldest: string; newest: string },
+		recordedAt: string,
+		obligations: readonly MonitorCoverageObligation[] = [],
+	): MonitorCronState {
+		const previous = this.cronState(monitorId);
+		const state: MonitorCronState = {
+			cursor: previous && Date.parse(previous.cursor) > Date.parse(skip.newest) ? previous.cursor : skip.newest,
+			skippedTotal: (previous?.skippedTotal ?? 0) + skip.count,
+			lastSkip: { ...skip, recordedAt },
+		};
+		for (const obligation of obligations) {
+			this.#database.monitors.recordCoverageObligation(tx, {
+				monitorId,
+				eventType: obligation.eventType,
+				payloadJson: JSON.stringify(obligation.payload ?? null),
+				firedAt: obligation.firedAt,
+				code: obligation.code,
+				detail: obligation.detail,
+			});
+		}
+		this.#database.core.metaSet(monitorCronMetaKey(monitorId), JSON.stringify(state));
+		return state;
+	}
+}
+
+/** Validates persisted monitor overrides for a CLI engine and clears ones the
+ * active engine cannot serve. Monitor records, unlike conversation overrides,
+ * are engine-local assignments; leaving an incompatible model or serviceTier in
+ * place fails every dispatch before authoring starts. */
+export function reconcileCliMonitorOverrides(
+	engine: CliEngine,
+	database: Store,
+	agentDir: string | undefined,
+	log?: (line: string) => void,
+): { readonly checked: number; readonly clearedTiers: number; readonly clearedModels: number } {
+	let checked = 0;
+	let clearedTiers = 0;
+	let clearedModels = 0;
+	for (const row of database.monitors.rows()) {
+		checked += 1;
+		let nextServiceTier = row.service_tier;
+		let nextModelJson = row.model_json;
+		if (row.service_tier !== null && !isServiceTierSupportedByEngine(engine, row.service_tier as GjcServiceTier)) {
+			nextServiceTier = null;
+			clearedTiers += 1;
+			log?.(
+				`${engine}_monitor_override_cleared monitor=${row.monitor_id} field=serviceTier reason=${sanitizeDiagnostic(row.service_tier)}`,
+			);
+		}
+		if (row.model_json !== null) {
+			let selection: GjcModelSelection | undefined;
+			try {
+				const parsed: unknown = JSON.parse(row.model_json);
+				if (typeof parsed === "string" && parsed.trim() !== "") selection = parsed;
+				else if (
+					parsed !== null &&
+					typeof parsed === "object" &&
+					!Array.isArray(parsed) &&
+					Object.keys(parsed).length === 1 &&
+					typeof (parsed as { preset?: unknown }).preset === "string" &&
+					(parsed as { preset: string }).preset.trim() !== ""
+				)
+					selection = parsed as GjcModelSelection;
+			} catch {
+				selection = undefined;
 			}
-			this.#database.core.metaSet(monitorCronMetaKey(monitorId), JSON.stringify(state));
-			return state;
+			const validation =
+				selection === undefined
+					? { ok: false as const, error: "monitor model is not a valid selection" }
+					: validateCliModelSelectionSync(engine, selection, agentDir);
+			if (!validation.ok) {
+				nextModelJson = null;
+				clearedModels += 1;
+				log?.(
+					`${engine}_monitor_override_cleared monitor=${row.monitor_id} field=model reason=${sanitizeDiagnostic(validation.error)}`,
+				);
+			}
+		}
+		if (nextServiceTier === row.service_tier && nextModelJson === row.model_json) continue;
+		database.transaction((tx) => {
+			database.monitors.update(tx, {
+				id: row.monitor_id,
+				name: row.name,
+				triggerJson: row.trigger_json,
+				eventTypesJson: row.event_types_json,
+				burstPolicy: row.burst_policy,
+				channelTargetJson: row.channel_target_json,
+				enabled: row.enabled === 1,
+				instruction: row.instruction,
+				modelJson: nextModelJson,
+				serviceTier: nextServiceTier,
+				procedureFilesJson: row.procedure_files_json,
+				contextRollTokens: row.context_roll_tokens,
+				publicationJson: row.publication_json,
+				changeOnlyPolicy: row.change_only_policy === 1,
+				canonicalRepository: row.canonical_repository,
+			});
 		});
 	}
+	return { checked, clearedTiers, clearedModels };
 }
 
 function rowToRecord(
@@ -838,6 +1163,7 @@ function rowToRecord(
 					: parseReportToBinding(reportToJson),
 		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
 		changeOnlyPolicy: Boolean(row.change_only_policy),
+		canonicalRepository: row.canonical_repository ?? undefined,
 		createdAt: row.created_at,
 	};
 	validateSpec(record, { checkCoverageCheckpoints });
@@ -873,6 +1199,8 @@ export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoi
 	if (spec.overlap !== undefined && !OVERLAP_POLICIES.has(spec.overlap))
 		throw new Error('monitor overlap must be "queue" or "skip"');
 	validateTrigger(spec.trigger);
+	if (spec.continuousCoverage && spec.trigger.kind === "script" && spec.trigger.preAuthorCheck !== undefined)
+		throw new Error("monitor trigger.preAuthorCheck cannot be combined with continuousCoverage");
 	if (options.checkCoverageCheckpoints !== false) validateCoverageCheckpoints(spec);
 	if (spec.channelTarget !== undefined && spec.channelTarget !== null) {
 		validateOriginRef(spec.channelTarget.origin);
@@ -955,6 +1283,18 @@ export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoi
 		throw new Error("monitor contextRollTokens is invalid");
 	if (spec.changeOnlyPolicy !== undefined && typeof spec.changeOnlyPolicy !== "boolean")
 		throw new Error("monitor changeOnlyPolicy must be a boolean");
+	if (spec.canonicalRepository !== undefined) {
+		if (typeof spec.canonicalRepository !== "string")
+			throw new Error("monitor canonicalRepository must identify a canonical repository identity");
+		const identity = normalizeRepositoryIdentity(spec.canonicalRepository);
+		if (identity === undefined)
+			throw new Error("monitor canonicalRepository must identify a canonical repository identity");
+		const tokens = monitorRepoFollowupTokens(spec.name, Array.isArray(spec.eventTypes) ? spec.eventTypes : []);
+		if (tokens.length === 0)
+			throw new Error("monitor canonicalRepository requires a repo-followup monitor name or event type");
+		if (!tokens.every((token) => repositoryTokenMatchesIdentity(token, identity)))
+			throw new Error("monitor canonicalRepository must agree with every repo-followup token");
+	}
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)
@@ -1031,6 +1371,8 @@ function validateCoverageCheckpoints(spec: MonitorSpec): void {
 }
 function validateTrigger(trigger: TriggerSpec): void {
 	if (!trigger || typeof trigger !== "object") throw new Error("monitor trigger is required");
+	if (trigger.kind !== "script" && (trigger as { preAuthorCheck?: unknown }).preAuthorCheck !== undefined)
+		throw new Error("monitor trigger.preAuthorCheck is only supported on script triggers");
 	if (trigger.kind === "cron" && typeof trigger.schedule === "string") {
 		if (trigger.timezone !== undefined) {
 			if (typeof trigger.timezone !== "string" || !trigger.timezone.trim())
@@ -1052,8 +1394,11 @@ function validateTrigger(trigger: TriggerSpec): void {
 		trigger.command.every((arg) => typeof arg === "string") &&
 		Number.isFinite(trigger.intervalMs) &&
 		trigger.intervalMs > 0
-	)
+	) {
+		if (trigger.preAuthorCheck !== undefined && trigger.preAuthorCheck !== "json-v1")
+			throw new Error('monitor trigger.preAuthorCheck must be "json-v1"');
 		return;
+	}
 	throw new Error("invalid monitor trigger");
 }
 

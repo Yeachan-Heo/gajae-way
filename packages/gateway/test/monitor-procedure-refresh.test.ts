@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MONITOR_PROCEDURE_MAX_BYTES } from "../src/monitors/procedure";
-import { MONITOR_AUTHORING_HEADER, MONITOR_AUTHORING_REPORT_RULE, MonitorPropagator } from "../src/monitors/propagate";
+import {
+	MONITOR_AUTHORING_DELIVER_RULE,
+	MONITOR_AUTHORING_HEADER,
+	MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE,
+	MONITOR_AUTHORING_REPORT_RULE,
+	MonitorPropagator,
+} from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { Store } from "../src/store";
 import { ScriptedSessionPort } from "./session-port.fake";
@@ -29,6 +35,7 @@ async function harness(home: string) {
 					(JSON.parse(input.text.match(/\[[^[]*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
 						eventId,
 						note: "recorded",
+						deliver: true,
 					})),
 				),
 			);
@@ -153,7 +160,7 @@ test("a monitor without procedure files keeps the pre-existing prompt and record
 		await pipeline.submitAwaitable(monitor.monitorId, "p", {});
 		expect(
 			prompts[0]!.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n${MONITOR_AUTHORING_DELIVER_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		expect(database.monitors.eventRows(monitor.monitorId)[0]?.procedure_json).toBeNull();

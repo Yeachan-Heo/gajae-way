@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
 import type { ChatMessagePayload, ChatProgressPayload } from "@gajae-gateway/protocol";
 import { PRESENCE_MIN_SWAP_MS } from "@gajae-gateway/protocol";
+import { DiscordAPIError, DiscordjsError, DiscordjsErrorCodes, RESTJSONErrorCodes } from "discord.js";
 import { createDiscordImagePreparer } from "../src/attachments";
 import { DiscordAdapterStartupError, loadDiscordAdapterConfig } from "../src/config";
 import {
@@ -12,6 +13,7 @@ import {
 	DISCORD_SLASH_COMMANDS,
 	type DiscordClientLike,
 	deriveThreadName,
+	discordDeliveryNonce,
 	engagementForMessage,
 	type GatewayClientLike,
 	handleModelAutocomplete,
@@ -230,6 +232,24 @@ test("maps guild channels, threads, and DMs to canonical Discord origins", () =>
 		conversationId: "dm-1",
 		peerId: "author-1",
 	});
+	expect(
+		discordMessageOrigin({
+			author,
+			channel: { id: "forum-thread", parentId: "forum-1", parent: { type: 15 }, type: 11 },
+		}),
+	).toMatchObject({ kind: "thread", parentId: "forum-1", threadParentType: "forum" });
+	expect(
+		discordMessageOrigin({
+			author,
+			channel: { id: "media-thread", parentId: "media-1", parent: { type: 16 }, type: 11 },
+		}),
+	).toMatchObject({ kind: "thread", parentId: "media-1", threadParentType: "media" });
+	expect(
+		discordMessageOrigin({
+			author,
+			channel: { id: "announcement-thread", parentId: "news-1", parent: { type: 5 }, type: 10 },
+		}),
+	).toMatchObject({ kind: "thread", parentId: "news-1", threadParentType: "announcement" });
 });
 
 test("derives engagement from Discord mentions and recognizes DMs as non-group", () => {
@@ -333,7 +353,7 @@ test("delivers a fenced MEDIA example as text with uploads disabled", async () =
 		channels: { fetch: async () => ({ send: async (payload: unknown) => void sent.push(payload) }) },
 	};
 	await settleDiscordDelivery(mockGateway(requests), discord, delivery(text));
-	expect(sent).toEqual([text]);
+	expect(sent).toEqual([{ content: text, nonce: discordDeliveryNonce("delivery-1", 0), enforceNonce: true }]);
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
 
@@ -504,7 +524,11 @@ test("keeps files and reply metadata with the first chunk of a long caption", as
 			reply: { messageReference: "message-1", failIfNotExists: false },
 			files: [{ name: "long.txt" }],
 		});
-		expect(sent[1]).toBe("x");
+		expect(sent[1]).toEqual({
+			content: "x",
+			nonce: discordDeliveryNonce("delivery-1", 1),
+			enforceNonce: true,
+		});
 		expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 	} finally {
 		await rm(home, { recursive: true, force: true });
@@ -520,7 +544,13 @@ test("posts the reply with a note when MEDIA uploads are disabled (#730)", async
 		channels: { fetch: async () => ({ send: async (payload: unknown) => void sent.push(payload) }) },
 	};
 	await settleDiscordDelivery(mockGateway(requests), discord, delivery("Caption\nMEDIA:/not/a/real/gajaeway-file.bin"));
-	expect(sent).toEqual(["Caption\n(file not sent: gajaeway-file.bin - uploads disabled: set mediaDirectories)"]);
+	expect(sent).toEqual([
+		{
+			content: "Caption\n(file not sent: gajaeway-file.bin - uploads disabled: set mediaDirectories)",
+			nonce: discordDeliveryNonce("delivery-1", 0),
+			enforceNonce: true,
+		},
+	]);
 	expect(JSON.stringify(sent)).not.toContain("/not/a/real");
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
@@ -532,7 +562,13 @@ test("a reply that is only a refused MEDIA line still posts its note (#730)", as
 		channels: { fetch: async () => ({ send: async (payload: unknown) => void sent.push(payload) }) },
 	};
 	await settleDiscordDelivery(mockGateway(requests), discord, delivery("MEDIA:/not/a/real/only.bin"));
-	expect(sent).toEqual(["(file not sent: only.bin - uploads disabled: set mediaDirectories)"]);
+	expect(sent).toEqual([
+		{
+			content: "(file not sent: only.bin - uploads disabled: set mediaDirectories)",
+			nonce: discordDeliveryNonce("delivery-1", 0),
+			enforceNonce: true,
+		},
+	]);
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
 
@@ -568,25 +604,34 @@ test("a missing MEDIA file is noted while a valid one is still uploaded (#730)",
 
 test("settles a delivery after sending all chunks", async () => {
 	const requests: Array<{ verb: string; params: unknown }> = [];
-	const sent: string[] = [];
+	const sent: Array<{ content: string; nonce: string; enforceNonce: boolean }> = [];
 	const gateway = mockGateway(requests);
 	const discord: DiscordClientLike = {
-		channels: { fetch: async () => ({ send: async (text: string) => void sent.push(text) }) },
+		channels: { fetch: async () => ({ send: async (payload: unknown) => void sent.push(payload as never) }) },
 	};
 	await settleDiscordDelivery(gateway, discord, delivery("x".repeat(2_001)));
-	expect(sent.map((text) => text.length)).toEqual([2_000, 1]);
+	expect(sent.map((payload) => payload.content.length)).toEqual([2_000, 1]);
+	expect(sent[0]?.nonce).toBe(discordDeliveryNonce("delivery-1", 0));
+	expect(sent[1]?.nonce).toBe(discordDeliveryNonce("delivery-1", 1));
+	expect(sent.every((payload) => payload.enforceNonce === true)).toBe(true);
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
 
 test("prefixes ambiguous redelivery and records failed settlement", async () => {
 	const requests: Array<{ verb: string; params: unknown }> = [];
-	const sent: string[] = [];
+	const sent: unknown[] = [];
 	const gateway = mockGateway(requests);
 	const discord: DiscordClientLike = {
-		channels: { fetch: async () => ({ send: async (text: string) => void sent.push(text) }) },
+		channels: { fetch: async () => ({ send: async (payload: unknown) => void sent.push(payload) }) },
 	};
 	await settleDiscordDelivery(gateway, discord, { ...delivery("reply"), duplicateWarning: true });
-	expect(sent).toEqual(["[recovered - may be a duplicate] reply"]);
+	expect(sent).toEqual([
+		{
+			content: "[recovered - may be a duplicate] reply",
+			nonce: discordDeliveryNonce("delivery-1", 0),
+			enforceNonce: true,
+		},
+	]);
 	requests.length = 0;
 	const failing: DiscordClientLike = {
 		channels: { fetch: async () => ({ send: async () => Promise.reject(new Error("timeout after dispatch")) }) },
@@ -600,15 +645,283 @@ test("prefixes ambiguous redelivery and records failed settlement", async () => 
 	]);
 });
 
-test("a reply that failed after a part landed is ambiguous and never confirmed", async () => {
+test("delivery nonces are deterministic per delivery part and at most 25 characters", () => {
+	const base = discordDeliveryNonce("delivery-1", 0);
+	// A fresh call models a restarted adapter: no process-local state may change the value.
+	expect(discordDeliveryNonce("delivery-1", 0)).toBe(base);
+	expect(base.length).toBeLessThanOrEqual(25);
+	expect(base).toMatch(/^[0-9a-f]{25}$/);
+	expect(discordDeliveryNonce("delivery-1", 1)).not.toBe(base);
+	expect(discordDeliveryNonce("delivery-1", "voice")).not.toBe(base);
+	expect(discordDeliveryNonce("delivery-1", "warning")).not.toBe(base);
+	expect(discordDeliveryNonce("delivery-2", 0)).not.toBe(base);
+});
+
+// Purpose: prove the nonce is body-independent on replay and the confirm path accepts the original message.
+// Expected: a duplicateWarning replay sends the same nonce, Discord's returned original message id is confirmed.
+test("a recovered replay reuses the original nonce and confirms the returned original message", async () => {
 	const requests: Array<{ verb: string; params: unknown }> = [];
-	const sent: string[] = [];
+	const sent: Array<{ content: string; nonce: string; enforceNonce: boolean }> = [];
 	const discord: DiscordClientLike = {
 		channels: {
 			fetch: async () => ({
-				send: async (text: string) => {
+				send: async (payload: unknown) => {
+					const call = payload as { content: string; nonce: string; enforceNonce: boolean };
+					sent.push(call);
+					// Discord deduplicates by nonce within its time window and returns the
+					// original message, whose body is not the replayed, prefixed body.
+					return { id: "original-message", content: "original reply" };
+				},
+			}),
+		},
+	};
+	const gateway = mockGateway(requests);
+	await settleDiscordDelivery(gateway, discord, delivery("original reply"));
+	await settleDiscordDelivery(gateway, discord, { ...delivery("original reply"), duplicateWarning: true });
+	expect(sent).toHaveLength(2);
+	expect(sent[0]?.content).toBe("original reply");
+	expect(sent[1]?.content).toBe("[recovered - may be a duplicate] original reply");
+	expect(sent[0]?.nonce).toBe(discordDeliveryNonce("delivery-1", 0));
+	expect(sent[1]?.nonce).toBe(sent[0]?.nonce);
+	expect(sent.every((call) => call.enforceNonce === true)).toBe(true);
+	expect(requests).toEqual([
+		{
+			verb: "delivery.confirm",
+			params: { deliveryId: "delivery-1", platformMessageId: "original-message" },
+		},
+		{
+			verb: "delivery.confirm",
+			params: { deliveryId: "delivery-1", platformMessageId: "original-message" },
+		},
+	]);
+});
+
+// Purpose: every create call in a multi-part delivery must carry enforceNonce and a distinct part nonce.
+// Expected: a replayed multi-part delivery deduplicates each part to its original message and confirms.
+test("multi-part deliveries use distinct nonces and replays confirm the original parts", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const calls: Array<{ content: string; nonce: string; enforceNonce: boolean }> = [];
+	const originalByNonce = new Map<string, { id: string; content: string }>();
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async () => ({
+				send: async (payload: unknown) => {
+					const call = payload as { content: string; nonce: string; enforceNonce: boolean };
+					calls.push(call);
+					const existing = originalByNonce.get(call.nonce);
+					if (existing) return existing;
+					const created = { id: `message-${originalByNonce.size}`, content: call.content };
+					originalByNonce.set(call.nonce, created);
+					return created;
+				},
+			}),
+		},
+	};
+	const gateway = mockGateway(requests);
+	const text = "x".repeat(2_001);
+	await settleDiscordDelivery(gateway, discord, delivery(text));
+	await settleDiscordDelivery(gateway, discord, { ...delivery(text), duplicateWarning: true });
+	expect(calls).toHaveLength(5);
+	expect(calls.map((call) => call.nonce)).toEqual([
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+		discordDeliveryNonce("delivery-1", "warning"),
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+	]);
+	expect(new Set(calls.map((call) => call.nonce)).size).toBe(3);
+	expect(calls.every((call) => call.enforceNonce === true)).toBe(true);
+	// The warning cannot fit on the full first chunk, so it is its own create; both content
+	// chunks replay their original nonce and dedupe to the original messages.
+	expect(calls[2]?.content).toBe("[recovered - may be a duplicate]");
+	expect(originalByNonce.size).toBe(3);
+	expect(requests).toEqual([
+		{
+			verb: "delivery.confirm",
+			params: { deliveryId: "delivery-1", platformMessageId: "message-0" },
+		},
+		{
+			verb: "delivery.confirm",
+			params: { deliveryId: "delivery-1", platformMessageId: "message-0" },
+		},
+	]);
+});
+
+test("a recovered partial send on a 2,001-character reply posts only the unaccepted tail", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const calls: Array<{ content: string; nonce: string; enforceNonce: boolean }> = [];
+	const created = new Map<string, { id: string; content: string }>();
+	let failTail = true;
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async () => ({
+				send: async (payload: unknown) => {
+					const call = payload as { content: string; nonce: string; enforceNonce: boolean };
+					calls.push(call);
+					if (failTail && call.nonce === discordDeliveryNonce("delivery-1", 1)) {
+						failTail = false;
+						throw Object.assign(new Error("Missing Permissions"), { code: 50013 });
+					}
+					const existing = created.get(call.nonce);
+					if (existing) return existing;
+					const message = { id: `message-${created.size}`, content: call.content };
+					created.set(call.nonce, message);
+					return message;
+				},
+			}),
+		},
+	};
+	const gateway = mockGateway(requests);
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(gateway, discord, delivery("x".repeat(2_001)));
+		expect(requests).toEqual([
+			{
+				verb: "delivery.fail",
+				params: { deliveryId: "delivery-1", reason: "partial_send: Missing Permissions", ambiguous: true },
+			},
+		]);
+		requests.length = 0;
+		await settleDiscordDelivery(gateway, discord, { ...delivery("x".repeat(2_001)), duplicateWarning: true });
+	} finally {
+		console.error = original;
+	}
+	expect(calls.map((call) => call.nonce)).toEqual([
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+		discordDeliveryNonce("delivery-1", "warning"),
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+	]);
+	expect(calls.map((call) => call.content)).toEqual([
+		"x".repeat(2_000),
+		"x",
+		"[recovered - may be a duplicate]",
+		"x".repeat(2_000),
+		"x",
+	]);
+	// The accepted first chunk dedupes; the previously unaccepted chunk 1 is still the
+	// original 1-character tail, never shifted text from the accepted first chunk.
+	const createdContents = [...created.values()].map((message) => message.content);
+	expect(createdContents).toHaveLength(3);
+	expect(createdContents).toContain("[recovered - may be a duplicate]");
+	expect(createdContents.filter((content) => content !== "[recovered - may be a duplicate]")).toEqual([
+		"x".repeat(2_000),
+		"x",
+	]);
+	expect(calls.every((call) => call.enforceNonce === true)).toBe(true);
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "message-0" } },
+	]);
+});
+
+test("a recovered partial send on an exact 2,000-character multiple gains no trailing chunk", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const calls: Array<{ content: string; nonce: string; enforceNonce: boolean }> = [];
+	const created = new Map<string, { id: string; content: string }>();
+	let failTail = true;
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async () => ({
+				send: async (payload: unknown) => {
+					const call = payload as { content: string; nonce: string; enforceNonce: boolean };
+					calls.push(call);
+					if (failTail && call.nonce === discordDeliveryNonce("delivery-1", 1)) {
+						failTail = false;
+						throw Object.assign(new Error("Missing Permissions"), { code: 50013 });
+					}
+					const existing = created.get(call.nonce);
+					if (existing) return existing;
+					const message = { id: `message-${created.size}`, content: call.content };
+					created.set(call.nonce, message);
+					return message;
+				},
+			}),
+		},
+	};
+	const gateway = mockGateway(requests);
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(gateway, discord, delivery("y".repeat(4_000)));
+		requests.length = 0;
+		await settleDiscordDelivery(gateway, discord, { ...delivery("y".repeat(4_000)), duplicateWarning: true });
+	} finally {
+		console.error = original;
+	}
+	expect(calls.map((call) => call.nonce)).toEqual([
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+		discordDeliveryNonce("delivery-1", "warning"),
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+	]);
+	const createdContents = [...created.values()].map((message) => message.content);
+	expect(createdContents).toHaveLength(3);
+	expect(createdContents).toContain("[recovered - may be a duplicate]");
+	const textContents = createdContents.filter((content) => content !== "[recovered - may be a duplicate]");
+	expect(textContents).toEqual(["y".repeat(2_000), "y".repeat(2_000)]);
+	// No 33-character shifted chunk and no fresh trailing chunk past the original 4,000 chars.
+	expect(textContents.join("")).toBe("y".repeat(4_000));
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "message-0" } },
+	]);
+});
+
+test("a recovered replay of an exact 2,000-character multiple posts no new content chunk", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const calls: Array<{ content: string; nonce: string; enforceNonce: boolean }> = [];
+	const originalByNonce = new Map<string, { id: string; content: string }>();
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async () => ({
+				send: async (payload: unknown) => {
+					const call = payload as { content: string; nonce: string; enforceNonce: boolean };
+					calls.push(call);
+					const existing = originalByNonce.get(call.nonce);
+					if (existing) return existing;
+					const message = { id: `message-${originalByNonce.size}`, content: call.content };
+					originalByNonce.set(call.nonce, message);
+					return message;
+				},
+			}),
+		},
+	};
+	const gateway = mockGateway(requests);
+	await settleDiscordDelivery(gateway, discord, delivery("z".repeat(4_000)));
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "message-0" } },
+	]);
+	requests.length = 0;
+	await settleDiscordDelivery(gateway, discord, { ...delivery("z".repeat(4_000)), duplicateWarning: true });
+	expect(calls.map((call) => call.nonce)).toEqual([
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+		discordDeliveryNonce("delivery-1", "warning"),
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", 1),
+	]);
+	const createdContents = [...originalByNonce.values()].map((message) => message.content);
+	expect(createdContents).toHaveLength(3);
+	expect(createdContents).toContain("[recovered - may be a duplicate]");
+	const textContents = createdContents.filter((content) => content !== "[recovered - may be a duplicate]");
+	expect(textContents).toEqual(["z".repeat(2_000), "z".repeat(2_000)]);
+	expect(textContents.join("")).toBe("z".repeat(4_000));
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "message-0" } },
+	]);
+});
+
+test("a reply that failed after a part landed is ambiguous and never confirmed", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const sent: Array<{ content: string }> = [];
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async () => ({
+				send: async (payload: unknown) => {
 					if (sent.length === 1) throw Object.assign(new Error("Missing Permissions"), { code: 50013 });
-					sent.push(text);
+					sent.push(payload as { content: string });
 				},
 			}),
 		},
@@ -622,7 +935,7 @@ test("a reply that failed after a part landed is ambiguous and never confirmed",
 	}
 	// Chunk 1 is on Discord: a retry may duplicate it, so the failure is ambiguous even
 	// though Discord's refusal of chunk 2 is a definitive code.
-	expect(sent.map((text) => text.length)).toEqual([2_000]);
+	expect(sent.map((payload) => payload.content.length)).toEqual([2_000]);
 	expect(requests).toEqual([
 		{
 			verb: "delivery.fail",
@@ -674,7 +987,7 @@ test("a destination lookup that fails transiently is definitive: nothing was dis
 
 test("a delivered reply whose confirm is lost is confirmed on retry, never failed", async () => {
 	const requests: Array<{ verb: string; params: unknown }> = [];
-	const sent: string[] = [];
+	const sent: unknown[] = [];
 	let confirmFailures = 2;
 	const gateway: GatewayClientLike = {
 		...mockGateway(requests),
@@ -685,10 +998,10 @@ test("a delivered reply whose confirm is lost is confirmed on retry, never faile
 		},
 	};
 	const discord: DiscordClientLike = {
-		channels: { fetch: async () => ({ send: async (text: string) => void sent.push(text) }) },
+		channels: { fetch: async () => ({ send: async (payload: unknown) => void sent.push(payload) }) },
 	};
 	await settleDiscordDelivery(gateway, discord, delivery("reply"));
-	expect(sent).toEqual(["reply"]);
+	expect(sent).toEqual([{ content: "reply", nonce: discordDeliveryNonce("delivery-1", 0), enforceNonce: true }]);
 	expect(requests.map((request) => request.verb)).toEqual(["delivery.confirm", "delivery.confirm", "delivery.confirm"]);
 });
 
@@ -768,7 +1081,16 @@ test("an archived thread is unarchived before delivery and the reply lands in th
 	};
 	await settleDiscordDelivery(mockGateway(requests), discord, threadDelivery("monitor result"));
 	expect(thread.archived).toBe(false);
-	expect(sent).toEqual([["thread-1", "monitor result"]]);
+	expect(sent).toEqual([
+		[
+			"thread-1",
+			{
+				content: "monitor result",
+				nonce: discordDeliveryNonce("delivery-1", 0),
+				enforceNonce: true,
+			},
+		],
+	]);
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
 
@@ -840,6 +1162,223 @@ test("an archived thread whose reopen fails transiently is a definitive lookup f
 		{
 			verb: "delivery.fail",
 			params: { deliveryId: "delivery-1", reason: "resolve_failed: fetch failed", ambiguous: false },
+		},
+	]);
+});
+
+test("a permission-denied thread send falls back to the parent channel once", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const sent: Array<[string, unknown]> = [];
+	const thread = {
+		send: async () => Promise.reject(Object.assign(new Error("Missing Permissions"), { code: 50013 })),
+	};
+	const parent = {
+		send: async (payload: unknown) => {
+			sent.push(["channel-1", payload]);
+			return { id: "parent-message" };
+		},
+	};
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async (id: string) => (id === "thread-1" ? thread : parent),
+		},
+	};
+	const errors: string[] = [];
+	const original = console.error;
+	console.error = (line: string) => void errors.push(line);
+	try {
+		await settleDiscordDelivery(mockGateway(requests), discord, {
+			...threadDelivery("monitor result"),
+			replyToMessageId: "message-in-thread",
+		});
+	} finally {
+		console.error = original;
+	}
+	expect(sent).toEqual([
+		["channel-1", { content: "monitor result", nonce: discordDeliveryNonce("delivery-1", 0), enforceNonce: true }],
+	]);
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "parent-message" } },
+	]);
+	expect(errors).toEqual([
+		"Discord delivery delivery-1: thread thread-1 send refused for missing permission; delivered to parent channel channel-1 instead.",
+	]);
+});
+
+test("a permission-denied thread lookup falls back to the parent channel", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const sent: unknown[] = [];
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async (id: string) => {
+				if (id === "thread-1") throw Object.assign(new Error("Missing Access"), { code: 50001 });
+				return { send: async (payload: unknown) => void sent.push(payload) };
+			},
+		},
+	};
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(mockGateway(requests), discord, threadDelivery("monitor result"));
+	} finally {
+		console.error = original;
+	}
+	expect(sent).toEqual([
+		{ content: "monitor result", nonce: discordDeliveryNonce("delivery-1", 0), enforceNonce: true },
+	]);
+	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
+});
+
+test("a permission-denied legacy or private thread lookup never falls back to the parent channel", async () => {
+	const origins: Array<ChatMessagePayload["origin"]> = [
+		{ platform: "discord", kind: "thread", conversationId: "thread-1", parentId: "channel-1" },
+		{
+			platform: "discord",
+			kind: "thread",
+			conversationId: "thread-1",
+			parentId: "channel-1",
+			threadVisibility: "private",
+		},
+	];
+	for (const origin of origins) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const fetched: string[] = [];
+		const sent: unknown[] = [];
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async (id: string) => {
+					fetched.push(id);
+					if (id === "thread-1") throw Object.assign(new Error("Missing Access"), { code: 50001 });
+					return { send: async (payload: unknown) => void sent.push(payload) };
+				},
+			},
+		};
+		const original = console.error;
+		console.error = () => {};
+		try {
+			await settleDiscordDelivery(mockGateway(requests), discord, { ...delivery("private reply"), origin });
+		} finally {
+			console.error = original;
+		}
+		expect(fetched).toEqual(["thread-1"]);
+		expect(sent).toEqual([]);
+		expect(requests).toEqual([
+			{ verb: "delivery.fail", params: { deliveryId: "delivery-1", reason: "Missing Access", ambiguous: false } },
+		]);
+	}
+});
+
+test("a permission-denied legacy or private thread send never falls back to the parent channel", async () => {
+	const origins: Array<ChatMessagePayload["origin"]> = [
+		{ platform: "discord", kind: "thread", conversationId: "thread-1", parentId: "channel-1" },
+		{
+			platform: "discord",
+			kind: "thread",
+			conversationId: "thread-1",
+			parentId: "channel-1",
+			threadVisibility: "private",
+		},
+	];
+	for (const origin of origins) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const fetched: string[] = [];
+		const sent: Array<[string, unknown]> = [];
+		const thread = {
+			send: async () => Promise.reject(Object.assign(new Error("Missing Permissions"), { code: 50013 })),
+		};
+		const discord: DiscordClientLike = {
+			channels: {
+				fetch: async (id: string) => {
+					fetched.push(id);
+					return id === "thread-1" ? thread : { send: async (payload: unknown) => void sent.push([id, payload]) };
+				},
+			},
+		};
+		const original = console.error;
+		console.error = () => {};
+		try {
+			await settleDiscordDelivery(mockGateway(requests), discord, {
+				...delivery("private reply"),
+				origin,
+				replyToMessageId: "message-in-thread",
+			});
+		} finally {
+			console.error = original;
+		}
+		expect(fetched).toEqual(["thread-1"]);
+		expect(sent).toEqual([]);
+		expect(requests).toEqual([
+			{ verb: "delivery.fail", params: { deliveryId: "delivery-1", reason: "Missing Permissions", ambiguous: false } },
+		]);
+	}
+});
+
+test("an ambiguous thread send failure does not fall back to the parent channel", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const sent: Array<[string, unknown]> = [];
+	const thread = {
+		send: async () => {
+			throw Object.assign(new Error("connection reset after dispatch"), { code: "ECONNRESET" });
+		},
+	};
+	const parent = {
+		send: async (payload: unknown) => void sent.push(["channel-1", payload]),
+	};
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async (id: string) => (id === "thread-1" ? thread : parent),
+		},
+	};
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(mockGateway(requests), discord, threadDelivery("monitor result"));
+	} finally {
+		console.error = original;
+	}
+	expect(sent).toEqual([]);
+	expect(requests).toEqual([
+		{
+			verb: "delivery.fail",
+			params: {
+				deliveryId: "delivery-1",
+				reason: "send_unknown: connection reset after dispatch",
+				ambiguous: true,
+			},
+		},
+	]);
+});
+
+test("a permission refusal after a thread part landed is not forwarded to the parent channel", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const sent: Array<[string, unknown]> = [];
+	const thread = {
+		send: async (payload: unknown) => {
+			sent.push(["thread-1", payload]);
+			if (sent.length === 2) throw Object.assign(new Error("Missing Permissions"), { code: 50013 });
+			return { id: "thread-message" };
+		},
+	};
+	const parent = {
+		send: async (payload: unknown) => void sent.push(["channel-1", payload]),
+	};
+	const discord: DiscordClientLike = {
+		channels: {
+			fetch: async (id: string) => (id === "thread-1" ? thread : parent),
+		},
+	};
+	const original = console.error;
+	console.error = () => {};
+	try {
+		await settleDiscordDelivery(mockGateway(requests), discord, threadDelivery("x".repeat(2_001)));
+	} finally {
+		console.error = original;
+	}
+	expect(sent.map(([target]) => target)).toEqual(["thread-1", "thread-1"]);
+	expect(requests).toEqual([
+		{
+			verb: "delivery.fail",
+			params: { deliveryId: "delivery-1", reason: "partial_send: Missing Permissions", ambiguous: true },
 		},
 	]);
 });
@@ -926,7 +1465,14 @@ test("missing synthetic handoff and lane-report threads fall back to their paren
 		await settleDiscordDelivery(mockGateway(requests), discord, { ...delivery("work result"), origin });
 		expect(fetched).toEqual([conversationId, "channel-1"]);
 		expect(sent).toEqual([
-			["channel-1", `[synthetic thread ${conversationId} does not exist; posting here instead]\nwork result`],
+			[
+				"channel-1",
+				{
+					content: `[synthetic thread ${conversationId} does not exist; posting here instead]\nwork result`,
+					nonce: discordDeliveryNonce("delivery-1", 0),
+					enforceNonce: true,
+				},
+			],
 		]);
 		expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 	}
@@ -1021,8 +1567,22 @@ test("an active thread and a plain channel deliver exactly as before", async () 
 	await settleDiscordDelivery(mockGateway(requests), discord, threadDelivery("in thread"));
 	await settleDiscordDelivery(mockGateway(requests), discord, delivery("in channel"));
 	expect(sent).toEqual([
-		["thread-1", "in thread"],
-		["channel-1", "in channel"],
+		[
+			"thread-1",
+			{
+				content: "in thread",
+				nonce: discordDeliveryNonce("delivery-1", 0),
+				enforceNonce: true,
+			},
+		],
+		[
+			"channel-1",
+			{
+				content: "in channel",
+				nonce: discordDeliveryNonce("delivery-1", 0),
+				enforceNonce: true,
+			},
+		],
 	]);
 	expect(requests.map((request) => request.verb)).toEqual(["delivery.confirm", "delivery.confirm"]);
 });
@@ -1069,9 +1629,16 @@ test("a reply-threaded delivery threads its first chunk and only its first chunk
 	expect(payloads[0]).toEqual({
 		content: "x".repeat(2_000),
 		reply: { messageReference: "msg-42", failIfNotExists: false },
+		nonce: discordDeliveryNonce("delivery-1", 0),
+		enforceNonce: true,
 	});
-	// The continuation is a plain string: threading every chunk would spam the reference.
-	expect(payloads[1]).toBe("x");
+	// The continuation carries its own nonce and no reply reference: threading every
+	// chunk would spam the reference, while a shared nonce would deduplicate the part.
+	expect(payloads[1]).toEqual({
+		content: "x",
+		nonce: discordDeliveryNonce("delivery-1", 1),
+		enforceNonce: true,
+	});
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
 
@@ -1094,9 +1661,22 @@ test("a reply reference Discord rejects as Invalid Form Body resends the text on
 		replyToMessageId: "silent-none",
 	});
 	expect(attempts).toEqual([
-		{ content: "x".repeat(2_000), reply: { messageReference: "silent-none", failIfNotExists: false } },
-		"x".repeat(2_000),
-		"y",
+		{
+			content: "x".repeat(2_000),
+			reply: { messageReference: "silent-none", failIfNotExists: false },
+			nonce: discordDeliveryNonce("delivery-1", 0),
+			enforceNonce: true,
+		},
+		{
+			content: "x".repeat(2_000),
+			nonce: discordDeliveryNonce("delivery-1", 0),
+			enforceNonce: true,
+		},
+		{
+			content: "y",
+			nonce: discordDeliveryNonce("delivery-1", 1),
+			enforceNonce: true,
+		},
 	]);
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
@@ -1140,13 +1720,15 @@ for (const rejectionCode of [undefined, 50035, "50035"]) {
 				const upload = {
 					content: caption.slice(0, 2_000),
 					files: [expect.objectContaining({ name: "report.txt", attachment: bytes })],
+					nonce: discordDeliveryNonce("delivery-1", 0),
+					enforceNonce: true,
 				};
 				expect(attempts).toEqual([
 					...(rejectionCode === undefined
 						? []
 						: [{ ...upload, reply: { messageReference: "invalid-reference", failIfNotExists: false } }]),
 					upload,
-					...(caption ? ["x"] : []),
+					...(caption ? [{ content: "x", nonce: discordDeliveryNonce("delivery-1", 1), enforceNonce: true }] : []),
 				]);
 				expect(requests).toEqual([
 					{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "accepted-1" } },
@@ -1259,6 +1841,7 @@ test("typing indicator keeps pulsing during interim delivery and stops on final 
 
 test("an interim voice delivery refreshes typing after posting the voice message", async () => {
 	const events: string[] = [];
+	const payloads: Array<{ nonce?: string; enforceNonce?: boolean }> = [];
 	const ogg = new Uint8Array(27);
 	ogg.set([0x4f, 0x67, 0x67, 0x53]);
 	ogg[6] = 48_000 % 256;
@@ -1266,7 +1849,11 @@ test("an interim voice delivery refreshes typing after posting the voice message
 	const discord: DiscordClientLike = {
 		channels: {
 			fetch: async () => ({
-				send: async (payload: unknown) => void events.push(typeof payload === "string" ? "text" : "voice"),
+				send: async (payload: unknown) => {
+					if (typeof payload === "object" && payload !== null)
+						payloads.push(payload as { nonce?: string; enforceNonce?: boolean });
+					events.push(typeof payload === "object" && payload !== null && "flags" in payload ? "voice" : "text");
+				},
 			}),
 		},
 	};
@@ -1289,6 +1876,11 @@ test("an interim voice delivery refreshes typing after posting the voice message
 		},
 	);
 	expect(events).toEqual(["text", "typing", "voice", "typing"]);
+	expect(payloads.map((payload) => payload.nonce)).toEqual([
+		discordDeliveryNonce("delivery-1", 0),
+		discordDeliveryNonce("delivery-1", "voice"),
+	]);
+	expect(payloads.every((payload) => payload.enforceNonce === true)).toBe(true);
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
 
@@ -2656,6 +3248,133 @@ test("a bare mention opens a fallback-named thread, renamed once from the first 
 	await nameThreadFromMessage(inThread("디코 플랫 대화 옵션") as any, origin, unnamed);
 	await nameThreadFromMessage(inThread("그리고 하나 더") as any, origin, unnamed);
 	expect(renamed).toEqual(["디코 플랫 대화 옵션"]);
+});
+
+test("a mention that loses the thread race to API 160004 joins the existing thread by message id", async () => {
+	const started: string[] = [];
+	const message = threadingMessage("<@111> answer this", started);
+	message.startThread = async () => {
+		throw new DiscordAPIError(
+			{ code: RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage, message: "Thread already created" },
+			RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage,
+			400,
+			"POST",
+			"/channels/channel-1/messages/msg-1/threads",
+			{},
+		);
+	};
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const origin = await maybeCreateThreadOnMention(
+		message as any,
+		engagement,
+		discordMessageOrigin(message as any),
+		undefined,
+		new UnnamedThreads(),
+	);
+	expect(origin).toEqual({
+		platform: "discord",
+		kind: "thread",
+		conversationId: "msg-1",
+		parentId: "channel-1",
+		threadVisibility: "public",
+	});
+});
+
+test("a mention that hits discord.js MessageExistingThread joins the existing thread by message id", async () => {
+	const started: string[] = [];
+	const message = threadingMessage("<@111> answer this", started);
+	const existing = new (DiscordjsError as unknown as new (code: DiscordjsErrorCodes) => DiscordjsError)(
+		DiscordjsErrorCodes.MessageExistingThread,
+	);
+	message.startThread = async () => {
+		throw existing;
+	};
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const origin = await maybeCreateThreadOnMention(
+		message as any,
+		engagement,
+		discordMessageOrigin(message as any),
+		undefined,
+		new UnnamedThreads(),
+	);
+	expect(origin).toEqual({
+		platform: "discord",
+		kind: "thread",
+		conversationId: "msg-1",
+		parentId: "channel-1",
+		threadVisibility: "public",
+	});
+});
+
+test("a permission error creating a thread still falls back to the channel origin", async () => {
+	const started: string[] = [];
+	const message = threadingMessage("<@111> answer this", started);
+	message.startThread = async () => {
+		throw new DiscordAPIError(
+			{ code: 50_013, message: "Missing Permissions" },
+			50_013,
+			403,
+			"POST",
+			"/channels/channel-1/messages/msg-1/threads",
+			{},
+		);
+	};
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...parts: unknown[]) => {
+		errors.push(parts.map(String).join(" "));
+	};
+	try {
+		const origin = await maybeCreateThreadOnMention(
+			message as any,
+			engagement,
+			discordMessageOrigin(message as any),
+			undefined,
+			new UnnamedThreads(),
+		);
+		expect(origin).toEqual({ platform: "discord", kind: "channel", conversationId: "channel-1" });
+	} finally {
+		console.error = originalError;
+	}
+	expect(errors).toEqual([
+		"Discord thread creation failed for message msg-1 in channel channel-1: Missing Permissions",
+	]);
+});
+
+test("a thread joined after losing the creation race is never renamed by the adapter", async () => {
+	const renamed: string[] = [];
+	const started: string[] = [];
+	const message = threadingMessage("<@111>", started);
+	message.startThread = async () => {
+		throw new DiscordAPIError(
+			{ code: RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage, message: "Thread already created" },
+			RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage,
+			400,
+			"POST",
+			"/channels/channel-1/messages/msg-1/threads",
+			{},
+		);
+	};
+	const unnamed = new UnnamedThreads();
+	const engagement = engagementForMessage(message as any, { id: "111" });
+	const origin = await maybeCreateThreadOnMention(
+		message as any,
+		engagement,
+		discordMessageOrigin(message as any),
+		undefined,
+		unnamed,
+	);
+	expect(origin.kind).toBe("thread");
+	await nameThreadFromMessage(
+		{
+			content: "another bot owns this title",
+			channel: { setName: async (name: string) => void renamed.push(name) },
+		} as any,
+		origin,
+		unnamed,
+	);
+	expect(renamed).toEqual([]);
 });
 
 test("threads the adapter did not open are never renamed", async () => {

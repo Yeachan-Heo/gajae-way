@@ -1,7 +1,7 @@
 import { ProtocolError } from "./errors";
 import type { FileRef } from "./files";
 import type { OriginRef } from "./origin";
-import type { ReactionAction, ReactionRef } from "./reactions";
+import { parseReactionReply, type ReactionAction, type ReactionRef } from "./reactions";
 
 /**
  * Typed verb + event catalogs for profile v0.1. Catalogs grow additively per
@@ -61,6 +61,44 @@ export interface AdapterOwnersResult {
 	readonly recorded: true;
 	/** The set the gateway now holds: the filtered ids, or undefined when cleared. */
 	readonly ownerIds?: readonly string[];
+}
+
+/**
+ * `gateway.adapterRecovery`: an authenticated adapter reports the end of a
+ * recovery pass so the gateway can admit legacy Discord parent-channel roots
+ * after thread-origin reconciliation had its chance. The platform must match
+ * the connection's declared platform. `complete: false` records progress
+ * without releasing the hold and returns one frame-bounded page of pending
+ * roots; pass the previous result's `nextCursor` back as `cursor` until
+ * `nextCursor` is absent. A failed or replaced query page is not completion.
+ */
+export interface AdapterRecoveryParams {
+	readonly platform: string;
+	readonly complete: boolean;
+	/**
+	 * Last pending-root message id already received from the previous page.
+	 * Only valid with `complete: false` on a coordinating Discord connection.
+	 */
+	readonly cursor?: string;
+}
+
+/** A startup-held legacy Discord parent-channel root still awaiting thread reconciliation. */
+export interface PendingLegacyThreadRoot {
+	readonly messageId: string;
+	readonly channelId: string;
+}
+
+export interface AdapterRecoveryResult {
+	readonly recorded: true;
+	/**
+	 * Startup legacy roots still pending under their parent-channel origin for
+	 * this page, ordered by message id. Returned to a coordinating Discord
+	 * adapter (normally on complete: false) so recovery can reconcile roots the
+	 * persisted watermark already skipped.
+	 */
+	readonly pendingThreadRoots?: readonly PendingLegacyThreadRoot[];
+	/** Last message id in this page when more pending roots remain; `cursor` for the next query. */
+	readonly nextCursor?: string;
 }
 
 /**
@@ -262,11 +300,26 @@ export interface ChatPreflightResult {
 	readonly engaged: boolean;
 }
 
+/** One earlier message attached to a trigger as read-only reference history. */
+export interface ChatHistoryEntry {
+	/** Platform message id; unchanged so normal delivery still handles the message. */
+	readonly messageId: string;
+	readonly authorId?: string;
+	readonly authorName?: string;
+	readonly authorIsBot?: boolean;
+	/** Existing text body (attachment descriptions included; image bytes excluded). */
+	readonly body: string;
+	/** Platform event time as an ISO timestamp. */
+	readonly receivedAt: string;
+}
+
 export interface ChatSendParams {
 	readonly origin: OriginRef;
 	readonly text: string;
 	/** Prepared, bounded JPEG images attached to the prompt. */
 	readonly images?: readonly PromptImage[];
+	/** Read-only history of earlier messages in a thread this trigger joined. */
+	readonly history?: readonly ChatHistoryEntry[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
 	/** Discord backfill may acknowledge a completed message despite changed image bytes. */
@@ -660,7 +713,31 @@ export type TriggerSpec =
 			readonly command: readonly string[];
 			readonly intervalMs: number;
 			readonly coverageCheckpoints?: readonly MonitorCoverageCheckpoint[];
+			/**
+			 * Opt-in typed pre-author change check (#940). When set to "json-v1", the
+			 * allowlisted script emits a typed JSON observation on stdout and only a
+			 * complete, proven-unchanged observation skips admission and model authoring.
+			 */
+			readonly preAuthorCheck?: MonitorPreAuthorCheckMode;
 	  };
+
+export type MonitorPreAuthorCheckMode = "json-v1";
+
+export interface MonitorPreAuthorObservation {
+	readonly observedAt: string;
+	readonly outcome: "unchanged" | "changed" | "fallback";
+	readonly revision?: string;
+	readonly proofRef?: string;
+	readonly reason?: string;
+}
+
+export interface MonitorPreAuthorDiagnostic {
+	readonly processedRevision?: string;
+	readonly processedAt?: string;
+	readonly skippedTotal: number;
+	readonly lastSkippedAt?: string;
+	readonly lastObservation?: MonitorPreAuthorObservation;
+}
 
 /** Trusted operator-declared interval for an exact native notification source. */
 export interface MonitorCoverageCheckpoint {
@@ -800,6 +877,20 @@ export interface MonitorSpec {
 	 * suppressed per monitor, target origin and fact. See issue #930.
 	 */
 	readonly changeOnlyPolicy?: boolean;
+	/**
+	 * Opaque typed canonical repository identity binding this repo-followup
+	 * monitor's disposal scope. Returned forms are `:remote:<host>/<path>` for a
+	 * hosted remote, `:remote:/<owner>/<repo>` for a hostless bare token, and
+	 * `:local:<path>` for an absolute local path (including `~` expansion,
+	 * decoded `file://` URLs, and lexically resolved `.`/`..` segments; escaping
+	 * dot segments are rejected). It is not a plain `owner/repo` string. Set only
+	 * when creating the monitor from a direct local operator connection with a
+	 * server-verified operator credential (session principals, including the
+	 * configured owner's session, and token-less connections cannot bind it); the
+	 * scope is immutable for an existing monitor ID, so bind or change it by
+	 * creating a new monitor ID.
+	 */
+	readonly canonicalRepository?: string;
 	readonly enabled?: boolean;
 }
 
@@ -823,7 +914,13 @@ export interface MonitorInvalidRecord {
 	readonly loadable: boolean;
 }
 
-export interface MonitorUpdateParams extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens">> {
+/**
+ * Writable monitor fields for an existing monitor ID. Repository scope
+ * (`canonicalRepository`) is intentionally absent: it is immutable once the
+ * monitor exists, and binding or changing it requires a new monitor ID.
+ */
+export interface MonitorUpdateParams
+	extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens" | "canonicalRepository">> {
 	readonly monitorId: string;
 	/** Null clears the observed-usage roll threshold on update. */
 	readonly contextRollTokens?: number | null;
@@ -864,6 +961,46 @@ export interface MonitorEventRecovery {
 	readonly dispatchAttempts: number;
 }
 
+/**
+ * Operator resolution of a held protocol-failure settlement. The events axis is
+ * only one tool surface, so a clean scan is not proof on its own: the operator
+ * must record the evidence that the authoring turn left no committed effect on
+ * any axis before the event becomes retryable.
+ */
+export interface MonitorEventSettlementResolution {
+	readonly evidence: string;
+	/** The rescan backing this resolution walked the whole events axis without a match. */
+	readonly scan: "complete";
+	readonly resolvedAt: string;
+}
+
+/**
+ * Durable settlement state for a protocol-invalid authoring response. A turn
+ * that already committed its authored event file is terminal and must never be
+ * re-authored blindly; `idempotencyKey` is the stable key for its side effects.
+ */
+export interface MonitorEventSettlement {
+	/**
+	 * Every non-committed outcome is held terminally without replay. A complete
+	 * events-axis scan cannot prove that the turn wrote nothing to another axis
+	 * (tasks, ops), so `side_effects_unverified` is not permission to retry;
+	 * `side_effect_scan_incomplete` could not even prove the events axis clean.
+	 */
+	readonly outcome: "committed_envelope_unreadable" | "side_effects_unverified" | "side_effect_scan_incomplete";
+	readonly committed: boolean;
+	readonly idempotencyKey: string;
+	readonly eventFile?: string;
+	readonly protocolReason: ProtocolFailureReason;
+	readonly detectedAt: string;
+	/** Present only after an operator resolved the hold with evidence; permits retry. */
+	readonly resolution?: MonitorEventSettlementResolution;
+}
+
+/** Public settlement projection: operator-supplied free-form evidence never leaves the gateway. */
+export type MonitorEventSettlementPublic = Omit<MonitorEventSettlement, "resolution"> & {
+	readonly resolution?: Omit<MonitorEventSettlementResolution, "evidence">;
+};
+
 export interface MonitorTestParams {
 	readonly monitorId: string;
 	readonly eventType?: string;
@@ -894,6 +1031,8 @@ export interface MonitorEventRecord {
 	/** Procedure file versions the authoring turn was given; present once authored with declared procedure files. */
 	readonly procedure?: readonly MonitorProcedureVersion[];
 	readonly recovery?: MonitorEventRecovery;
+	/** Explicit disposition when a protocol-invalid response followed committed side effects. */
+	readonly settlement?: MonitorEventSettlementPublic;
 }
 
 /** Result of an operator action on one monitor event. */
@@ -922,6 +1061,30 @@ export const WORK_REFUSAL_CODES: ReadonlySet<string> = new Set([
 	"no_active_turn",
 	"client_ref_conflict",
 	"session_not_found",
+]);
+
+/** Settlement/terminal reason codes accepted for a work attempt and rendered in reports. */
+export const WORK_REASON_CODES: ReadonlySet<string> = new Set([
+	"end_turn",
+	"prompt_deadline_exceeded",
+	"provider_transport",
+	"cancelled",
+	"max_tokens",
+	"max_turn_requests",
+	"refusal",
+	"stopped_incomplete",
+	"sdk_failed",
+	"send_rejected",
+	"send_undelivered",
+	"terminal_missing_receipt",
+	"terminal_uncertain",
+	"session_dead",
+	"session_disowned",
+	"host_lost",
+	"recovery_indeterminate",
+	"output_unavailable",
+	"operator_abandoned",
+	"held_wait_exceeded",
 ]);
 
 /** Safe diagnostics include the redacted fallback, which is not itself proof of refusal. */
@@ -1022,6 +1185,11 @@ export type WorkStartResult =
 			readonly jobId: string;
 			readonly state: string;
 			readonly reason: string;
+			/**
+			 * Stable machine code for a hold a caller may retry after its cause clears
+			 * (`helper_jobs_live`, `helper_jobs_unknown`); absent for operator holds.
+			 */
+			readonly reasonCode?: string;
 	  };
 
 export interface WorkQueueAddParams {
@@ -1099,10 +1267,13 @@ export interface PromptStatusBody {
 
 export interface WorkStatusParams {
 	readonly name: string;
+	readonly githubAuth?: boolean;
+	readonly operatorToken?: string;
 }
 
 /** Read-only durable snapshot plus a matching-binding live operation query. */
 export interface WorkStatusResult {
+	readonly githubAuth?: "authenticated" | "unauthenticated" | "unavailable";
 	readonly disposition?: WorkDisposition;
 	readonly jobId: string;
 	readonly state: string;
@@ -1277,7 +1448,23 @@ export interface WorkDisposition {
 	readonly evidence: string;
 	readonly at: string;
 	readonly priorState: "awaiting_operator";
+	/**
+	 * Present only when a local operator disposed a disowned session with
+	 * `acceptUnprovenExit`; execution end was not proven. Absent when proof exists.
+	 */
+	readonly executionEndUnproven?: true;
 }
+/**
+ * Dispose an unbound `awaiting_operator` obligation with an ended attempt.
+ * Disposal authority is derived from the server-verified connection identity,
+ * never from the `callerSessionId` routing hint. Only the owning conversation,
+ * a verified local-operator connection (direct connection authenticated with
+ * the operator credential, without a session token or adapter declaration),
+ * or an operator-authorized repo-followup monitor session whose canonical
+ * repository identity matches the lane's persisted repository prove
+ * authorization. A repository-less lane (no persisted `lane.repository`) cannot
+ * be disposed by a monitor session.
+ */
 export interface WorkDisposeParams {
 	readonly name: string;
 	readonly opRef: string;
@@ -1286,12 +1473,47 @@ export interface WorkDisposeParams {
 	readonly key: string;
 	readonly callerSessionId?: string;
 	readonly dryRun?: boolean;
+	/**
+	 * Verified-local-operator-only explicit override for a disowned session with
+	 * unknown liveness. Records an unproven execution-end disposition instead of
+	 * refusing; session, adapter and token-less connections are rejected.
+	 */
+	readonly acceptUnprovenExit?: boolean;
 }
 export interface WorkDisposeResult {
 	readonly jobId: string;
 	readonly eligible: true;
 	readonly dryRun: boolean;
 	readonly disposition: WorkDisposition;
+}
+
+export interface WorkQuarantineLiftParams {
+	readonly name: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly dryRun?: boolean;
+	/** Operator credential; session callers are rejected even when it is valid. */
+	readonly operatorToken: string;
+}
+
+export interface WorkQuarantineLift {
+	readonly liftId: number;
+	readonly subjectId: string;
+	readonly quarantineCutoverId: string;
+	readonly cutoverSeq: number;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly at: string;
+}
+
+export interface WorkQuarantineLiftResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly lift: WorkQuarantineLift;
 }
 
 /**
@@ -1336,7 +1558,13 @@ export interface LaneCapacityDetail {
  * op identities.
  */
 export type WorkRunResult =
-	| { readonly held: true; readonly jobId: string; readonly state: string; readonly reason: string }
+	| {
+			readonly held: true;
+			readonly jobId: string;
+			readonly state: string;
+			readonly reason: string;
+			readonly reasonCode?: string;
+	  }
 	| {
 			readonly held: false;
 			readonly text: string;
@@ -1978,6 +2206,7 @@ export interface VerbCatalogV01 {
 	 * (revocation; lookup failures resolve undefined, never a stale set).
 	 */
 	"gateway.adapterOwners": { params: AdapterOwnersParams; result: AdapterOwnersResult };
+	"gateway.adapterRecovery": { params: AdapterRecoveryParams; result: AdapterRecoveryResult };
 	"gateway.reloadConfig": { params: undefined; result: ConfigReloadResult };
 	"chat.send": { params: ChatSendParams; result: ChatSendResult };
 	"chat.preflight": { params: ChatPreflightParams; result: ChatPreflightResult };
@@ -2012,6 +2241,8 @@ export interface VerbCatalogV01 {
 			readonly coverage?: MonitorCoverageState & { nextOffset?: number };
 			/** Present once a cron catch-up sweep has refused slots under its age/count policy. */
 			readonly catchUp?: MonitorCatchUpDiagnostic;
+			/** Present for monitors with an opt-in pre-author change check once observed. */
+			readonly preAuthor?: MonitorPreAuthorDiagnostic;
 		};
 	};
 	"monitor.test": { params: MonitorTestParams; result: { readonly eventId: string } };
@@ -2031,6 +2262,10 @@ export interface VerbCatalogV01 {
 	};
 	"monitor.retry": {
 		params: { readonly eventId: string };
+		result: MonitorEventOperatorResult;
+	};
+	"monitor.resolve": {
+		params: { readonly eventId: string; readonly evidence: string; readonly operatorToken?: string };
 		result: MonitorEventOperatorResult;
 	};
 	"monitor.remove": { params: { readonly monitorId: string }; result: { readonly removed: true } };
@@ -2080,6 +2315,7 @@ export interface VerbCatalogV01 {
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
 	"work.dispose": { params: WorkDisposeParams; result: WorkDisposeResult };
+	"work.quarantine.lift": { params: WorkQuarantineLiftParams; result: WorkQuarantineLiftResult };
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
@@ -2107,6 +2343,7 @@ export const VERBS_V01 = [
 	"gateway.restart.terminalDeliveries",
 	"gateway.restart.cancel",
 	"gateway.adapterOwners",
+	"gateway.adapterRecovery",
 	"chat.send",
 	"chat.preflight",
 	"chat.edit",
@@ -2127,6 +2364,7 @@ export const VERBS_V01 = [
 	"monitor.test",
 	"monitor.settle",
 	"monitor.retry",
+	"monitor.resolve",
 	"monitor.remove",
 	"ops.backup",
 	"ops.redeliver",
@@ -2147,6 +2385,7 @@ export const VERBS_V01 = [
 	"work.jobs",
 	"work.retire",
 	"work.dispose",
+	"work.quarantine.lift",
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",
@@ -2187,10 +2426,36 @@ export function isSilenceToken(text: string): boolean {
 }
 
 /**
- * Markdown code: closed fenced blocks, then inline spans of any backtick run
- * length. Text inside code is quoted, never a directive.
+ * Markdown code: closed backtick blocks (which chat clients also open mid-line),
+ * closed tilde blocks, then inline spans of any backtick run length. An unclosed
+ * fence is prose, so a stray one cannot turn a later silent part into visible text.
  */
-const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
+const MARKDOWN_CODE = /(`{3,})[\s\S]*?\1`*|^[ \t>]*(~{3,})[^\n]*\n[\s\S]*?^[ \t>]*\2~*[ \t]*\r?$|(`+)[^\n]*?\3/gm;
+
+/** Offsets of Markdown code; control tokens inside it are quoted text. */
+export function markdownCodeRanges(text: string): Array<readonly [number, number]> {
+	return [...text.matchAll(MARKDOWN_CODE)].map((match) => [match.index, match.index + match[0].length] as const);
+}
+
+/**
+ * Split a reply on `[BREAK]` delimiters outside Markdown code. Quoted examples
+ * keep their literal marker so a fenced `[BREAK]`/`[SILENT]` example cannot
+ * promote the text after the fence into a silent fragment.
+ */
+export function splitBreakParts(text: string): string[] {
+	const code = markdownCodeRanges(text);
+	const insideCode = (at: number) => code.some(([start, end]) => at >= start && at < end);
+	const parts: string[] = [];
+	let last = 0;
+	for (const match of text.matchAll(/\n\s*\[BREAK\]\s*\n?/g)) {
+		const marker = match.index + match[0].indexOf("[BREAK]");
+		if (insideCode(marker)) continue;
+		parts.push(text.slice(last, match.index));
+		last = match.index + match[0].length;
+	}
+	parts.push(text.slice(last));
+	return parts;
+}
 
 /**
  * Embedded marker grammar; inspect original content before clipping.
@@ -2204,33 +2469,92 @@ const MARKDOWN_CODE = /```[\s\S]*?```|(`+)[^\n]*?\1/g;
  * misplaced control token never reaches the room verbatim (live leak,
  * 2026-09-02).
  *
+ * A marker that LEADS the output is the same decision even when prose follows
+ * it: the output is silent when `[SILENT]` / `[silent]` is the first
+ * non-whitespace content and is followed by whitespace, a newline, or end,
+ * including when leading recognized control tokens precede it
+ * ("[REPLY:id] [SILENT] prose"). Arbitrary bracketed labels are prose, not
+ * control syntax: "[summary] [SILENT] this is the no-delivery token" explains
+ * the marker rather than opting out. A routine report posted this way reached
+ * a chat room (live, 2026-12-30). The leading check runs on the original text,
+ * never on code-stripped text, so a marker inside or after markdown code
+ * cannot be promoted to the leading position.
+ *
  * A marker anywhere else is a mention, not a directive:
  *
  *   - inside markdown code: a reply explaining the protocol
  *     ("`[SILENT]`(답하지 않기) 같은 표시를 해석해요") is a real answer. Counting
  *     it silenced two fully written Discord replies whole (live pilot,
  *     2026-09-29);
- *   - inside a sentence, or followed by more prose: a persona that explained
- *     its own rules ("...reply with exactly [SILENT] when the message is not for
- *     you...") lost a 1,590-character answer as {"none":"silent"} (live,
- *     2026-10-12) while any occurrence counted. A marker on its own line with
- *     prose after it is the same shape (the reply went on, so the marker was
- *     not the decision to stop) and is likewise delivered.
+ *   - inside a sentence, glued to following text ("[SILENT]은 ..."), or
+ *     followed by more prose after a non-marker preamble: a persona that
+ *     explained its own rules ("...reply with exactly [SILENT] when the message
+ *     is not for you...") lost a 1,590-character answer as {"none":"silent"}
+ *     (live, 2026-10-12) while any occurrence counted. A marker on its own line
+ *     with prose before and after it is the same shape (the reply went on, so
+ *     the marker was not the decision to stop) and is likewise delivered.
  */
 const SILENCE_MARKER = /\[(?:SILENT|silent)\]/;
+const LEADING_SILENCE_TOKEN = /^\[(?:SILENT|silent)\](?=\s|$)/;
+/**
+ * Bracketed tokens the protocol actually parses. A leading silence marker may
+ * follow these prefixes ("[REPLY:id] [SILENT] prose"), but never an ordinary
+ * bracketed label such as "[summary]".
+ */
+const RECOGNIZED_CONTROL_TOKEN =
+	/^\[(?:REPLY:[^\]\s]+|(?:POST|SEND|HANDOFF|WATCH|WAKE):[^\]\n]*|SILENT|silent|NO_REPLY|NO REPLY|SHUTUP|BREAK)\]/;
+/** Reaction prefixes are accepted only as the complete validated sequence the reply parser produces. */
+const LEADING_REACTION_TOKEN = /^\[(?:REACT|UNREACT):/;
 const CLOSING_SILENCE_MARKER = /\[(?:SILENT|silent)\]\s*$/;
-const CONTROL_TOKENS_ONLY = /^(?:\s*\[[^[\]\n]*\])+\s*$/;
+
+export function hasLeadingSilenceMarker(text: string): boolean {
+	let rest = text.trimStart();
+	for (;;) {
+		if (LEADING_SILENCE_TOKEN.test(rest)) return true;
+		if (LEADING_REACTION_TOKEN.test(rest)) {
+			const reaction = parseReactionReply(rest);
+			// A malformed or disallowed reaction prefix is prose, so a later
+			// [SILENT] stays a mention rather than becoming a leading directive.
+			if (!reaction) return false;
+			rest = reaction.body.trimStart();
+			continue;
+		}
+		const control = RECOGNIZED_CONTROL_TOKEN.exec(rest);
+		if (!control) return false;
+		rest = rest.slice(control[0].length).trimStart();
+	}
+}
+
+function hasOnlyControlTokens(text: string): boolean {
+	let rest = text.trim();
+	let sawSilence = false;
+	while (rest.length > 0) {
+		if (LEADING_REACTION_TOKEN.test(rest)) {
+			const reaction = parseReactionReply(rest);
+			if (!reaction) return false;
+			rest = reaction.body.trim();
+			continue;
+		}
+		const control = RECOGNIZED_CONTROL_TOKEN.exec(rest);
+		if (!control) return false;
+		if (SILENCE_MARKER.test(control[0])) sawSilence = true;
+		rest = rest.slice(control[0].length).trim();
+	}
+	return sawSilence;
+}
 
 export function containsSilenceToken(text: string): boolean {
+	if (hasLeadingSilenceMarker(text)) return true;
 	const prose = text.replace(MARKDOWN_CODE, "");
-	return CLOSING_SILENCE_MARKER.test(prose) || (CONTROL_TOKENS_ONLY.test(prose) && SILENCE_MARKER.test(prose));
+	return CLOSING_SILENCE_MARKER.test(prose) || hasOnlyControlTokens(prose);
 }
 
 /**
  * Unified silence check: a note is silent if it is EITHER an exact match to
- * a silence token OR closes with an embedded [SILENT] marker (issue #338).
- * Use this in all delivery and recovery paths to prevent silent content from
- * leaking into deliveries while preserving authored notes in records.
+ * a silence token OR contains an embedded [SILENT] marker at the start or the
+ * end (issue #338). Use this in all delivery and recovery paths to prevent
+ * silent content from leaking into deliveries while preserving authored notes
+ * in records.
  */
 export function isSilentOutput(text: string): boolean {
 	return isSilenceToken(text) || containsSilenceToken(text);

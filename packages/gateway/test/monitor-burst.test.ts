@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
-import { MonitorPropagator } from "../src/monitors/propagate";
+import { MAX_BURST_EVENTS_PER_TURN, MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromScript } from "./session-port.fake";
@@ -33,6 +33,7 @@ test("hourly slots queued behind a stalled turn produce one newest-window report
 				(JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
 					eventId,
 					note: "recorded",
+					deliver: true,
 				})),
 			);
 		},
@@ -154,7 +155,7 @@ test.each([
 			respond: async (_, text) => {
 				const events = JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
 				submitted.push(events.map(({ eventId }) => eventId));
-				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded" })));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded", deliver: true })));
 			},
 		});
 		let claims = 0;
@@ -209,7 +210,8 @@ test("initial catch-up fences publish together and legacy mixed batches recover 
 	const now = Math.ceil(Date.now() / 60000) * 60000 + 60000;
 	const sessionPort = sessionPortFromScript({
 		bind: async () => ({ sessionId: "event-session" }),
-		respond: async (_, text) => JSON.stringify(events(text).map(({ eventId }) => ({ eventId, note: "recorded" }))),
+		respond: async (_, text) =>
+			JSON.stringify(events(text).map(({ eventId }) => ({ eventId, note: "recorded", deliver: true }))),
 	});
 	function events(text: string) {
 		return JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
@@ -295,6 +297,7 @@ test("coalesce preserves every event identity while using one authoring turn", a
 					(JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
 						eventId,
 						note: "recorded",
+						deliver: true,
 					})),
 				);
 			},
@@ -303,7 +306,7 @@ test("coalesce preserves every event identity while using one authoring turn", a
 			enqueue: () => crypto.randomUUID(),
 			enqueueExistingId: () => {
 				enqueuedIntents++;
-				if (enqueuedIntents === 200) resolveIntentsEnqueued();
+				if (enqueuedIntents === MAX_BURST_EVENTS_PER_TURN) resolveIntentsEnqueued();
 			},
 		};
 		pipeline = new MonitorPropagator({
@@ -314,12 +317,12 @@ test("coalesce preserves every event identity while using one authoring turn", a
 			delivery: new DeliveryService(database),
 			emit: () => {},
 		});
-		for (let i = 0; i < 200; i++) pipeline.submit(monitor.monitorId, "changed", { i });
+		for (let i = 0; i < MAX_BURST_EVENTS_PER_TURN; i++) pipeline.submit(monitor.monitorId, "changed", { i });
 		await intentsEnqueued;
 		await pipeline.drain();
-		expect(database.monitors.eventRows().length).toBe(200);
+		expect(database.monitors.eventRows().length).toBe(MAX_BURST_EVENTS_PER_TURN);
 		// Intents are now admitted atomically at the DB level: count durable rows.
-		expect(database.memory.rows().length).toBe(200);
+		expect(database.memory.rows().length).toBe(MAX_BURST_EVENTS_PER_TURN);
 		expect(turns).toBe(1);
 	} finally {
 		await pipeline?.drain();
@@ -340,6 +343,7 @@ test("a pre-send attach timeout pointer is retired so a newer admitted slot supe
 				(JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
 					eventId,
 					note: "recorded",
+					deliver: true,
 				})),
 			);
 		},
@@ -419,7 +423,8 @@ test("a cron period longer than the timer limit warns once in bounded chunks", a
 		trigger: { kind: "cron", schedule: "0 0 1 1 *", timezone: "UTC" },
 		eventTypes: ["changed"],
 	});
-	const now = Date.parse("2027-01-01T00:00:00Z") + 1_000;
+	// The store stamps rows with the wall clock, so the injected clock must stay ahead of it.
+	const now = Date.UTC(new Date().getUTCFullYear() + 1, 0, 1) + 1_000;
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const sessionPort = sessionPortFromScript({
@@ -431,6 +436,7 @@ test("a cron period longer than the timer limit warns once in bounded chunks", a
 				(JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
 					eventId,
 					note: "recorded",
+					deliver: true,
 				})),
 			);
 		},

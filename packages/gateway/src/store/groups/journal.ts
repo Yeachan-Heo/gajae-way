@@ -1,4 +1,5 @@
 import type { LaneJobState } from "@gajae-gateway/subsession";
+import { withMainThreadOperation } from "../../main-thread-activity";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
 import type { DeliveryDbRow } from "./outbox";
@@ -65,6 +66,7 @@ export const JOURNAL_PROJECTIONS: {
 			"coordinator_origin_key",
 			"state",
 			"attempts",
+			"handed_off",
 			"created_at",
 			"updated_at",
 			"last_error",
@@ -133,14 +135,41 @@ export class JournalGroup {
 				"SELECT entity_key, row_json FROM work_journal AS j WHERE entity = ? AND seq = (SELECT MAX(seq) FROM work_journal WHERE entity = j.entity AND entity_key = j.entity_key) ORDER BY entity_key",
 			)
 			.all(entity) as Array<{ entity_key: string; row_json: string | null }>;
+		let legacyHandoff: Map<string, number> | undefined;
 		return new Map(
 			rows.map((row) => {
 				const snapshot = row.row_json === null ? null : JSON.parse(row.row_json);
 				// Pre-v52 delivery snapshots have no provenance; never infer it from the destination.
-				if (entity === "delivery" && snapshot) snapshot.coordinator_origin_key ??= null;
+				if (entity === "delivery" && snapshot) {
+					snapshot.coordinator_origin_key ??= null;
+					if (snapshot.handed_off === undefined || snapshot.handed_off === null) {
+						legacyHandoff ??= this.#legacyDeliveryHandoff();
+						// Pre-v69 snapshots have no handoff fence. Use durable history across every
+						// snapshot and fail closed when that history cannot prove a never-handed-off row.
+						snapshot.handed_off = legacyHandoff.get(row.entity_key) ?? 1;
+					}
+				}
 				return [row.entity_key, snapshot];
 			}),
 		);
+	}
+
+	/** Legacy handoff provenance from the full journal, not just the latest snapshot. */
+	#legacyDeliveryHandoff(): Map<string, number> {
+		const rows = this.#db
+			.prepare(
+				`SELECT entity_key,
+					MAX(CASE WHEN event_type = 'delivery_queued' THEN 1 ELSE 0 END) AS queued,
+					MAX(CASE
+						WHEN row_json IS NULL THEN 1
+						WHEN COALESCE(json_extract(row_json, '$.handed_off'), 0) = 1 THEN 1
+						WHEN COALESCE(json_extract(row_json, '$.state'), 'pending') <> 'pending' THEN 1
+						WHEN COALESCE(json_extract(row_json, '$.attempts'), 0) > 0 THEN 1
+						ELSE 0 END) AS handed_off
+				FROM work_journal WHERE entity = 'delivery' GROUP BY entity_key`,
+			)
+			.all() as Array<{ entity_key: string; queued: number; handed_off: number }>;
+		return new Map(rows.map((row) => [row.entity_key, row.queued === 1 && row.handed_off === 0 ? 0 : 1]));
 	}
 
 	/**
@@ -184,36 +213,38 @@ export class JournalGroup {
 
 	/** Measure work_journal row count and on-disk footprint. Returns 0 for pre-v36 databases without work_journal table. */
 	measure(): { rowCount: number; byteSize: number } {
-		try {
-			const stats = this.#db.prepare("SELECT COUNT(*) as cnt FROM work_journal").get() as { cnt: number };
-			const rowCount = stats.cnt;
-
-			// Measure the on-disk footprint of work_journal (table + its indexes) with the dbstat
-			// virtual table. Only SQLite builds without SQLITE_ENABLE_DBSTAT_VTAB fall back to an
-			// estimate (row_json bytes + ~80 bytes of per-row column overhead).
-			let byteSize: number;
+		return withMainThreadOperation("sqlite.journal_measure", () => {
 			try {
-				const dbstatResult = this.#db
-					.prepare(
-						"SELECT COALESCE(SUM(pgsize), 0) AS size FROM dbstat WHERE name IN (SELECT name FROM sqlite_schema WHERE tbl_name = 'work_journal')",
-					)
-					.get() as { size: number };
-				byteSize = dbstatResult.size;
-			} catch {
-				const sizeStats = this.#db
-					.prepare("SELECT COALESCE(SUM(LENGTH(CAST(row_json AS BLOB))), 0) AS json_size FROM work_journal")
-					.get() as { json_size: number };
-				byteSize = sizeStats.json_size + rowCount * 80;
-			}
+				const stats = this.#db.prepare("SELECT COUNT(*) as cnt FROM work_journal").get() as { cnt: number };
+				const rowCount = stats.cnt;
 
-			return { rowCount, byteSize };
-		} catch (error) {
-			// Pre-v36 databases don't have work_journal table; report 0 for both metrics
-			if ((error as Error).message.includes("no such table")) {
-				return { rowCount: 0, byteSize: 0 };
+				// Measure the on-disk footprint of work_journal (table + its indexes) with the dbstat
+				// virtual table. Only SQLite builds without SQLITE_ENABLE_DBSTAT_VTAB fall back to an
+				// estimate (row_json bytes + ~80 bytes of per-row column overhead).
+				let byteSize: number;
+				try {
+					const dbstatResult = this.#db
+						.prepare(
+							"SELECT COALESCE(SUM(pgsize), 0) AS size FROM dbstat WHERE name IN (SELECT name FROM sqlite_schema WHERE tbl_name = 'work_journal')",
+						)
+						.get() as { size: number };
+					byteSize = dbstatResult.size;
+				} catch {
+					const sizeStats = this.#db
+						.prepare("SELECT COALESCE(SUM(LENGTH(CAST(row_json AS BLOB))), 0) AS json_size FROM work_journal")
+						.get() as { json_size: number };
+					byteSize = sizeStats.json_size + rowCount * 80;
+				}
+
+				return { rowCount, byteSize };
+			} catch (error) {
+				// Pre-v36 databases don't have work_journal table; report 0 for both metrics
+				if ((error as Error).message.includes("no such table")) {
+					return { rowCount: 0, byteSize: 0 };
+				}
+				throw error;
 			}
-			throw error;
-		}
+		});
 	}
 }
 

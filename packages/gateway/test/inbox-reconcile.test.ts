@@ -352,6 +352,44 @@ for (const noticePosted of [false, true]) {
 	});
 }
 
+test("#951 a sealed trigger with an auxiliary summon-mirror claim settles on stale reconciliation after every numeric part confirms", async () => {
+	await seed("accepted");
+	const mirrorId = "summon-mirror-answer";
+	const mirrorOrigin = "discord/channel/parent";
+	db.transaction((tx) => {
+		// The mirror receipt is linked before the terminal plan seals, matching the
+		// opted-in thread-root summon ordering.
+		db.inbox.linkSummonMirror(tx, "op-old", mirrorId);
+		for (const [part, deliveryId] of ["answer-0", "answer-1"].entries()) {
+			db.inbox.claimTerminal(tx, "op-old", part, deliveryId);
+			db.outbox.create(tx, { deliveryId, turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
+			db.outbox.confirm(tx, deliveryId);
+		}
+		db.outbox.create(tx, { deliveryId: mirrorId, turnId: "op-old", originKey: mirrorOrigin, payloadJson: "{}" });
+		db.outbox.confirm(tx, mirrorId);
+		sealTerminalPlan(db, "op-old");
+	});
+	expect(JSON.parse(db.inbox.turnRow("op-old")?.terminal_delivery_id ?? "null")).toEqual({
+		0: "answer-0",
+		1: "answer-1",
+		"summon-mirror": mirrorId,
+	});
+	// Crash after sealing and before completion: stale reconciliation must accept
+	// the sealed numeric slots and preserve the auxiliary mirror claim.
+	db.close();
+	db = await Store.open(join(home, "gateway.db"));
+	const transitions = sweep();
+	expect(transitions.some((entry) => entry.payload?.text.startsWith("[inbox unresolved]"))).toBe(false);
+	expect(db.inbox.turnRow("op-old")?.state).toBe("done");
+	expect(receipt()).toMatchObject({
+		outcome: "delivered",
+		reason: "exact_terminal_deliveries_confirmed",
+		intervention: null,
+		evidence: { turnState: "accepted", terminalDeliveryIds: ["answer-0", "answer-1"] },
+	});
+	expect(db.outbox.get(mirrorId)?.state).toBe("confirmed");
+});
+
 test("#951 a sealed trigger left pending across restart settles on sweep after every part confirms", async () => {
 	await seed("accepted");
 	db.transaction((tx) => {

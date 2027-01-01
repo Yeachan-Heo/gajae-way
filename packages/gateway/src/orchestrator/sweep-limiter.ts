@@ -53,12 +53,64 @@ const PRIORITY_RUN = 8;
  * first, except that an ordinary waiter is served after PRIORITY_RUN priority
  * grants passed it over, so neither class can starve the other.
  */
-type SlotWaiter = { readonly grant: () => void };
+type SlotWaiter = { readonly grant: () => void; cancelled?: boolean };
+
+class WaiterQueue {
+	#items: Array<SlotWaiter | undefined> = [];
+	#head = 0;
+	#live = 0;
+
+	get size(): number {
+		return this.#live;
+	}
+
+	push(waiter: SlotWaiter): void {
+		this.#items.push(waiter);
+		this.#live++;
+	}
+
+	cancel(waiter: SlotWaiter): void {
+		if (waiter.cancelled) return;
+		waiter.cancelled = true;
+		this.#live--;
+		this.#compactIfEmpty();
+	}
+
+	shift(): SlotWaiter | undefined {
+		while (this.#head < this.#items.length) {
+			const waiter = this.#items[this.#head];
+			this.#items[this.#head++] = undefined;
+			if (waiter && !waiter.cancelled) {
+				this.#live--;
+				this.#compact();
+				return waiter;
+			}
+		}
+		this.#items.length = 0;
+		this.#head = 0;
+		this.#live = 0;
+		return undefined;
+	}
+
+	#compact(): void {
+		if (this.#head > 64 && this.#head * 2 >= this.#items.length) {
+			this.#items = this.#items.slice(this.#head);
+			this.#head = 0;
+		}
+	}
+
+	#compactIfEmpty(): void {
+		if (this.#live === 0) {
+			this.#items.length = 0;
+			this.#head = 0;
+		}
+	}
+}
 
 class Slot {
 	#available: number;
-	readonly #waiting: Array<SlotWaiter> = [];
-	readonly #priority: Array<SlotWaiter> = [];
+	readonly #waiting = new WaiterQueue();
+	readonly #priority = new WaiterQueue();
 	#passedOver = 0;
 
 	constructor(capacity: number) {
@@ -66,7 +118,7 @@ class Slot {
 	}
 
 	get waiting(): boolean {
-		return this.#priority.length > 0 || this.#waiting.length > 0;
+		return this.#priority.size > 0 || this.#waiting.size > 0;
 	}
 
 	tryAcquire(): boolean {
@@ -92,8 +144,7 @@ class Slot {
 			if (timeoutMs !== undefined) {
 				timer = setTimeout(
 					() => {
-						const index = queue.indexOf(waiter);
-						if (index >= 0) queue.splice(index, 1);
+						queue.cancel(waiter);
 						reject(new SweepSlotTimeoutError(timeoutMs));
 					},
 					Math.max(0, timeoutMs),
@@ -110,11 +161,11 @@ class Slot {
 	}
 
 	#nextWaiter(): SlotWaiter | undefined {
-		if (this.#waiting.length === 0) {
+		if (this.#waiting.size === 0) {
 			this.#passedOver = 0;
 			return this.#priority.shift();
 		}
-		if (this.#priority.length > 0 && this.#passedOver < PRIORITY_RUN) {
+		if (this.#priority.size > 0 && this.#passedOver < PRIORITY_RUN) {
 			this.#passedOver++;
 			return this.#priority.shift();
 		}

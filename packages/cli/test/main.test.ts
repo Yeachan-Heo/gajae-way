@@ -26,6 +26,7 @@ import {
 } from "../src/main";
 import { restartReceiptPath } from "../src/restart-stack";
 import { installServices, resolvePath, serviceSpecs } from "../src/services";
+import { UP_USAGE } from "../src/up";
 
 async function runOpsCli(
 	command: "slo" | "cycle",
@@ -880,6 +881,59 @@ describe("service installation", () => {
 		}
 	});
 
+	test("services install skips pinned gjc installation only for the agy engine", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-services-agy-"));
+		const saved = { HOME: process.env.HOME, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };
+		const originalLog = console.log;
+		const previousExitCode = process.exitCode;
+		try {
+			process.env.HOME = home;
+			process.env.GAJAEWAY_HOME = home;
+			console.log = () => {};
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "agy" }));
+			const binDir = join(home, "bin");
+			await mkdir(binDir);
+			for (const spec of serviceSpecs()) await writeFile(join(binDir, spec.binary), "stub");
+			const writes: string[] = [];
+			let gjcInstalls = 0;
+			await main(
+				[
+					"services",
+					"repair",
+					"--bin-dir",
+					binDir,
+					"--platform",
+					"darwin",
+					"--launch-agents-dir",
+					join(home, "LaunchAgents"),
+				],
+				{
+					services: {
+						loginPathRunner: async () => "/usr/bin",
+						writeFile: async (path) => {
+							writes.push(path);
+						},
+						gjcInstallRunner: async () => {
+							gjcInstalls++;
+							return { exitCode: 1, stdout: "", stderr: "gjc install must be skipped" };
+						},
+					},
+				},
+			);
+			process.exitCode = previousExitCode;
+			expect(gjcInstalls).toBe(0);
+			expect(writes).toHaveLength(serviceSpecs().length);
+			expect(await readlink(join(home, "gjc", "current")).catch(() => undefined)).toBeUndefined();
+		} finally {
+			console.log = originalLog;
+			process.exitCode = previousExitCode;
+			for (const [key, value] of Object.entries(saved))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("services repair installs the --bin-dir manifest's pin and refuses while an update holds the lease", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-services-target-pin-"));
 		const saved = { HOME: process.env.HOME, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };
@@ -1214,6 +1268,18 @@ describe("monitor update", () => {
 		expect(result.errors).toEqual([]);
 	});
 
+	test("rejects a canonicalRepository update without connecting", async () => {
+		const result = await run(
+			[["monitor-42", "--json", '{"canonicalRepository":"acme/clawhip"}']],
+			["gateway.core", "monitor.canonical-repository"],
+		);
+		expect(result.requests).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("create a new monitor ID");
+		expect(result.exitCode).toBe(1);
+		expect(result.connections).toBe(0);
+	});
+
 	const invalidCases: Array<[string, string[]]> = [
 		["missing id", ["--enabled", "true"]],
 		["missing patch", ["monitor-42"]],
@@ -1356,6 +1422,146 @@ describe("monitor add coverage capability", () => {
 	test("sends explicit publication after capability negotiation", async () => {
 		const result = await run(["gateway.core", "monitor.publication"], publicationSpec);
 		expect(result.requests).toEqual([{ verb: "monitor.add", params: publicationSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	const canonicalRepositorySpec = {
+		name: "repo-followup-clawhip",
+		eventTypes: ["repo-followup.clawhip.hourly"],
+		trigger: { kind: "webhook", route: "" },
+		canonicalRepository: "acme/clawhip",
+	};
+
+	test("refuses canonicalRepository when the gateway did not negotiate monitor.canonical-repository", async () => {
+		const result = await run(
+			["gateway.core", "monitor.coverage", "monitor.change-only", "monitor.publication"],
+			canonicalRepositorySpec,
+		);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.canonical-repository");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.canonical-repository", async () => {
+		const ordinarySpec = {
+			name: "ordinary-canonical-repository",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends canonicalRepository after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.canonical-repository"], canonicalRepositorySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: canonicalRepositorySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	async function runUpdate(capabilities: readonly string[], patch: unknown) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const lines: string[] = [];
+		const errors: string[] = [];
+		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
+		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+			requests.push({ verb, params });
+			return { monitorId: "monitor-42" } as T;
+		};
+		client.close = async () => {};
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+		const log = spyOn(console, "log").mockImplementation((line) => {
+			lines.push(String(line));
+		});
+		const error = spyOn(console, "error").mockImplementation((line) => {
+			errors.push(String(line));
+		});
+		const previousExit = process.exitCode;
+		try {
+			await main([
+				"--socket",
+				"/test/monitor-update.sock",
+				"monitors",
+				"update",
+				"monitor-42",
+				"--json",
+				JSON.stringify(patch),
+			]);
+			return { requests, lines, errors, exitCode: process.exitCode, connections: connect.mock.calls.length };
+		} finally {
+			connect.mockRestore();
+			log.mockRestore();
+			error.mockRestore();
+			process.exitCode = previousExit ?? 0;
+		}
+	}
+
+	const preAuthorSpec = {
+		name: "pre-author",
+		eventTypes: ["source.changed"],
+		trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+	};
+
+	test("refuses trigger.preAuthorCheck on add when the gateway did not negotiate monitor.pre-author-check", async () => {
+		const result = await run(["gateway.core", "monitor.coverage", "monitor.change-only"], preAuthorSpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.pre-author-check");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary script monitor creation working without monitor.pre-author-check", async () => {
+		const ordinaryScriptSpec = {
+			name: "ordinary-script",
+			eventTypes: ["source.changed"],
+			trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000 },
+		};
+		const result = await run(["gateway.core"], ordinaryScriptSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinaryScriptSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends trigger.preAuthorCheck on add after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.pre-author-check"], preAuthorSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: preAuthorSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("refuses trigger.preAuthorCheck on update when the gateway did not negotiate monitor.pre-author-check", async () => {
+		const patch = {
+			trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+		};
+		const result = await runUpdate(["gateway.core", "monitor.change-only"], patch);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.pre-author-check");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary script trigger update working without monitor.pre-author-check", async () => {
+		const patch = { trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000 } };
+		const result = await runUpdate(["gateway.core"], patch);
+		expect(result.requests).toEqual([{ verb: "monitor.update", params: { ...patch, monitorId: "monitor-42" } }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends trigger.preAuthorCheck on update after capability negotiation", async () => {
+		const patch = {
+			trigger: { kind: "script", command: ["/bin/echo"], intervalMs: 60_000, preAuthorCheck: "json-v1" },
+		};
+		const result = await runUpdate(["gateway.core", "monitor.pre-author-check"], patch);
+		expect(result.requests).toEqual([{ verb: "monitor.update", params: { ...patch, monitorId: "monitor-42" } }]);
 		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
 		expect(result.errors).toEqual([]);
 	});
@@ -1758,6 +1964,15 @@ describe("usage guard", () => {
 		for (const command of ["bogus", "--help", "-h", "status-ish", ""]) expect(usageFor(command)).toBe(CLI_USAGE);
 	});
 
+	test("global usage lists the exact accepted up flags", () => {
+		const upStart = CLI_USAGE.indexOf("|up ");
+		const downStart = CLI_USAGE.indexOf("|down");
+		expect(upStart).toBeGreaterThanOrEqual(0);
+		expect(downStart).toBeGreaterThan(upStart);
+		const upSegment = CLI_USAGE.slice(upStart + 1, downStart);
+		expect(`usage: gajaeway ${upSegment}`).toBe(UP_USAGE);
+	});
+
 	test("every dispatchable command passes the guard", () => {
 		for (const command of COMMANDS) expect(usageFor(command)).toBeUndefined();
 	});
@@ -1786,7 +2001,7 @@ describe("usage exits the process instead of blocking", () => {
 		const result = await run([]);
 		expect(result.code).toBe(USAGE_EXIT_CODE);
 		expect(result.stderr).toContain(CLI_USAGE);
-		expect(result.stderr).toContain("work status <name> [--progress [--limit N] [--json]]");
+		expect(result.stderr).toContain("work status <name> [--github-auth | --progress [--limit N] [--json]]");
 		expect(result.stderr).toContain("ops cycle [--limit N] [--offset N] [--wait SECONDS]");
 		expect(result.stderr).toContain("[--owner ID] [--discord-app-id ID]");
 		expect(result.stdout).toBe("");
@@ -2278,6 +2493,30 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("GitHub auth status rejects old or invalid gateway responses", async () => {
+		for (const result of [{ state: "running" }, { githubAuth: "unknown" }, null]) {
+			const output = await run(["status", "fix", "--github-auth"], result);
+			expect(output.lines).toEqual([]);
+			expect(output.errors).toEqual([
+				"gateway did not return GitHub auth status; update and restart the gateway first",
+			]);
+			expect(output.exitCode).toBe(1);
+			expect(output.closed).toBe(true);
+		}
+		for (const githubAuth of ["authenticated", "unauthenticated", "unavailable"]) {
+			const result = { state: "running", githubAuth };
+			const output = await run(["status", "fix", "--github-auth"], result);
+			expect(output.lines).toEqual([JSON.stringify(result)]);
+			expect(output.errors).toEqual([]);
+			expect(output.requests).toEqual([
+				{
+					verb: "work.status",
+					params: { name: "fix", githubAuth: true, operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "" },
+				},
+			]);
+		}
+	});
+
 	const progressResult: WorkProgressResult = {
 		name: "fix",
 		jobId: "job-1",
@@ -2410,7 +2649,7 @@ describe("work operator commands", () => {
 			const output = await run(args, progressResult);
 			expect(output.connections).toBe(0);
 			expect(output.requests).toEqual([]);
-			expect(output.errors.join(" ")).toContain("status <name> [--progress [--limit N] [--json]]");
+			expect(output.errors.join(" ")).toContain("status <name> [--github-auth | --progress [--limit N] [--json]]");
 		});
 
 	test("work dispose passes explicit decision identity and dry-run without retire", async () => {
@@ -2446,6 +2685,41 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("work dispose accepts --accept-unproven-exit for local operator disposition", async () => {
+		const output = await run(
+			[
+				"dispose",
+				"fix",
+				"--op-ref",
+				"op-exact",
+				"--reason",
+				"session gone",
+				"--evidence",
+				"review:1022",
+				"--key",
+				"decision-1",
+				"--dry-run",
+				"--accept-unproven-exit",
+			],
+			{ eligible: true, dryRun: true },
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.dispose",
+				params: {
+					name: "fix",
+					opRef: "op-exact",
+					reason: "session gone",
+					evidence: "review:1022",
+					key: "decision-1",
+					dryRun: true,
+					acceptUnprovenExit: true,
+				},
+			},
+		]);
+		expect(output.closed).toBe(true);
+	});
+
 	test("work dispose missing reason never connects", async () => {
 		const output = await run(
 			["dispose", "fix", "--op-ref", "op-exact", "--evidence", "review", "--key", "decision-1"],
@@ -2453,6 +2727,68 @@ describe("work operator commands", () => {
 		);
 		expect(output.requests).toEqual([]);
 		expect(output.errors.join(" ")).toContain("--reason");
+	});
+
+	test("work quarantine lift supplies the operator credential without a caller session", async () => {
+		const result = {
+			jobId: "job-1",
+			eligible: true,
+			dryRun: true,
+			lift: {
+				liftId: 0,
+				subjectId: "job-1",
+				quarantineCutoverId: "cutover-1",
+				cutoverSeq: 1,
+				actor: "local-operator",
+				reason: "historical lane settled",
+				evidence: "review:1022",
+				key: "lift-1",
+				at: "now",
+			},
+		};
+		const operatorToken = "12".repeat(32);
+		const previousOperatorToken = process.env.GAJAEWAY_PROGRESS_TOKEN;
+		process.env.GAJAEWAY_PROGRESS_TOKEN = operatorToken;
+		const output = await run(
+			[
+				"quarantine",
+				"lift",
+				"fix",
+				"--reason",
+				"historical lane settled",
+				"--evidence",
+				"review:1022",
+				"--key",
+				"lift-1",
+				"--dry-run",
+			],
+			result,
+			"session-1",
+		).finally(() => {
+			if (previousOperatorToken === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN;
+			else process.env.GAJAEWAY_PROGRESS_TOKEN = previousOperatorToken;
+		});
+		expect(output.requests).toEqual([
+			{
+				verb: "work.quarantine.lift",
+				params: {
+					name: "fix",
+					reason: "historical lane settled",
+					evidence: "review:1022",
+					key: "lift-1",
+					dryRun: true,
+					operatorToken,
+				},
+			},
+		]);
+		expect(output.lines).toEqual([JSON.stringify(result, null, 2)]);
+		expect(output.closed).toBe(true);
+	});
+
+	test("work quarantine lift missing evidence never connects", async () => {
+		const output = await run(["quarantine", "lift", "fix", "--reason", "reviewed", "--key", "lift-1"], {});
+		expect(output.requests).toEqual([]);
+		expect(output.errors.join(" ")).toContain("--evidence");
 	});
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });
@@ -3019,6 +3355,60 @@ describe("memory async operations (#473)", () => {
 			console.log = originalLog;
 			listener.stop(true);
 			await rm(home, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("spawn dispatch", () => {
+	test("main dispatches spawn with isolated home, writes persona files, and reports valid monitor specs", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-cli-spawn-repo-"));
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-cli-spawn-home-"));
+		const userHome = await mkdtemp(join(tmpdir(), "gajaeway-cli-spawn-user-"));
+		const previousHome = process.env.GAJAEWAY_HOME;
+		const previousUserHome = process.env.HOME;
+		try {
+			process.env.GAJAEWAY_HOME = home;
+			process.env.HOME = userHome;
+			const repo = join(root, "demo-repo");
+			await mkdir(join(repo, ".git"), { recursive: true });
+			await writeFile(join(repo, "package.json"), "{}");
+			const runCommand = async (argv: readonly string[]) => {
+				const joined = argv.join(" ");
+				if (joined.includes("config --global --get user.name")) return { exitCode: 0, stdout: "CLI Tester\n" };
+				if (joined.includes("config --global --get user.email")) return { exitCode: 0, stdout: "cli@example.com\n" };
+				if (joined.includes("remote get-url")) return { exitCode: 0, stdout: "git@github.com:owner/demo-repo.git\n" };
+				if (joined.includes("branch --show-current")) return { exitCode: 0, stdout: "main\n" };
+				if (joined.includes("log ")) return { exitCode: 0, stdout: "1798500000\n" };
+				return { exitCode: 1, stdout: "" };
+			};
+			const logs: string[] = [];
+			await main(["spawn", "--scan-dir", repo, "--name", "TestEmployee", "--lang", "en", "--json"], {
+				spawn: { log: (line) => logs.push(line), runCommand, cwd: root, env: process.env },
+			});
+			expect(logs).toHaveLength(1);
+			const result = JSON.parse(logs[0] ?? "{}") as {
+				written: string[];
+				profile: {
+					ownerName: string;
+					repos: Array<{ name: string }>;
+					suggestedMonitors: Array<{ spec: { trigger: { kind: string } } }>;
+				};
+			};
+			expect(result.written).toHaveLength(4);
+			expect(result.profile.ownerName).toBe("CLI Tester");
+			expect(result.profile.repos.map((repoInfo) => repoInfo.name)).toEqual(["demo-repo"]);
+			expect(result.profile.suggestedMonitors[0]?.spec.trigger.kind).toBe("cron");
+			const userMd = await readFile(join(home, "workspace/USER.md"), "utf8");
+			expect(userMd).toContain("CLI Tester");
+			expect(userMd).toContain("demo-repo");
+		} finally {
+			if (previousHome === undefined) delete process.env.GAJAEWAY_HOME;
+			else process.env.GAJAEWAY_HOME = previousHome;
+			if (previousUserHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousUserHome;
+			await rm(root, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+			await rm(userHome, { recursive: true, force: true });
 		}
 	});
 });

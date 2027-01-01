@@ -109,3 +109,38 @@ test("frontmatterList parses inline and block lists", () => {
 	expect(frontmatterList("---\naliases:\n  - one\n  - two\n---\nx", "aliases")).toEqual(["one", "two"]);
 	expect(frontmatterList("no frontmatter", "tags")).toEqual([]);
 });
+
+test("autolinkText matches case variants and overlapping aliases in index order", () => {
+	const index = [
+		{ alias: "gajae gateway", path: "ops/gajae-gateway.md" },
+		{ alias: "gateway", path: "ops/gateway.md" },
+		{ alias: "σίσυφος", path: "people/sisyphus.md" },
+	];
+	const result = autolinkText("The GAJAE Gateway and a Gateway met ΣΊΣΥΦΟΣ.", "ops/note.md", index);
+	expect(result).toEqual({
+		text: "The [GAJAE Gateway](gajae-gateway.md) and a [Gateway](gateway.md) met [ΣΊΣΥΦΟΣ](../people/sisyphus.md).",
+		added: 3,
+	});
+});
+
+test("autolinkText cost does not scale with aliases absent from the file", () => {
+	// 10,000 aliases over 200 notes took over 10s when every alias was tried against
+	// every note; the live sweep then outlasted the liveness probe on each retry.
+	const index = Array.from({ length: 10_000 }, (_, id) => ({
+		alias: `absent canonical note ${id}`,
+		path: `ops/absent-${id}.md`,
+	}));
+	index.push({ alias: "개발가재", path: "people/gaebal-gajae.md" });
+	const text = `${"plain prose without any canonical mention. ".repeat(200)}개발가재`;
+	const startedAt = performance.now();
+	for (let note = 0; note < 200; note++) expect(autolinkText(text, `ops/note-${note}.md`, index).added).toBe(1);
+	expect(performance.now() - startedAt).toBeLessThan(3_000);
+});
+
+test("autolinkText keeps offsets when lowercasing changes the text length", () => {
+	const index = [{ alias: "alice", path: "people/alice.md" }];
+	expect(autolinkText("İİİİİİ Alice. Bob!!", "ops/note.md", index)).toEqual({
+		text: "İİİİİİ [Alice](../people/alice.md). Bob!!",
+		added: 1,
+	});
+});

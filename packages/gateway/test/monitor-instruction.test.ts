@@ -7,12 +7,13 @@ import { DeliveryService } from "../src/delivery/delivery";
 import { isAuthoredEchoSuspected } from "../src/monitors/compaction";
 import {
 	buildMonitorAuthoringPrompt,
+	MONITOR_AUTHORING_DELIVER_RULE,
 	MONITOR_AUTHORING_HEADER,
+	MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE,
 	MONITOR_AUTHORING_REPORT_RULE,
 	MonitorPropagator,
 } from "../src/monitors/propagate";
 import { MONITOR_INSTRUCTION_MAX_LENGTH, MonitorRegistry } from "../src/monitors/registry";
-import { EN_CATALOG, KO_CATALOG } from "../src/server/localization";
 import { Store } from "../src/store";
 
 import { ScriptedSessionPort } from "./session-port.fake";
@@ -75,6 +76,7 @@ async function harness(directory: string) {
 					(JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
 						eventId,
 						note: "recorded",
+						deliver: true,
 					})),
 				),
 			);
@@ -101,11 +103,46 @@ test("the authoring prompt orders execution before the report, with literal word
 	expect(lines[1]).toBe("Task: Pull the deploy queue.");
 	expect(lines[2]).toContain("Report only after the work is done");
 	expect(lines[2]).toContain("restates the task instead of reporting results is rejected");
-	expect(lines[3]).toBe(
-		`Respond ONLY with a JSON array containing exactly one {"eventId","note"} entry per event: ${JSON.stringify(events)}`,
+	expect(lines[3]).toBe(MONITOR_AUTHORING_DELIVER_RULE);
+	expect(lines[3]).toContain("This deliver rule overrides any monitor instruction");
+	expect(lines[4]).toBe(
+		`Respond ONLY with a JSON array containing exactly one {"eventId","note","deliver"} object (at most 16382 bytes of compact UTF-8 JSON, escaping included) as the entry per event: ${JSON.stringify(events)}`,
 	);
-	expect(lines).toHaveLength(4);
+	expect(lines).toHaveLength(5);
 	expect(prompt).not.toContain("Author monitor events");
+});
+
+test("manual runs of a cron monitor keep the no-wait rule without the scheduled-run wording", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-manual-nowait-"));
+	let closeDatabase: (() => void) | undefined;
+	try {
+		const { database, registry, pipeline, prompts } = await harness(directory);
+		closeDatabase = () => database.close();
+		const monitor = registry.add({
+			name: "manual-cron",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["manual.tick"],
+			burstPolicy: "serialize",
+		});
+		pipeline.submit(monitor.monitorId, "manual.tick", {});
+		await Bun.sleep(250);
+		expect(prompts).toHaveLength(1);
+		const [prompt] = prompts;
+		expect(prompt).toBeDefined();
+		if (!prompt) throw new Error("missing manual cron prompt");
+		expect(prompt).toContain("Do not wait or poll for CI, reviews, releases or work lanes to finish");
+		expect(prompt).not.toContain("runs on a schedule");
+		expect(prompt).not.toContain("next run cannot start");
+	} finally {
+		closeDatabase?.();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("scheduled cron runs keep the scheduled no-wait wording", () => {
+	const events = [{ eventId: "e-1", eventType: "tick", payload: {} }];
+	const prompt = buildMonitorAuthoringPrompt({ events, scheduled: true });
+	expect(prompt).toContain("runs on a schedule, and its next run cannot start until this turn ends");
 });
 
 test("monitor authoring prompt carries the report conversation language", async () => {
@@ -133,7 +170,10 @@ test("monitor authoring prompt carries the report conversation language", async 
 			onSend: (input, scripted) => {
 				prompts.push(input.text);
 				const events = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
-				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료" }))));
+				scripted.complete(
+					input.opRef,
+					JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료", deliver: true }))),
+				);
 			},
 		});
 		const pipeline = new MonitorPropagator({
@@ -190,7 +230,10 @@ test("monitor authoring prompt follows the publication audience language over a 
 				const match = input.text.match(/\[.*\]$/s);
 				if (!match) throw new Error("monitor prompt has no event array");
 				const events = JSON.parse(match[0]) as Array<{ eventId: string }>;
-				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료" }))));
+				scripted.complete(
+					input.opRef,
+					JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료", deliver: true }))),
+				);
 			},
 		});
 		const pipeline = new MonitorPropagator({
@@ -252,7 +295,7 @@ test("monitor publication keeps the authoring language when the target locale ch
 					}),
 				);
 				const events = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
-				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note }))));
+				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note, deliver: true }))));
 			},
 		});
 		const pipeline = new MonitorPropagator({
@@ -276,68 +319,8 @@ test("monitor publication keeps the authoring language when the target locale ch
 	}
 });
 
-test("stored-output recovery keeps the authoring language when the target locale changed", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-language-recovery-"));
-	try {
-		const database = await Store.open(join(directory, "gateway.db"));
-		const registry = new MonitorRegistry(database);
-		const target = { platform: "discord", kind: "channel", conversationId: "ko-after-authoring-room" } as const;
-		database.transaction((tx) =>
-			database.inbox.enqueue(tx, {
-				messageId: "ko-human-late",
-				originKey: originKey(target),
-				originRefJson: JSON.stringify(target),
-				body: "한국어로 결과를 보고해 주세요.",
-			}),
-		);
-		const monitor = registry.add({
-			name: "language-recovery-watch",
-			trigger: { kind: "cron", schedule: "*/5 * * * *" },
-			eventTypes: ["deploy.blocked"],
-			reportTo: target,
-			publication: { kind: "target", target: { origin: target } },
-			burstPolicy: "serialize",
-		});
-		const eventId = crypto.randomUUID();
-		const note = "The deploy is blocked on release r-1.";
-		database.transaction((tx) => {
-			database.monitors.eventCreate(tx, {
-				eventId,
-				monitorId: monitor.monitorId,
-				eventType: "deploy.blocked",
-				payloadJson: "{}",
-				firedAt: new Date().toISOString(),
-			});
-			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
-			database.core.metaSet(
-				`monitor_language_contract:${eventId}`,
-				JSON.stringify({ locale: "en", originKey: originKey(target) }),
-			);
-		});
-		const delivered: ChatMessagePayload[] = [];
-		const sessionPort = new ScriptedSessionPort();
-		const pipeline = new MonitorPropagator({
-			database,
-			registry,
-			sessionPort,
-			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
-			delivery: new DeliveryService(database),
-			emit: () => {},
-			deliver: (payload) => delivered.push(payload),
-		});
-		await pipeline.reconcile();
-		expect(sessionPort.sends).toHaveLength(0);
-		expect(delivered).toHaveLength(1);
-		expect(delivered[0]?.text).toBe(note);
-		await pipeline.drain();
-		database.close();
-	} finally {
-		await rm(directory, { recursive: true, force: true });
-	}
-});
-
-test("monitor publication withholds Korean prose bound for an English destination", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-en-guard-"));
+test("monitor publication delivers a note as written whatever its language", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-as-written-"));
 	try {
 		const database = await Store.open(join(directory, "gateway.db"));
 		const registry = new MonitorRegistry(database);
@@ -351,7 +334,7 @@ test("monitor publication withholds Korean prose bound for an English destinatio
 			}),
 		);
 		const monitor = registry.add({
-			name: "en-guard-watch",
+			name: "as-written-watch",
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
 			eventTypes: ["deploy.blocked"],
 			reportTo: target,
@@ -363,7 +346,9 @@ test("monitor publication withholds Korean prose bound for an English destinatio
 				const events = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
 				scripted.complete(
 					input.opRef,
-					JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "요약을 한국어로 전달했습니다." }))),
+					JSON.stringify(
+						events.map(({ eventId }) => ({ eventId, note: "요약을 한국어로 전달했습니다.", deliver: true })),
+					),
 				);
 			},
 		});
@@ -379,77 +364,7 @@ test("monitor publication withholds Korean prose bound for an English destinatio
 		});
 		await pipeline.submitAwaitable(monitor.monitorId, "deploy.blocked", {});
 		expect(delivered).toHaveLength(1);
-		expect(delivered[0]?.text).toBe(EN_CATALOG["reply.withheld.language"]);
-		expect(delivered[0]?.text).not.toContain("요약을");
-		await pipeline.drain();
-		database.close();
-	} finally {
-		await rm(directory, { recursive: true, force: true });
-	}
-});
-
-test("stored-output recovery revalidates against the current publication target after retargeting", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-language-retarget-"));
-	try {
-		const database = await Store.open(join(directory, "gateway.db"));
-		const registry = new MonitorRegistry(database);
-		const firstTarget = { platform: "discord", kind: "channel", conversationId: "retarget-en-room" } as const;
-		const retargeted = { platform: "discord", kind: "channel", conversationId: "retarget-ko-room" } as const;
-		database.transaction((tx) => {
-			database.inbox.enqueue(tx, {
-				messageId: "en-human",
-				originKey: originKey(firstTarget),
-				originRefJson: JSON.stringify(firstTarget),
-				body: "Please report the result here in English.",
-			});
-			database.inbox.enqueue(tx, {
-				messageId: "ko-human",
-				originKey: originKey(retargeted),
-				originRefJson: JSON.stringify(retargeted),
-				body: "한국어로 결과를 보고해 주세요.",
-			});
-		});
-		const monitor = registry.add({
-			name: "language-retarget-watch",
-			trigger: { kind: "cron", schedule: "*/5 * * * *" },
-			eventTypes: ["deploy.blocked"],
-			reportTo: firstTarget,
-			publication: { kind: "target", target: { origin: firstTarget } },
-		});
-		const eventId = crypto.randomUUID();
-		const note = "The deploy is blocked on release r-1.";
-		database.transaction((tx) => {
-			database.monitors.eventCreate(tx, {
-				eventId,
-				monitorId: monitor.monitorId,
-				eventType: "deploy.blocked",
-				payloadJson: "{}",
-				firedAt: new Date().toISOString(),
-			});
-			expect(database.monitors.authorFenced(tx, eventId, "", note, false)).toBe(true);
-			database.core.metaSet(
-				`monitor_language_contract:${eventId}`,
-				JSON.stringify({ locale: "en", originKey: originKey(firstTarget) }),
-			);
-		});
-		registry.update({
-			monitorId: monitor.monitorId,
-			publication: { kind: "target", target: { origin: retargeted } },
-		});
-		const delivered: ChatMessagePayload[] = [];
-		const pipeline = new MonitorPropagator({
-			database,
-			registry,
-			sessionPort: new ScriptedSessionPort(),
-			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
-			delivery: new DeliveryService(database),
-			emit: () => {},
-			deliver: (payload) => delivered.push(payload),
-		});
-		await pipeline.reconcile();
-		expect(delivered).toHaveLength(1);
-		expect(delivered[0]?.text).toBe(KO_CATALOG["reply.withheld.language"]);
-		expect(delivered[0]?.text).not.toContain(note);
+		expect(delivered[0]?.text).toBe("요약을 한국어로 전달했습니다.");
 		await pipeline.drain();
 		database.close();
 	} finally {
@@ -481,10 +396,10 @@ test("a monitor's instruction reaches the authoring prompt and survives a store 
 		// header and before the report rule and JSON-array response contract (#369).
 		expect(
 			prompt.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n${MONITOR_AUTHORING_DELIVER_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
-		expect(prompt).toContain('{"eventId","note"}');
+		expect(prompt).toContain('{"eventId","note","deliver"}');
 		database.close();
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -510,7 +425,7 @@ test("a monitor without an instruction gets no task segment", async () => {
 		// task segment at all.
 		expect(
 			prompts[0]!.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n${MONITOR_AUTHORING_DELIVER_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		database.close();
@@ -630,7 +545,7 @@ test("#180/#369: typed targets survive restart and echoed instructions retain ap
 				onSend: (input, scripted) => {
 					prompts.push(input.text);
 					const [event] = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
-					scripted.complete(input.opRef, JSON.stringify([{ eventId: event!.eventId, note }]));
+					scripted.complete(input.opRef, JSON.stringify([{ eventId: event!.eventId, note, deliver: true }]));
 				},
 			}),
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
@@ -673,7 +588,10 @@ test("memory.debloat: the authoring turn sees the oversized memory files scanned
 				onSend: (input, scripted) => {
 					prompts.push(input.text);
 					const [event] = JSON.parse(input.text.match(/\[\{.*\]$/s)![0]) as Array<{ eventId: string }>;
-					scripted.complete(input.opRef, JSON.stringify([{ eventId: event!.eventId, note: "[SILENT]" }]));
+					scripted.complete(
+						input.opRef,
+						JSON.stringify([{ eventId: event!.eventId, note: "Checked; nothing oversized.", deliver: false }]),
+					);
 				},
 			}),
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
@@ -689,7 +607,9 @@ test("memory.debloat: the authoring turn sees the oversized memory files scanned
 			thresholdBytes: 500,
 			oversized: [{ path: "people/big.md", bytes: 501 }],
 		});
-		expect(prompts[0]).toContain("when oversized is empty the note is [SILENT]");
+		expect(prompts[0]).toContain(
+			"when oversized is empty set deliver to false and record a short note that nothing exceeded the threshold",
+		);
 		await pipeline.drain();
 		database.close();
 	} finally {
@@ -723,7 +643,7 @@ test("#632: dated contract-only notes are terminal and never delivered", async (
 				if (!payload) throw new Error("monitor event payload is missing");
 				const [event] = JSON.parse(payload) as Array<{ eventId: string }>;
 				if (!event) throw new Error("monitor event is missing");
-				scripted.complete(input.opRef, JSON.stringify([{ eventId: event.eventId, note }]));
+				scripted.complete(input.opRef, JSON.stringify([{ eventId: event.eventId, note, deliver: true }]));
 			},
 		});
 		const pipeline = new MonitorPropagator({

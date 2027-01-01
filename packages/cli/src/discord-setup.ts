@@ -12,18 +12,53 @@ const DEVELOPER_PORTAL_URL = "https://discord.com/developers/applications";
 export const DISCORD_BOT_SCOPES = ["bot", "applications.commands"];
 
 /**
- * Discord permissions needed for the bot to function.
- * Calculated as the bitwise OR of individual permission bits.
- *
- * - SEND_MESSAGES (2048): Send messages in channels
- * - EMBED_LINKS (16384): Embed links in messages
- * - ATTACH_FILES (33554432): Attach files to messages
- * - READ_MESSAGE_HISTORY (65536): Read past messages
- * - MENTION_EVERYONE (131072): Mention @everyone, @here
- * - MANAGE_MESSAGES (8192): Manage messages (delete, etc.)
- * - ADD_REACTIONS (64): React to messages
+ * Default bot permissions: what an active human member can do in a server, plus
+ * managing channels and messages. ADMINISTRATOR, managing the server, roles,
+ * or webhooks, moderating members (kick, ban, timeout), and MANAGE_THREADS
+ * (moderator-wide access to private threads) are left out.
+ * Bits: https://docs.discord.com/developers/topics/permissions
  */
-export const DISCORD_BOT_PERMISSIONS = 2048 | 16384 | 33554432 | 65536 | 131072 | 8192 | 64;
+const DISCORD_PERMISSION_BITS = {
+	CREATE_INSTANT_INVITE: 1n << 0n,
+	MANAGE_CHANNELS: 1n << 4n,
+	ADD_REACTIONS: 1n << 6n,
+	STREAM: 1n << 9n,
+	VIEW_CHANNEL: 1n << 10n,
+	SEND_MESSAGES: 1n << 11n,
+	SEND_TTS_MESSAGES: 1n << 12n,
+	MANAGE_MESSAGES: 1n << 13n,
+	EMBED_LINKS: 1n << 14n,
+	ATTACH_FILES: 1n << 15n,
+	READ_MESSAGE_HISTORY: 1n << 16n,
+	MENTION_EVERYONE: 1n << 17n,
+	USE_EXTERNAL_EMOJIS: 1n << 18n,
+	CONNECT: 1n << 20n,
+	SPEAK: 1n << 21n,
+	USE_VAD: 1n << 25n,
+	CHANGE_NICKNAME: 1n << 26n,
+	USE_APPLICATION_COMMANDS: 1n << 31n,
+	REQUEST_TO_SPEAK: 1n << 32n,
+	CREATE_PUBLIC_THREADS: 1n << 35n,
+	CREATE_PRIVATE_THREADS: 1n << 36n,
+	USE_EXTERNAL_STICKERS: 1n << 37n,
+	SEND_MESSAGES_IN_THREADS: 1n << 38n,
+	USE_EMBEDDED_ACTIVITIES: 1n << 39n,
+	USE_SOUNDBOARD: 1n << 42n,
+	CREATE_GUILD_EXPRESSIONS: 1n << 43n,
+	CREATE_EVENTS: 1n << 44n,
+	USE_EXTERNAL_SOUNDS: 1n << 45n,
+	SEND_VOICE_MESSAGES: 1n << 46n,
+	SET_VOICE_CHANNEL_STATUS: 1n << 48n,
+	SEND_POLLS: 1n << 49n,
+	USE_EXTERNAL_APPS: 1n << 50n,
+	PIN_MESSAGES: 1n << 51n,
+	BYPASS_SLOWMODE: 1n << 52n,
+} as const;
+
+export const DISCORD_BOT_PERMISSIONS = Object.values(DISCORD_PERMISSION_BITS).reduce(
+	(all, permission) => all | permission,
+	0n,
+);
 
 /**
  * Prints step-by-step guidance for getting a Discord bot token.

@@ -1,7 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { originKey, validateOriginRef } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
+import { isSuppressedDeliveryReason } from "../store/groups/memory";
 import {
 	appendDaily,
 	CorpusWriter,
@@ -13,6 +14,7 @@ import {
 	MemoryGitTimeoutError,
 	memoryGit,
 	memoryGitVerbatim,
+	regenerateMap,
 } from "./doctrine";
 
 export interface DailyCaptureMutation {
@@ -77,6 +79,28 @@ function captureEntryMatches(content: string, intentId: string, mutation?: Daily
 	return false;
 }
 
+/** Remove every capture heading block carrying this intent id from a daily file. */
+function removeCaptureIntentEntry(content: string, intentId: string): string {
+	const marker = `${CAPTURE_INTENT_PREFIX}${intentId}`;
+	// A CRLF line keeps its `\r` here, so a rewrite leaves every other line unchanged.
+	const lines = content.split("\n");
+	const kept: string[] = [];
+	let block: string[] = [];
+	let removed = false;
+	const flush = () => {
+		if (block.length === 0) return;
+		if (block.some((line) => line === marker || line === `${marker}\r`)) removed = true;
+		else kept.push(...block);
+		block = [];
+	};
+	for (const line of lines) {
+		if (line.startsWith("## ")) flush();
+		block.push(line);
+	}
+	flush();
+	return removed ? kept.join("\n") : content;
+}
+
 class MemoryContentNotFoundError extends Error {
 	readonly reference: string;
 	readonly ageMs: number;
@@ -95,11 +119,22 @@ export type RecoveryReport = {
 	quarantined: number;
 };
 
+function resolveMemoryBatchSize(requested?: number): number {
+	if (requested !== undefined) return Math.max(1, Math.min(256, Math.floor(requested)));
+	const raw = process.env.GAJAEWAY_MEMORY_BATCH_SIZE;
+	if (!raw) return 1;
+	const parsed = Number(raw);
+	return Number.isSafeInteger(parsed) && parsed >= 1 ? Math.min(256, parsed) : 1;
+}
+
 export class MemoryClosureQueue {
 	readonly #database: Store;
 	readonly #home: string;
+	readonly #maxBatchSize: number;
 	#tail: Promise<void> = Promise.resolve();
 	#depth = 0;
+	readonly #pendingLive: Array<{ readonly id: string; readonly attemptsAtSchedule: number }> = [];
+	#liveFlushScheduled = false;
 	/** Intents whose processing failed in this process and were left for boot recovery. */
 	failures = 0;
 	#initializing: Promise<RecoveryReport> | undefined;
@@ -107,10 +142,11 @@ export class MemoryClosureQueue {
 	/** Test hook: invoked after appendDaily, before commit (for #341 regression test). */
 	readonly #afterWrite?: () => Promise<void>;
 
-	constructor(database: Store, home: string, options?: { afterWrite?: () => Promise<void> }) {
+	constructor(database: Store, home: string, options?: { afterWrite?: () => Promise<void>; maxBatchSize?: number }) {
 		this.#database = database;
 		this.#home = home;
 		this.#afterWrite = options?.afterWrite;
+		this.#maxBatchSize = resolveMemoryBatchSize(options?.maxBatchSize);
 	}
 
 	get queueDepth(): number {
@@ -118,7 +154,19 @@ export class MemoryClosureQueue {
 	}
 
 	initialize(): Promise<RecoveryReport> {
-		return this.enqueueWork(() => this.#ensureInitialized());
+		return this.enqueueWork(async () => {
+			const report = await this.#ensureInitialized();
+			await this.#purgeSuppressedCaptures();
+			return report;
+		});
+	}
+
+	/** Remove revoked cross-post captures after a delivery suppression cascade. */
+	revokeSuppressedDeliveries(): Promise<void> {
+		return this.enqueueWork(async () => {
+			await this.#ensureInitialized();
+			await this.#purgeSuppressedCaptures();
+		});
 	}
 
 	/** Adds a memory writer transaction behind all previously queued intents and writes. */
@@ -148,8 +196,98 @@ export class MemoryClosureQueue {
 		return this.#initializing;
 	}
 
+	/**
+	 * A suppressed cross-post's capture is revoked even if its intent already
+	 * reached a written or committed state. Remove its entry from every daily
+	 * file and commit the removal so prompts and memory search cannot read it.
+	 */
+	async #purgeSuppressedCaptures(): Promise<number> {
+		const intents = this.#database.memory.suppressedDeliveryIntents();
+		if (intents.length === 0) return 0;
+		const root = await initializeMemory(this.#home);
+		const intentIds = intents.map((intent) => intent.id);
+		const changedPaths = new Set<string>();
+		for (const intent of intents) {
+			for (const path of await corpusEntries(root)) {
+				if (path === "MEMORY.md") continue;
+				const file = join(root, path);
+				let content: string;
+				try {
+					content = await readFile(file, "utf8");
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+					throw error;
+				}
+				const stripped = removeCaptureIntentEntry(content, intent.id);
+				if (stripped === content) continue;
+				await writeFile(file, stripped, "utf8");
+				changedPaths.add(path);
+			}
+		}
+		// A prior attempt may have rewritten and staged the worktree before its
+		// commit failed. Those files no longer differ from HEAD in the worktree, so
+		// recover pending removals from HEAD rather than skipping the commit.
+		const pending = await this.#headPathsWithSuppressedCaptures(root, intentIds);
+		if (pending.length > 0) {
+			// A path already gone from the index is a staged deletion: the commit
+			// carries it, and `git add` would refuse it as an unknown pathspec.
+			const tracked = new Set((await memoryGitVerbatim(root, ["ls-files", "-z"])).split("\0"));
+			for (const path of pending) if (tracked.has(path)) changedPaths.add(path);
+		}
+		if (changedPaths.size > 0 || pending.length > 0) {
+			await regenerateMap(root);
+			const writer = this.getWriter(root);
+			await writer.stageFiles(...changedPaths, "MEMORY.md");
+			const commitSha = await writer.commit(`Memory revocation (${intents.length})`);
+			if (!commitSha) throw new Error("memory revocation commit produced no commit");
+		}
+		// Record revocation complete only after the removals are gone from HEAD.
+		const remaining = await this.#headPathsWithSuppressedCaptures(root, intentIds);
+		if (remaining.length > 0)
+			throw new Error(`memory revocation left suppressed captures in HEAD: ${remaining.join(", ")}`);
+		this.#database.transaction((tx) => {
+			for (const intent of intents) this.#database.memory.markSuppressedDeliveryRevoked(tx, intent.id);
+		});
+		return intents.length;
+	}
+
+	/** Daily paths in HEAD that still carry a capture block for any of these intents. */
+	async #headPathsWithSuppressedCaptures(root: string, ids: readonly string[]): Promise<string[]> {
+		const head = await this.#headCommit(root);
+		if (!head || ids.length === 0) return [];
+		let matches: string;
+		try {
+			matches = await memoryGitVerbatim(root, [
+				"grep",
+				"-l",
+				"-z",
+				"-F",
+				...ids.flatMap((id) => ["-e", `- intent-id: ${id}`]),
+				head,
+				"--",
+				"*.md",
+			]);
+		} catch (error) {
+			if (!(error instanceof Error)) throw error;
+			if (error.message.includes("memory git grep failed (exit 1,") && error.message.endsWith(": (no output)"))
+				return [];
+			throw error;
+		}
+		const paths: string[] = [];
+		const prefix = `${head}:`;
+		for (const entry of matches.split("\0")) {
+			if (!entry.startsWith(prefix)) continue;
+			const path = entry.slice(prefix.length);
+			if (!path || path === "MEMORY.md") continue;
+			const content = await memoryGitVerbatim(root, ["show", `${prefix}${path}`]);
+			if (ids.some((id) => removeCaptureIntentEntry(content, id) !== content)) paths.push(path);
+		}
+		return paths;
+	}
+
 	async #initialize(): Promise<RecoveryReport> {
 		await initializeMemory(this.#home);
+		await this.#purgeSuppressedCaptures();
 		for (const intent of this.#database.memory.openRows()) {
 			if (intent.state === "receipted") continue;
 			if (intent.state === "quarantined") {
@@ -202,23 +340,159 @@ export class MemoryClosureQueue {
 	/** Worker failures stay contained and retain non-terminal DB state for a later retry. */
 	#schedule(id: string): void {
 		const attemptsAtSchedule = this.#database.memory.get(id)?.attempts ?? 0;
+		// Preserve one-commit-per-intent ordering unless multi-intent batching is enabled (and no hooks/faults).
+		if (this.#maxBatchSize <= 1 || this.#afterWrite || process.env.GAJAEWAY_FAULT_MEMORY) {
+			void this.enqueueWork(async () => {
+				try {
+					await this.#ensureInitialized();
+					const intent = this.#database.memory.get(id);
+					if (
+						intent &&
+						intent.attempts === attemptsAtSchedule &&
+						intent.state !== "receipted" &&
+						intent.state !== "quarantined"
+					)
+						await this.#process(intent);
+				} catch (error) {
+					this.failures++;
+					const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+					console.error(`memory intent ${id} failed; left for boot recovery: ${reason}`);
+				}
+			});
+			return;
+		}
+		this.#pendingLive.push({ id, attemptsAtSchedule });
+		if (this.#liveFlushScheduled) return;
+		this.#liveFlushScheduled = true;
 		void this.enqueueWork(async () => {
-			try {
-				await this.#ensureInitialized();
-				const intent = this.#database.memory.get(id);
-				if (
-					intent &&
-					intent.attempts === attemptsAtSchedule &&
-					intent.state !== "receipted" &&
-					intent.state !== "quarantined"
-				)
-					await this.#process(intent);
-			} catch (error) {
-				this.failures++;
-				const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-				console.error(`memory intent ${id} failed; left for boot recovery: ${reason}`);
-			}
+			await this.#flushPendingLive();
 		});
+	}
+
+	async #flushPendingLive(): Promise<void> {
+		try {
+			await this.#ensureInitialized();
+			while (this.#pendingLive.length > 0) {
+				const batch = this.#pendingLive.splice(0, this.#maxBatchSize);
+				const eligible: Intent[] = [];
+				const batchIds = new Set<string>();
+				for (const item of batch) {
+					// The same intent may be scheduled more than once before this flush.
+					if (batchIds.has(item.id)) continue;
+					batchIds.add(item.id);
+					const intent = this.#database.memory.get(item.id);
+					if (
+						intent &&
+						intent.attempts === item.attemptsAtSchedule &&
+						intent.state !== "receipted" &&
+						intent.state !== "quarantined"
+					) {
+						eligible.push(intent);
+					}
+				}
+				if (eligible.length === 0) continue;
+				if (eligible.length === 1) {
+					const intent = eligible[0]!;
+					try {
+						await this.#process(intent);
+					} catch (error) {
+						this.failures++;
+						const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+						console.error(`memory intent ${intent.id} failed; left for boot recovery: ${reason}`);
+					}
+					continue;
+				}
+				// Batch-process queued live intents into ONE map check + ONE git add + ONE git commit.
+				const freshQueued = eligible.filter((intent) => intent.state === "queued" && intent.attempts === 0);
+				if (freshQueued.length === eligible.length) {
+					try {
+						await this.#processBatch(freshQueued);
+						continue;
+					} catch {
+						// Fall back to individual processing so any bad/locked intent is isolated cleanly.
+					}
+				}
+				for (const intent of eligible) {
+					const latest = this.#database.memory.get(intent.id);
+					if (!latest || latest.state === "receipted" || latest.state === "quarantined") continue;
+					try {
+						await this.#process(latest);
+					} catch (error) {
+						this.failures++;
+						const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+						console.error(`memory intent ${intent.id} failed; left for boot recovery: ${reason}`);
+					}
+				}
+			}
+		} catch (error) {
+			this.failures++;
+			const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+			console.error(`memory closure batch failed; left for boot recovery: ${reason}`);
+		} finally {
+			this.#liveFlushScheduled = false;
+			if (this.#pendingLive.length > 0) {
+				this.#liveFlushScheduled = true;
+				void this.enqueueWork(async () => {
+					await this.#flushPendingLive();
+				});
+			}
+		}
+	}
+
+	async #processBatch(intents: readonly Intent[]): Promise<void> {
+		const root = await initializeMemory(this.#home);
+		const initial = await this.#dropSuppressed(intents.map((intent) => ({ intent })));
+		if (initial.length === 0) return;
+		let parsed = initial.map(({ intent }) => ({ intent, mutation: this.#parse(intent) }));
+		this.#database.transaction((tx) => {
+			for (const { intent } of parsed) this.#database.memory.beginAttempt(tx, intent.id);
+		});
+		const paths = new Map<string, string>();
+		for (let i = 0; i < parsed.length; i++) {
+			const { intent, mutation } = parsed[i]!;
+			const rel = await appendDaily(
+				root,
+				mutation.originRefJson,
+				mutation.userText,
+				mutation.replyText,
+				intent.id,
+				intent.created_at,
+				{ skipMapRegen: i < parsed.length - 1 },
+			);
+			paths.set(intent.id, rel);
+		}
+		parsed = await this.#advanceBatch(parsed, "written");
+		if (parsed.length === 0) return;
+		await memoryGit(root, ["add", "--all", "."]);
+		const trailers = parsed.map(({ intent }) => `Gajaeway-Mutation-Id: ${intent.id}`).join("\n");
+		const writer = this.getWriter(root);
+		const commitSha = await writer.commit(`Memory mutation batch (${parsed.length})`, trailers);
+		if (!commitSha) throw new Error("memory batch commit produced no commit");
+		// Verify every intent's capture is present in the committed tree before receipting.
+		const cachedFiles = new Map<string, string>();
+		for (const { intent } of parsed) {
+			const rel = paths.get(intent.id);
+			if (rel === undefined) continue;
+			cachedFiles.set(rel, await memoryGit(root, ["show", `${commitSha}:${rel}`]));
+		}
+		for (const { intent, mutation } of parsed) {
+			let found = false;
+			for (const content of cachedFiles.values()) {
+				if (captureEntryMatches(content, intent.id, mutation)) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				const ok = await this.#hasCommittedIntentContent(root, commitSha, intent.id, mutation);
+				if (!ok) {
+					const reference = await this.#contentReference(root, intent);
+					throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
+				}
+			}
+		}
+		parsed = await this.#advanceBatch(parsed, "committed");
+		if (parsed.length > 0) parsed = await this.#advanceBatch(parsed, "receipted");
 	}
 
 	async drain(): Promise<void> {
@@ -237,7 +511,51 @@ export class MemoryClosureQueue {
 		this.recovery.receipted++;
 	}
 
+	#suppressedNow(id: string): boolean {
+		const latest = this.#database.memory.get(id);
+		return latest?.state === "quarantined" && isSuppressedDeliveryReason(latest.quarantine_reason);
+	}
+
+	async #dropSuppressed<T extends { readonly intent: Intent }>(items: readonly T[]): Promise<T[]> {
+		let active: T[] = [...items];
+		let purge = false;
+		for (;;) {
+			const filtered = active.filter((item) => !this.#suppressedNow(item.intent.id));
+			if (filtered.length < active.length) {
+				active = filtered;
+				purge = true;
+			}
+			if (!purge) return active;
+			await this.#purgeSuppressedCaptures();
+			purge = false;
+		}
+	}
+
+	async #advanceBatch<T extends { readonly intent: Intent }>(
+		items: readonly T[],
+		state: "written" | "committed" | "receipted",
+	): Promise<T[]> {
+		const active = await this.#dropSuppressed(items);
+		if (active.length > 0) {
+			this.#database.transaction((tx) => {
+				for (const item of active) {
+					if (this.#suppressedNow(item.intent.id)) continue;
+					this.#database.memory.update(tx, item.intent.id, state);
+				}
+			});
+		}
+		return this.#dropSuppressed(active);
+	}
+
+	async #isSuppressedIntent(id: string): Promise<boolean> {
+		if (!this.#suppressedNow(id)) return false;
+		await this.#purgeSuppressedCaptures();
+		return true;
+	}
+
 	async #process(intent: Intent): Promise<void> {
+		if (await this.#isSuppressedIntent(intent.id)) return;
+		const isFreshQueued = intent.state === "queued" && intent.attempts === 0 && !this.#afterWrite;
 		this.#database.transaction((tx) => this.#database.memory.beginAttempt(tx, intent.id));
 		const root = await initializeMemory(this.#home);
 		const mutation = this.#parse(intent);
@@ -255,6 +573,11 @@ export class MemoryClosureQueue {
 				intent.id,
 				intent.created_at,
 			);
+			const current = this.#database.memory.get(intent.id);
+			if (current && current.state === "quarantined" && isSuppressedDeliveryReason(current.quarantine_reason)) {
+				await this.#purgeSuppressedCaptures();
+				return;
+			}
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "written"));
 			state = "written";
 			this.#kill("after-write");
@@ -268,7 +591,7 @@ export class MemoryClosureQueue {
 		// capture. Such a trailer is not evidence of closure, so recovery falls through
 		// to the persisted payload snapshot instead of quarantining the intent forever.
 		// A valid historical trailer keeps the no-rematerialization path below.
-		const candidate = await this.#commitFor(root, intent.id);
+		const candidate = await this.#commitFor(root, intent.id, isFreshQueued ? 1 : undefined);
 		const existing =
 			candidate !== undefined && (await this.#hasCommittedIntentContent(root, candidate, intent.id, mutation))
 				? candidate
@@ -335,19 +658,23 @@ export class MemoryClosureQueue {
 				throw new MemoryContentNotFoundError(intent.id, reference, this.#intentAgeMs(intent));
 			}
 
+			if (await this.#isSuppressedIntent(intent.id)) return;
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "committed"));
 			this.#kill("after-commit");
 		}
 
+		if (await this.#isSuppressedIntent(intent.id)) return;
 		this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "receipted"));
 	}
 
 	async redriveQuarantined(now = Date.now()): Promise<number> {
 		return this.enqueueWork(async () => {
 			await this.#ensureInitialized();
+			await this.#purgeSuppressedCaptures();
 			const root = await initializeMemory(this.#home);
 			let retried = 0;
 			for (const intent of this.#database.memory.quarantinedRows()) {
+				if (isSuppressedDeliveryReason(intent.quarantine_reason)) continue;
 				if (!this.#redriveEligible(intent, now)) continue;
 				let requeued = false;
 				let current: Intent | undefined;
@@ -556,9 +883,16 @@ export class MemoryClosureQueue {
 		return value;
 	}
 
-	async #commitFor(root: string, id: string): Promise<string | undefined> {
+	async #commitFor(root: string, id: string, maxCount?: number): Promise<string | undefined> {
 		try {
-			const output = await memoryGit(root, ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
+			const args = [
+				"log",
+				...(maxCount !== undefined ? ["-n", String(maxCount)] : []),
+				"--format=%H",
+				"--grep",
+				`Gajaeway-Mutation-Id: ${id}`,
+			];
+			const output = await memoryGit(root, args);
 			return output.split("\n").find(Boolean);
 		} catch (error) {
 			if (error instanceof Error && error.message.includes("does not have any commits")) return undefined;

@@ -23,7 +23,7 @@ import { constants } from "node:fs";
 import { mkdir, open, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { preparePromptImages } from "@gajae-gateway/images";
-import type { PromptImage } from "@gajae-gateway/protocol";
+import { escapeAttachmentField, type PromptImage } from "@gajae-gateway/protocol";
 
 /** The Bot API refuses `getFile` for anything larger than this. */
 export const TELEGRAM_BOT_DOWNLOAD_LIMIT = 20 * 1024 * 1024;
@@ -157,7 +157,7 @@ export function describeTelegramAttachment(attachment: TelegramAttachment, store
 	if (attachment.kind === "voice message" || attachment.kind === "audio") {
 		if (attachment.duration !== undefined) parts.push(formatDuration(attachment.duration));
 	}
-	if (attachment.name) parts.push(attachment.name);
+	if (attachment.name) parts.push(escapeAttachmentField(attachment.name));
 	const size = formatSize(attachment.size);
 	if (size) parts.push(size);
 	parts.push("path" in stored ? stored.path : `not downloaded: ${stored.unavailable}`);
@@ -186,7 +186,7 @@ export function describeInboundBody(
 
 function describeTelegramImage(attachment: TelegramAttachment): string {
 	const parts: string[] = [attachment.kind];
-	if (attachment.name) parts.push(attachment.name);
+	if (attachment.name) parts.push(escapeAttachmentField(attachment.name));
 	const size = formatSize(attachment.size);
 	if (size) parts.push(size);
 	return `[${parts.join(" · ")}]`;

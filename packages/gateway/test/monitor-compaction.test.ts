@@ -21,7 +21,13 @@ import {
 	type NativeCompactionStatus,
 	unavailableCompactionPort,
 } from "../src/monitors/compaction";
-import { MONITOR_AUTHORING_HEADER, MONITOR_AUTHORING_REPORT_RULE, MonitorPropagator } from "../src/monitors/propagate";
+import {
+	MONITOR_AUTHORING_DELIVER_RULE,
+	MONITOR_AUTHORING_HEADER,
+	MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE,
+	MONITOR_AUTHORING_REPORT_RULE,
+	MonitorPropagator,
+} from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
 import {
@@ -266,6 +272,7 @@ function echoNotes(prompt: string): string {
 		(JSON.parse(payload) as Array<{ eventId: string }>).map(({ eventId }) => ({
 			eventId,
 			note: `note for ${eventId}`,
+			deliver: true,
 		})),
 	);
 }
@@ -1981,6 +1988,8 @@ test("authoring failures split across exactly three axes, and only context evide
 		"JSON Parse error: Unexpected identifier",
 		"authoring response omits event abc",
 		"authoring response duplicates event abc",
+		"authoring response factKey is invalid",
+		"authoring response revision is invalid",
 	])
 		expect(classifyAuthoringFailure(new Error(message))).toBe("protocol");
 	for (const message of [
@@ -2290,7 +2299,8 @@ for (const evidence of [
 ] as const) {
 	for (const restart of [false, true]) {
 		const rolled = evidence !== "incomplete body without roll";
-		test(`${rolled ? "size-tagged" : "ordinary"} ${evidence} holds through ordinary retry, exhaustion and #702 recovery${restart ? " across restart" : " in memory"}`, async () => {
+		const truncated = evidence.startsWith("incomplete body");
+		test(`${rolled ? "size-tagged" : "ordinary"} ${evidence} ${truncated ? "releases its pointer through #702 recovery" : "holds through ordinary retry, exhaustion and #702 recovery"}${restart ? " across restart" : " in memory"}`, async () => {
 			const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-tagged-output-evidence-"));
 			let active: MonitorPropagator | undefined;
 			let database: Store | undefined;
@@ -2411,8 +2421,16 @@ for (const evidence of [
 					for (let sweep = 0; sweep < 2; sweep++) {
 						await active.reconcile();
 						expect(database.monitors.eventGet(event)?.stage).toBe("failed_no_retry");
-						expect(database.core.metaGet(key)).toBe(tagged);
+						expect(database.core.metaGet(key)).toBe(truncated ? undefined : tagged);
 					}
+					expect(database.monitors.failure(event)?.code).toBe(
+						truncated ? "authoring_result_unreadable" : "authoring_turn_unresolved",
+					);
+					if (truncated)
+						expect(database.monitors.eventSettlement(event)).toMatchObject({
+							outcome: "side_effects_unverified",
+							committed: false,
+						});
 					expect(database.monitors.authoredOutput(event)).toBeUndefined();
 					expect(requests).not.toHaveBeenCalled();
 					expect(sessionPort.sendAttempts).toHaveLength(sends);
@@ -2624,14 +2642,24 @@ for (const reason of [
 			expect(database.core.metaKeysInRange("monitor_retired_session:", "monitor_retired_session;")).toEqual([]);
 			expect(database.core.metaGet(`monitor_context_budget_arm:${sessionKey}`)).toBeUndefined();
 			expect(database.core.metaGet(pointerKey)).toBe(pointer);
-			// Untagged failure-roll pointers keep origin/dev's fresh-authoring path.
 			const sends = sessionPort.sends.length;
 			expect(pipeline.retry(eventA).done).toBe(true);
 			await pipeline.reconcile();
 			for (let i = 0; i < 100 && database.monitors.authoredOutput(eventA) === undefined; i++) await Bun.sleep(1);
-			expect(database.monitors.authoredOutput(eventA)).toBe(`note for ${eventA}`);
-			expect(sessionPort.sends.slice(sends).filter((input) => input.text.includes(eventA))).toHaveLength(1);
-			expect(sessionPort.sends.filter((input) => input.opRef === saved.opRef)).toHaveLength(1);
+			if (reason === "session_busy_stalled") {
+				// A stalled roll holds an unresolved old pointer without correlated no-send proof.
+				expect(database.core.metaGet(pointerKey)).toBe(pointer);
+				expect(database.monitors.authoredOutput(eventA)).toBeUndefined();
+				expect(database.monitors.eventGet(eventA)?.stage).toBe("failed");
+				expect(database.monitors.failure(eventA)?.code).toBe("authoring_result_unreadable");
+				expect(database.monitors.failure(eventA)?.detail).toContain('"code":"output_pending"');
+				expect(sessionPort.sends.slice(sends).filter((input) => input.text.includes(eventA))).toHaveLength(0);
+			} else {
+				// Untagged failure-roll pointers keep origin/dev's fresh-authoring path.
+				expect(database.monitors.authoredOutput(eventA)).toBe(`note for ${eventA}`);
+				expect(sessionPort.sends.slice(sends).filter((input) => input.text.includes(eventA))).toHaveLength(1);
+				expect(sessionPort.sends.filter((input) => input.opRef === saved.opRef)).toHaveLength(1);
+			}
 			expect(turns.at(-1)?.sessionId).toBe("event-session-e1");
 			database.close();
 		} finally {
@@ -4328,7 +4356,9 @@ test("consecutive context failures with native compaction unavailable roll, and 
 		// Pre-failure prompts carry no digest.
 		for (const turn of turns) {
 			expect(
-				turn.prompt.startsWith(`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_REPORT_RULE}\n`),
+				turn.prompt.startsWith(
+					`${MONITOR_AUTHORING_HEADER}\nTask: ${instruction}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n`,
+				),
 			).toBe(true);
 			expect(turn.prompt).not.toContain("Context compaction");
 		}
@@ -4360,7 +4390,9 @@ test("consecutive context failures with native compaction unavailable roll, and 
 		expect(rolled.prompt).toContain(`Standing instruction: ${instruction}`);
 		for (const eventId of healthyIds) expect(rolled.prompt).toContain(`note for ${eventId}`);
 		// The response contract is still the last thing in the prompt.
-		expect(rolled.prompt).toContain('Respond ONLY with a JSON array containing exactly one {"eventId","note"}');
+		expect(rolled.prompt).toContain(
+			'Respond ONLY with a JSON array containing exactly one {"eventId","note","deliver"}',
+		);
 		const rolledEventId = rolled.prompt.match(/"eventId":"([^"]+)"/)![1]!;
 		expect(database.monitors.authoredOutput(rolledEventId)).toBe(`note for ${rolledEventId}`);
 		// Armed state consumed exactly once: the next healthy turn does not roll again.
@@ -4476,9 +4508,10 @@ test("a protocol-class failure names the violated rule and rolls only after its 
 		expect(state.lastProtocolReason).toBe("protocol_unparseable_json");
 		eventIds.push(await pipeline.submitAwaitable(monitor.monitorId, "bad.tick", { tick: 2 }));
 		// Every attempt is still reported as a contract failure, and context-class
-		// machinery is never engaged.
+		// machinery is never engaged. A clean events axis is not proof that no other
+		// axis was written, so the protocol failure is held as unverified.
 		for (const eventId of eventIds) {
-			expect(database.monitors.failure(eventId)?.code).toBe("authoring_response_invalid");
+			expect(database.monitors.failure(eventId)?.code).toBe("authoring_response_invalid_side_effects_unverified");
 		}
 		expect(compaction.calls).toHaveLength(0);
 		expect(turns.some((turn) => turn.prompt.includes("Context compaction"))).toBe(false);
@@ -4565,7 +4598,7 @@ test("a monitor with no instruction has no task segment, and rolls with a digest
 		// No task segment and no digest for an instruction-less monitor.
 		expect(
 			turns[0]!.prompt.startsWith(
-				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_REPORT_RULE}\nRespond ONLY with a JSON array`,
+				`${MONITOR_AUTHORING_HEADER}\n${MONITOR_AUTHORING_MANUAL_NO_WAIT_RULE}\n${MONITOR_AUTHORING_REPORT_RULE}\n${MONITOR_AUTHORING_DELIVER_RULE}\nRespond ONLY with a JSON array`,
 			),
 		).toBe(true);
 		empty = true;
@@ -4582,7 +4615,7 @@ test("a monitor with no instruction has no task segment, and rolls with a digest
 	}
 });
 
-test("a rolled digest skips silent notes and instruction echoes, and fills its budget from older real notes (#369)", async () => {
+test("a rolled digest skips deliver:false notes and instruction echoes, and fills its budget from older real notes (#369)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-digest-echo-"));
 	try {
 		const instruction = "Publish the blog draft and verify the live page.";
@@ -4594,9 +4627,14 @@ test("a rolled digest skips silent notes and instruction echoes, and fills its b
 				if (mode === "empty") return "";
 				if (mode === "real") return echoNotes(prompt);
 				const payload = prompt.slice(prompt.indexOf("entry per event: ") + "entry per event: ".length);
-				const note = mode === "echo" ? instruction : "[SILENT]";
+				const note =
+					mode === "echo" ? instruction : "Nothing changed; this no-delivery note reads like a real finding.";
 				return JSON.stringify(
-					(JSON.parse(payload) as Array<{ eventId: string }>).map(({ eventId }) => ({ eventId, note })),
+					(JSON.parse(payload) as Array<{ eventId: string }>).map(({ eventId }) => ({
+						eventId,
+						note,
+						deliver: mode !== "silent",
+					})),
 				);
 			},
 		});
@@ -4627,7 +4665,7 @@ test("a rolled digest skips silent notes and instruction echoes, and fills its b
 		const rolled = turns.at(-1)?.prompt ?? "";
 		expect(rolled).toContain("Context compaction");
 		expect(rolled).not.toContain(`blog.tick: ${instruction}`);
-		expect(rolled).not.toContain("[SILENT]");
+		expect(rolled).not.toContain("this no-delivery note reads like a real finding");
 		// The echoes do not consume the budget: the newest legitimate notes fill it,
 		// and the cap still holds.
 		const kept = realIds.filter((id) => rolled.includes(`blog.tick: note for ${id}`));

@@ -1,7 +1,7 @@
 /** A short-lived discovery optimization, never lifecycle or liveness evidence. */
 export const OBSERVER_SNAPSHOT_TIMEOUT_MS = 2_000;
-export const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
-const MAX_SNAPSHOT_ROWS = 20_000;
+export const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+const MAX_SNAPSHOT_ROWS = 200_000;
 
 /** Inactive session ids mapped to the idle activity stamp the broker reported for them. */
 export type ObserverSnapshot = ReadonlyMap<string, number>;

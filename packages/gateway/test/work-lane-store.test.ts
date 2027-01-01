@@ -222,11 +222,45 @@ function settleAttempt(
 function seedLinkedWakeReport(
 	f: Awaited<ReturnType<typeof fixture>>,
 	root: { readonly originKey: string; readonly origin: OriginRef } | null,
+	withSourceRuntime = true,
 ): string {
 	const childName = "child";
 	const childOpRef = "gw-child-op";
 	const childJobId = `lanejob-${Buffer.from(childName, "utf8").toString("hex")}`;
 	const reportId = workAttemptReportId(f.database.instanceId, childJobId, childOpRef);
+	if (withSourceRuntime) {
+		const childRecord = appendAttempt(
+			createLaneJobRecord({
+				jobId: childJobId,
+				branch: "main",
+				worktreePath: "/child",
+				sessionId: PARENT_SESSION,
+				now: () => new Date(START),
+			}),
+			{ opRef: childOpRef, sessionId: PARENT_SESSION, startedAt: START },
+		);
+		const childRuntime: WorkAttemptRuntime = {
+			...f.runtime,
+			opRef: childOpRef,
+			jobId: childJobId,
+			laneKey: "work-child",
+			sessionKey: "work/task/child",
+			sessionId: PARENT_SESSION,
+			cwd: "/child",
+			reportId,
+			deliveryId: workAttemptDeliveryId(f.database.instanceId, childJobId, childOpRef),
+		};
+		f.database.transaction((tx) => {
+			f.database.bindings.recordOwnedBinding(tx, {
+				authority: f.authority,
+				sessionId: PARENT_SESSION,
+				originKey: "work/task/child",
+				epoch: 0,
+				repo: "/child",
+			});
+			prepareAttempt(f.database, tx, childRuntime, childRecord);
+		});
+	}
 	f.raw
 		.query(
 			"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, 'a', ?, ?, ?, ?, 'claimed', 'wake', ?, NULL, 1, NULL, NULL, ?, ?)",
@@ -1611,6 +1645,49 @@ describe("work attempt durable transactions", () => {
 				expect(f.database.outbox.rows()).toHaveLength(0);
 			}
 			if (expectedState === "held") expect(child.hold_reason).toBe("wake_acceptance_uncertain");
+		}
+	});
+
+	test("wake_unaccepted fails closed without a child runtime for visible and unvalidated reason-prefixed silent reports", async () => {
+		for (const body of [
+			"[lane child] completed: child output",
+			"[lane child] attempt_ended: refusal: [SILENT] private prose",
+		]) {
+			const f = await fixture();
+			const linkedId = seedLinkedWakeReport(
+				f,
+				{ originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN },
+				false,
+			);
+			f.raw.query("UPDATE lane_reports SET body = ? WHERE report_id = ?").run(body, linkedId);
+			const runtime = { ...f.runtime, parent: null, wakeReportId: linkedId };
+			f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
+			const terminal = { kind: "local" as const, observedAt: END, reasonCode: "send_rejected" };
+			const staged = f.database.transaction((tx) =>
+				updateAttempt(f.database, tx, runtime.opRef, 0, {
+					terminal,
+					output: { ...runtime.output, disposition: "unavailable" },
+				}),
+			)!;
+			const closed = closeAttempt({
+				record: f.record,
+				opRef: runtime.opRef,
+				endState: "failed",
+				errorCode: "send_rejected",
+				endedAt: END,
+			});
+			const result = f.database.transaction((tx) =>
+				settleAttempt(f.database, tx, staged.opRef, staged.version, closed, {
+					terminal,
+					output: staged.output,
+					decision: "wake_unaccepted",
+					settledAt: END,
+				}),
+			);
+			expect(result?.runtime.decision).toBe("wake_unaccepted");
+			expect(f.database.work.laneReportGet(linkedId)?.state).toBe("undeliverable");
+			expect(result?.childFallback).toBeUndefined();
+			expect(f.database.outbox.rows()).toHaveLength(0);
 		}
 	});
 

@@ -1,11 +1,23 @@
 import { createHash } from "node:crypto";
 import {
-	isSilentOutput,
 	type MonitorEventRecovery,
+	type MonitorEventSettlement,
+	type MonitorEventSettlementResolution,
+	type MonitorPreAuthorDiagnostic,
 	type MonitorProtocolFailureRecord,
 	PROTOCOL_FAILURE_REASONS,
 	type ProtocolFailureReason,
 } from "@gajae-gateway/protocol";
+import {
+	deletePreAuthorEventProof,
+	type PreAuthorMonitorBinding,
+	preAuthorStateKey,
+	readPreAuthorState,
+	recordPreAuthorAuthoredProvenance,
+	recordPreAuthorSettlement,
+	resolvePreAuthorMonitorBinding,
+	toPreAuthorDiagnostic,
+} from "../../monitors/pre-author-check";
 import type { GroupDb, StoreCore } from "../core";
 import {
 	applyCoverage,
@@ -33,6 +45,44 @@ export class WebhookIdempotencyConflict extends Error {
 
 function receiptKey(scope: "webhook" | "callback" | "native", monitorId: string, key: string): string {
 	return `monitor_${scope}_receipt:${JSON.stringify([monitorId, key])}`;
+}
+
+function monitorEventSettlementKey(eventId: string): string {
+	return `monitor_event_settlement:${eventId}`;
+}
+
+const MONITOR_FAILURE_HISTORY_LIMIT = 20;
+
+function monitorProtocolFailureKey(eventId: string): string {
+	return `monitor_protocol_failure:${eventId}`;
+}
+
+interface MonitorProtocolFailureProvenance extends MonitorProtocolFailureRecord {
+	readonly responseEntryCount: number | null;
+}
+
+function parseProtocolFailureProvenance(value: unknown): MonitorProtocolFailureProvenance | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const fields = value as Record<string, unknown>;
+	if (
+		typeof fields.reason !== "string" ||
+		!(PROTOCOL_FAILURE_REASONS as readonly string[]).includes(fields.reason) ||
+		typeof fields.failedAt !== "string" ||
+		!Number.isFinite(Date.parse(fields.failedAt)) ||
+		!Number.isSafeInteger(fields.responseByteLength) ||
+		(fields.responseByteLength as number) < 0 ||
+		(fields.responseEntryCount !== null &&
+			(!Number.isSafeInteger(fields.responseEntryCount) ||
+				(fields.responseEntryCount as number) < 0 ||
+				(fields.responseEntryCount as number) > (fields.responseByteLength as number)))
+	)
+		return undefined;
+	return {
+		reason: fields.reason as ProtocolFailureReason,
+		failedAt: fields.failedAt,
+		responseByteLength: fields.responseByteLength as number,
+		responseEntryCount: fields.responseEntryCount as number | null,
+	};
 }
 
 // Canonicalize parsed JSON, including nested objects, without changing array order.
@@ -258,7 +308,7 @@ export interface MonitorFailureOptions {
  * - delivered: the batch's ledger delivery was confirmed by the adapter.
  * - authored_no_delivery: terminal — nothing will ever be delivered: the
  *   monitor has no channel target and no owner target is configured, or the
- *   authored note is a silence token. Explicit instead of `authored`-forever
+ *   authored answer persisted deliver:false. Explicit instead of `authored`-forever
  *   so the operator sees a finished state.
  * - failed_no_retry also covers an authored note whose delivery expired
  *   (`monitor_failures` code `delivery_expired`).
@@ -411,10 +461,9 @@ export class MonitorsGroup {
 			}
 			if (event.stage !== "delivered" && event.stage !== "authored_no_delivery") return true;
 			if (event.stage === "authored_no_delivery") {
-				// Silence and a completed poll without a delivery target are routine
-				// success, not failure, but they are not coverage evidence either.
-				const note = this.authoredOutput(entry.eventId);
-				if (!note?.trim() || isSilentOutput(note)) return false;
+				// A deliver:false answer and a completed poll without a delivery target are
+				// routine success, not failure, but they are not coverage evidence either.
+				if (this.authoredDeliver(entry.eventId) !== true) return false;
 			}
 			applyCoverage(state, {
 				...entry.interval,
@@ -475,6 +524,91 @@ export class MonitorsGroup {
 		const entry = state.pending.find((entry) => entry.eventId === eventId);
 		if (!entry || !this.#openCoverageGap(state, entry, reason)) return;
 		saveCoverage(this.#core, event.monitor_id, state);
+	}
+
+	preAuthorMonitorBinding(monitorId: string): PreAuthorMonitorBinding | undefined {
+		const row = this.row(monitorId);
+		if (!row) return undefined;
+		return resolvePreAuthorMonitorBinding(this.#core, row);
+	}
+
+	preAuthorConfigFingerprint(monitorId: string): string | undefined {
+		return this.preAuthorMonitorBinding(monitorId)?.configFingerprint;
+	}
+
+	#recordPreAuthorAuthored(tx: WriteTx, eventId: string, expectedDispatchFingerprint?: string): void {
+		const row = this.#db
+			.prepare("SELECT monitor_id FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { monitor_id: string } | null;
+		if (!row) return;
+		const binding = this.preAuthorMonitorBinding(row.monitor_id);
+		recordPreAuthorAuthoredProvenance(
+			this.#core,
+			row.monitor_id,
+			eventId,
+			binding?.configFingerprint,
+			expectedDispatchFingerprint,
+		);
+	}
+
+	#recordPreAuthorSettlement(
+		tx: WriteTx,
+		eventId: string,
+		nowIso = new Date().toISOString(),
+		requireAuthoredProvenance = false,
+	): void {
+		const row = this.#db
+			.prepare("SELECT monitor_id, event_type FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { monitor_id: string; event_type: string } | null;
+		if (!row) return;
+		const binding = this.preAuthorMonitorBinding(row.monitor_id);
+		const needsProvenance = requireAuthoredProvenance || this.authoredOutput(eventId) !== undefined;
+		recordPreAuthorSettlement(
+			this.#core,
+			row.monitor_id,
+			eventId,
+			row.event_type,
+			binding?.eventType,
+			binding?.configFingerprint,
+			nowIso,
+			{ requireAuthoredProvenance: needsProvenance },
+		);
+	}
+
+	#deletePreAuthorEventProof(tx: WriteTx, eventId: string): void {
+		const row = this.#db
+			.prepare("SELECT monitor_id FROM monitor_events WHERE event_id = ?")
+			.getWithWrite(tx, eventId) as { monitor_id: string } | null;
+		if (row) deletePreAuthorEventProof(this.#core, row.monitor_id, eventId);
+	}
+
+	hasOpenEvents(monitorId: string): boolean {
+		return Boolean(
+			this.#db
+				.prepare(`SELECT 1 FROM monitor_events WHERE monitor_id = ? AND ${OPEN_MONITOR_EVENT} LIMIT 1`)
+				.get(monitorId),
+		);
+	}
+
+	hasUnresolvedCoverageGap(monitorId: string): boolean {
+		return this.coverage(monitorId).gaps.some((gap) => gap.remaining.length > 0);
+	}
+
+	preAuthorDiagnostic(monitorId: string): MonitorPreAuthorDiagnostic | undefined {
+		if (this.#core.metaGet(preAuthorStateKey(monitorId)) === undefined) return undefined;
+		const currentFingerprint = this.preAuthorConfigFingerprint(monitorId);
+		if (!currentFingerprint) return undefined;
+		const state = readPreAuthorState(this.#core, monitorId);
+		if (state.configFingerprint !== currentFingerprint) {
+			return toPreAuthorDiagnostic({
+				...state,
+				processedSequence: undefined,
+				processedRevision: undefined,
+				processedEventId: undefined,
+				processedAt: undefined,
+			});
+		}
+		return toPreAuthorDiagnostic(state);
 	}
 
 	#openCoverageGap(state: CoverageState, entry: CoverageState["pending"][number], reason: string): boolean {
@@ -567,13 +701,14 @@ export class MonitorsGroup {
 			contextRollTokens?: number | null;
 			publicationJson?: string | null;
 			changeOnlyPolicy?: boolean;
+			canonicalRepository?: string | null;
 			createdAt?: string;
 		},
 	): string {
 		const createdAt = row.createdAt ?? new Date().toISOString();
 		this.#db
 			.prepare(
-				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy, canonical_repository) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
@@ -593,6 +728,7 @@ export class MonitorsGroup {
 				row.contextRollTokens ?? null,
 				row.publicationJson ?? null,
 				row.changeOnlyPolicy ? 1 : 0,
+				row.canonicalRepository ?? null,
 			);
 		return createdAt;
 	}
@@ -614,10 +750,11 @@ export class MonitorsGroup {
 		context_roll_tokens: number | null;
 		publication_json: string | null;
 		change_only_policy: number;
+		canonical_repository: string | null;
 	}> {
 		return this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy FROM monitors ORDER BY created_at",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy, canonical_repository FROM monitors ORDER BY created_at",
 			)
 			.all() as Array<{
 			monitor_id: string;
@@ -636,13 +773,14 @@ export class MonitorsGroup {
 			context_roll_tokens: number | null;
 			publication_json: string | null;
 			change_only_policy: number;
+			canonical_repository: string | null;
 		}>;
 	}
 
 	row(monitorId: string): ReturnType<MonitorsGroup["rows"]>[number] | undefined {
 		return (this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy FROM monitors WHERE monitor_id = ?",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy, canonical_repository FROM monitors WHERE monitor_id = ?",
 			)
 			.get(monitorId) ?? undefined) as ReturnType<MonitorsGroup["rows"]>[number] | undefined;
 	}
@@ -664,12 +802,13 @@ export class MonitorsGroup {
 			contextRollTokens: number | null;
 			publicationJson?: string | null;
 			changeOnlyPolicy?: boolean;
+			canonicalRepository?: string | null;
 		},
 	): boolean {
 		return (
 			this.#db
 				.prepare(
-					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ?, publication_json = ?, change_only_policy = ? WHERE monitor_id = ?",
+					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ?, publication_json = ?, change_only_policy = ?, canonical_repository = ? WHERE monitor_id = ?",
 				)
 				.run(
 					tx,
@@ -686,8 +825,15 @@ export class MonitorsGroup {
 					row.contextRollTokens,
 					row.publicationJson ?? null,
 					row.changeOnlyPolicy ? 1 : 0,
+					row.canonicalRepository ?? null,
 					row.id,
 				).changes > 0
+		);
+	}
+
+	clearModel(tx: WriteTx, monitorId: string): boolean {
+		return (
+			this.#db.prepare("UPDATE monitors SET model_json = NULL WHERE monitor_id = ?").run(tx, monitorId).changes > 0
 		);
 	}
 
@@ -949,7 +1095,10 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			0;
 		// A silent/no-target success is a recovery boundary: retain its escalation reevaluation
 		// durably with the transition so a later persistence failure or restart cannot lose it.
-		if (changed && stage === "authored_no_delivery") this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		if (changed && (stage === "delivered" || stage === "authored_no_delivery")) {
+			if (stage === "authored_no_delivery") this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+			this.#recordPreAuthorSettlement(tx, eventId, new Date(now).toISOString());
+		}
 		return changed;
 	}
 
@@ -957,6 +1106,14 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return !!this.#db
 			.prepare("SELECT 1 FROM monitor_slots WHERE monitor_id = ? AND slot_at = ? AND event_id = ?")
 			.get(row.monitor_id, row.fired_at, row.event_id);
+	}
+
+	/** Durable admission timestamp for a linked scheduled slot, unchanged by later dispatch updates. */
+	scheduledSlotCreatedAt(row: Pick<MonitorEventDbRow, "monitor_id" | "fired_at" | "event_id">): string | undefined {
+		const slot = this.#db
+			.prepare("SELECT created_at FROM monitor_slots WHERE monitor_id = ? AND slot_at = ? AND event_id = ?")
+			.get(row.monitor_id, row.fired_at, row.event_id) as { created_at: string } | undefined;
+		return slot?.created_at;
 	}
 
 	/** Whether an admitted or batched newer scheduled slot would supersede this row. */
@@ -984,6 +1141,19 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				ORDER BY fired_at DESC, rowid DESC`,
 			)
 			.all(monitorId, eventType, firedAt, batchId) as MonitorEventDbRow[];
+	}
+
+	/** Newest replayable scheduled slot for this monitor/event type, open or already terminal (never a skip). */
+	newestScheduledSlot(monitorId: string, eventType: string): MonitorEventDbRow | undefined {
+		return this.#db
+			.prepare(
+				`SELECT e.* FROM monitor_events e
+				JOIN monitor_slots s ON s.event_id = e.event_id AND s.monitor_id = e.monitor_id AND s.slot_at = e.fired_at
+				WHERE e.monitor_id = ? AND e.event_type = ? AND e.stage <> 'skipped'
+				AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = e.event_id)
+				ORDER BY e.fired_at DESC, e.rowid DESC LIMIT 1`,
+			)
+			.get(monitorId, eventType) as MonitorEventDbRow | undefined;
 	}
 
 	/** Supersede an unattempted scheduled slot only while its exact batch lease is live. */
@@ -1033,6 +1203,43 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return changed?.skipped_by ?? undefined;
 	}
 
+	/**
+	 * Supersede an unattempted persisted scheduled slot recovered after restart only
+	 * when it has no evidence of a previous dispatch or possible effect. Pointer,
+	 * lease, output, settlement, failure, attempt, and batch state all preserve the row.
+	 */
+	eventSkipAdmittedForNewerSlot(
+		tx: WriteTx,
+		eventId: string,
+		successorEventId: string,
+		now: number,
+	): string | undefined {
+		const nowIso = new Date(now).toISOString();
+		const changed = this.#db
+			.prepare(
+				`UPDATE monitor_events SET stage = 'skipped', skipped_by = ?, updated_at = ?
+				WHERE event_id = ? AND stage = 'admitted' AND dispatch_attempts = 0 AND batch_id IS NULL
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM authored_outputs WHERE event_id = monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_event_settlement:' || monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM monitor_failures WHERE event_id = monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM dispatch_leases WHERE event_id = monitor_events.event_id)
+				AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = monitor_events.event_id)
+				AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.event_id = monitor_events.event_id
+					AND s.monitor_id = monitor_events.monitor_id AND s.slot_at = monitor_events.fired_at)
+				AND EXISTS (SELECT 1 FROM monitor_events successor
+					WHERE successor.event_id = ? AND successor.monitor_id = monitor_events.monitor_id
+					AND successor.event_type = monitor_events.event_type AND successor.fired_at > monitor_events.fired_at
+					AND successor.stage <> 'skipped'
+					AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = successor.event_id))
+				RETURNING skipped_by`,
+			)
+			.getWithWrite(tx, successorEventId, nowIso, eventId, successorEventId) as { skipped_by: string } | null;
+		// A superseded slot never runs, so its coverage obligation becomes an open gap here.
+		if (changed) this.#recordCoverageFailure(eventId, "skipped");
+		return changed?.skipped_by ?? undefined;
+	}
+
 	/** Earlier scheduled slots superseded by this event, including transitive links but not overlap skips. */
 	skippedSlotWindow(eventId: string): { oldest: string; count: number } | undefined {
 		const window = this.#db
@@ -1060,9 +1267,10 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		eventId: string,
 		leaseId: string,
 		note: string,
-		noDelivery = false,
+		deliver: boolean,
 		now = Date.now(),
 		fact?: { readonly factKey: string; readonly revision: string },
+		expectedDispatchFingerprint?: string,
 	): boolean {
 		const leasePredicate =
 			leaseId === ""
@@ -1081,15 +1289,19 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			)
 			.run(
 				tx,
-				noDelivery ? "authored_no_delivery" : "authored",
+				deliver ? "authored" : "authored_no_delivery",
 				new Date(now).toISOString(),
 				eventId,
 				eventId,
 				...leaseParams,
 			).changes;
 		if (changes === 0) return false;
-		if (noDelivery) this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
-		this.authoredOutputCreate(tx, eventId, note, fact);
+		this.authoredOutputCreate(tx, eventId, note, deliver, fact);
+		this.#recordPreAuthorAuthored(tx, eventId, expectedDispatchFingerprint);
+		if (!deliver) {
+			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+			this.#recordPreAuthorSettlement(tx, eventId, new Date(now).toISOString(), true);
+		}
 		return true;
 	}
 
@@ -1195,6 +1407,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.run(tx, batchId, new Date(now).toISOString(), eventId, leaseId, new Date(now).toISOString()).changes;
 		if (changes === 0) return false;
 		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		this.#deletePreAuthorEventProof(tx, eventId);
 		this.failureRecord(tx, eventId, code, detail);
 		return true;
 	}
@@ -1234,6 +1447,10 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.run(tx, stage, batchId, new Date().toISOString(), eventId).changes;
 		if (changed > 0 && stage === "authored_no_delivery")
 			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		if (changed > 0 && (stage === "delivered" || stage === "authored_no_delivery"))
+			this.#recordPreAuthorSettlement(tx, eventId);
+		if (changed > 0 && (stage === "contract_unmet" || stage === "skipped"))
+			this.#deletePreAuthorEventProof(tx, eventId);
 		this.#recordCoverageFailure(eventId, stage);
 	}
 
@@ -1358,6 +1575,28 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		if (row.stage !== "failed" && row.stage !== "failed_no_retry")
 			return { retried: false, reason: `stage_${row.stage}` };
 		if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
+		const settlement = this.eventSettlement(eventId);
+		if (settlement?.committed === true) return { retried: false, reason: "side_effects_committed" };
+		// A legacy row with retained or possibly pruned protocol-failure history
+		// cannot be reset until classification persists a settlement; later bind
+		// failures may be the latest failure row without erasing the earlier
+		// protocol-invalid authoring response.
+		if (
+			settlement === undefined &&
+			(this.protocolFailureReason(eventId) !== undefined || this.legacyProtocolHistoryMayBePruned(eventId))
+		)
+			return { retried: false, reason: "protocol_failure_unsettled" };
+		// The events axis is one tool surface; a clean or incomplete scan is not
+		// proof that the turn wrote nothing elsewhere. Only an operator resolution
+		// records the evidence required to replay this event.
+		if (settlement !== undefined && settlement.resolution === undefined)
+			return {
+				retried: false,
+				reason:
+					settlement.outcome === "side_effect_scan_incomplete"
+						? "side_effect_scan_incomplete"
+						: "side_effects_unverified",
+			};
 		const nowIso = new Date(now).toISOString();
 		const changed = this.#db
 			.prepare(
@@ -1373,6 +1612,47 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		this.#core.metaSet(`monitor_operator_retry:${eventId}`, nowIso);
 		if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
 		return { retried: true, previousStage: row.stage };
+	}
+
+	/**
+	 * Record the operator's evidence that a held protocol-failure settlement left
+	 * no committed effect, permitting the normal retry path. The caller must have
+	 * just re-scanned the events axis and proven that scan complete and clean: a
+	 * match or an incomplete scan keeps the hold, because an events-axis miss is
+	 * not proof that an effectful tool call elsewhere wrote nothing.
+	 */
+	eventOperatorResolve(
+		tx: WriteTx,
+		eventId: string,
+		evidence: string,
+		now = Date.now(),
+	): { resolved: true; previousStage: string } | { resolved: false; reason: string } {
+		const row = this.eventGet(eventId);
+		if (!row) return { resolved: false, reason: "unknown_event" };
+		if (row.stage !== "failed" && row.stage !== "failed_no_retry")
+			return { resolved: false, reason: `stage_${row.stage}` };
+		if (this.authoredOutput(eventId) !== undefined) return { resolved: false, reason: "already_authored" };
+		const settlement = this.eventSettlement(eventId);
+		if (!settlement) return { resolved: false, reason: "no_settlement" };
+		if (settlement.committed) return { resolved: false, reason: "side_effects_committed" };
+		if (settlement.resolution) return { resolved: false, reason: "already_resolved" };
+		const trimmed = evidence.trim();
+		if (!trimmed) return { resolved: false, reason: "evidence_required" };
+		// Same bound as coverage evidence: the settlement is a durable meta row.
+		if (trimmed.length > 1000) return { resolved: false, reason: "evidence_too_long" };
+		const resolution: MonitorEventSettlementResolution = {
+			evidence: trimmed,
+			scan: "complete",
+			resolvedAt: new Date(now).toISOString(),
+		};
+		this.eventSettlementSet(eventId, { ...settlement, resolution });
+		this.failureRecord(
+			tx,
+			eventId,
+			"operator_resolved_side_effects",
+			`operator resolved held side-effect settlement idempotencyKey=${settlement.idempotencyKey} scan=complete`,
+		);
+		return { resolved: true, previousStage: row.stage };
 	}
 
 	/**
@@ -1481,17 +1761,22 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		);
 	}
 
+	/** Return the dispatch attempt of a try that provably sent nothing. */
+	eventRefundAttempt(tx: WriteTx, eventId: string): void {
+		this.#db
+			.prepare(
+				"UPDATE monitor_events SET dispatch_attempts = CASE WHEN dispatch_attempts > 0 THEN dispatch_attempts - 1 ELSE 0 END WHERE event_id = ?",
+			)
+			.run(tx, eventId);
+	}
+
 	/**
 	 * Own shutdown is not an authoring failure; return the attempt and mark its
 	 * failure row as refunded. Callers must only invoke this when the fenced
 	 * shutdown failure won the transition (`eventFencedFail` returned true).
 	 */
 	eventRefundShutdownAttempt(tx: WriteTx, eventId: string): void {
-		this.#db
-			.prepare(
-				"UPDATE monitor_events SET dispatch_attempts = CASE WHEN dispatch_attempts > 0 THEN dispatch_attempts - 1 ELSE 0 END WHERE event_id = ?",
-			)
-			.run(tx, eventId);
+		this.eventRefundAttempt(tx, eventId);
 		const latest = this.#db
 			.prepare(
 				"SELECT id FROM monitor_failures WHERE event_id = ? AND code = 'gateway_shutdown' ORDER BY id DESC LIMIT 1",
@@ -1748,6 +2033,62 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.all() as MonitorEventDbRow[];
 	}
 
+	protocolProvenance(eventId: string): MonitorProtocolFailureProvenance | undefined {
+		const raw = this.#core.metaGet(monitorProtocolFailureKey(eventId));
+		if (raw === undefined) return undefined;
+		try {
+			return parseProtocolFailureProvenance(JSON.parse(raw));
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Latest protocol-failure reason from durable provenance or retained diagnostic
+	 * history. Provenance survives failure-history pruning.
+	 */
+	protocolFailureReason(eventId: string): string | undefined {
+		const durable = this.protocolProvenance(eventId);
+		if (durable !== undefined) return durable.reason;
+		const row = this.#db
+			.prepare(
+				"SELECT protocol_reason FROM monitor_failures WHERE event_id = ? AND protocol_reason IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+			)
+			.get(eventId) as { protocol_reason?: string | null } | null;
+		return typeof row?.protocol_reason === "string" ? row.protocol_reason : undefined;
+	}
+
+	/**
+	 * A base-era event can have had its only protocol-failure row pruned from the
+	 * bounded failure history before durable provenance existed. Once the history
+	 * reaches the retention bound without provenance, absence is no longer proof
+	 * that replay is safe.
+	 */
+	legacyProtocolHistoryMayBePruned(eventId: string): boolean {
+		if (this.eventSettlement(eventId) !== undefined) return false;
+		if (this.protocolProvenance(eventId) !== undefined) return false;
+		if (this.protocolFailureReason(eventId) !== undefined) return false;
+		const row = this.#db.prepare("SELECT COUNT(*) AS count FROM monitor_failures WHERE event_id = ?").get(eventId) as {
+			count: number;
+		} | null;
+		return (row?.count ?? 0) >= MONITOR_FAILURE_HISTORY_LIMIT;
+	}
+
+	/** Terminal rows that still carry retained or possibly pruned protocol-failure provenance. */
+	terminalProtocolFailureEvents(): MonitorEventDbRow[] {
+		const rows = this.#db
+			.prepare(
+				`SELECT * FROM monitor_events WHERE stage = 'failed_no_retry' AND ${REPLAYABLE_MONITOR}
+				ORDER BY fired_at, rowid`,
+			)
+			.all() as MonitorEventDbRow[];
+		return rows.filter(
+			(row) =>
+				this.eventSettlement(row.event_id) === undefined &&
+				(this.protocolFailureReason(row.event_id) !== undefined || this.legacyProtocolHistoryMayBePruned(row.event_id)),
+		);
+	}
+
 	/**
 	 * One monitor's events that are waiting for a dispatcher: admitted, or failed
 	 * and due for another attempt. Batched and dispatched events have a turn in
@@ -1778,32 +2119,58 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	recentAuthoredNotes(
 		monitorId: string,
 		limit: number,
-	): Array<{ event_id: string; event_type: string; payload_json: string; fired_at: string; note: string }> {
-		return this.#db
-			.prepare(
-				`SELECT monitor_events.event_id AS event_id, monitor_events.event_type AS event_type, monitor_events.payload_json AS payload_json, monitor_events.fired_at AS fired_at, authored_outputs.output_text AS note FROM monitor_events JOIN authored_outputs ON authored_outputs.event_id = monitor_events.event_id WHERE monitor_events.monitor_id = ? AND monitor_events.stage <> 'contract_unmet' AND ${REPLAYABLE_MONITOR} ORDER BY monitor_events.fired_at DESC, monitor_events.rowid DESC LIMIT ?`,
-			)
-			.all(monitorId, limit) as Array<{
-			event_id: string;
-			event_type: string;
-			payload_json: string;
-			fired_at: string;
-			note: string;
-		}>;
+	): Array<{
+		event_id: string;
+		event_type: string;
+		payload_json: string;
+		fired_at: string;
+		note: string;
+		deliver: boolean;
+	}> {
+		return (
+			this.#db
+				.prepare(
+					`SELECT monitor_events.event_id AS event_id, monitor_events.event_type AS event_type, monitor_events.payload_json AS payload_json, monitor_events.fired_at AS fired_at, authored_outputs.output_text AS note, authored_outputs.deliver AS deliver FROM monitor_events JOIN authored_outputs ON authored_outputs.event_id = monitor_events.event_id WHERE monitor_events.monitor_id = ? AND monitor_events.stage <> 'contract_unmet' AND ${REPLAYABLE_MONITOR} ORDER BY monitor_events.fired_at DESC, monitor_events.rowid DESC LIMIT ?`,
+				)
+				.all(monitorId, limit) as Array<{
+				event_id: string;
+				event_type: string;
+				payload_json: string;
+				fired_at: string;
+				note: string;
+				deliver: number | null;
+			}>
+		).map((row) => ({
+			event_id: row.event_id,
+			event_type: row.event_type,
+			payload_json: row.payload_json,
+			fired_at: row.fired_at,
+			note: row.note,
+			deliver: row.deliver === 1,
+		}));
 	}
 
 	authoredOutputCreate(
 		tx: WriteTx,
 		eventId: string,
 		outputText: string,
+		deliver: boolean,
 		fact?: { readonly factKey: string; readonly revision: string },
 	): void {
 		this.#core.assertNotQuarantined("monitor", eventId);
 		this.#db
 			.prepare(
-				"INSERT INTO authored_outputs (event_id, output_text, authored_at, fact_key, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
+				"INSERT INTO authored_outputs (event_id, output_text, authored_at, fact_key, revision, deliver) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
 			)
-			.run(tx, eventId, outputText, new Date().toISOString(), fact?.factKey ?? null, fact?.revision ?? null);
+			.run(
+				tx,
+				eventId,
+				outputText,
+				new Date().toISOString(),
+				fact?.factKey ?? null,
+				fact?.revision ?? null,
+				deliver ? 1 : 0,
+			);
 	}
 
 	eventFencedSetProcedure(
@@ -1834,6 +2201,15 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		)?.output_text;
 	}
 
+	/** Stored deliver decision; null legacy rows (pre-migration) fail closed. */
+	authoredDeliver(eventId: string): boolean | undefined {
+		const row = this.#db.prepare("SELECT deliver FROM authored_outputs WHERE event_id = ?").get(eventId) as {
+			deliver: number | null;
+		} | null;
+		if (!row) return undefined;
+		return row.deliver === 1;
+	}
+
 	authoredFact(eventId: string): { factKey: string; revision: string } | undefined {
 		const row = this.#db.prepare("SELECT fact_key, revision FROM authored_outputs WHERE event_id = ?").get(eventId) as {
 			fact_key: string | null;
@@ -1851,6 +2227,58 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				)
 				.get(eventId) as MonitorFailureRow | null) ?? undefined
 		);
+	}
+
+	eventSettlement(eventId: string): MonitorEventSettlement | undefined {
+		const raw = this.#core.metaGet(monitorEventSettlementKey(eventId));
+		if (raw === undefined) return undefined;
+		try {
+			const value = JSON.parse(raw) as Record<string, unknown>;
+			if (!value || typeof value !== "object" || typeof value.committed !== "boolean") return undefined;
+			const rawOutcome = value.outcome;
+			const outcome = value.committed
+				? "committed_envelope_unreadable"
+				: rawOutcome === "side_effect_scan_incomplete"
+					? "side_effect_scan_incomplete"
+					: "side_effects_unverified";
+			// The intermediate head persisted `no_committed_side_effect` for a clean
+			// events-axis scan. That value never proved cross-axis absence, so it is
+			// read back as the held outcome instead of silently dropping the guard.
+			if (rawOutcome !== outcome && !(value.committed === false && rawOutcome === "no_committed_side_effect"))
+				return undefined;
+			if (typeof value.idempotencyKey !== "string" || !value.idempotencyKey) return undefined;
+			if (value.committed && (typeof value.eventFile !== "string" || !value.eventFile)) return undefined;
+			if (
+				typeof value.protocolReason !== "string" ||
+				!(PROTOCOL_FAILURE_REASONS as readonly string[]).includes(value.protocolReason)
+			)
+				return undefined;
+			if (typeof value.detectedAt !== "string" || !Number.isFinite(Date.parse(value.detectedAt))) return undefined;
+			let resolution: MonitorEventSettlementResolution | undefined;
+			if (value.resolution !== undefined) {
+				if (typeof value.resolution !== "object" || value.resolution === null) return undefined;
+				const fields = value.resolution as Record<string, unknown>;
+				if (typeof fields.evidence !== "string" || !fields.evidence.trim()) return undefined;
+				if (fields.scan !== "complete") return undefined;
+				if (typeof fields.resolvedAt !== "string" || !Number.isFinite(Date.parse(fields.resolvedAt))) return undefined;
+				resolution = { evidence: fields.evidence, scan: "complete", resolvedAt: fields.resolvedAt };
+			}
+			return {
+				outcome,
+				committed: value.committed,
+				idempotencyKey: value.idempotencyKey,
+				...(typeof value.eventFile === "string" ? { eventFile: value.eventFile } : {}),
+				protocolReason: value.protocolReason as ProtocolFailureReason,
+				detectedAt: value.detectedAt,
+				...(resolution === undefined ? {} : { resolution }),
+			};
+		} catch {
+			return undefined;
+		}
+	}
+
+	eventSettlementSet(eventId: string, settlement: MonitorEventSettlement): void {
+		this.#core.metaSet(monitorEventSettlementKey(eventId), JSON.stringify(settlement));
 	}
 
 	firstAttemptBindSummary(windowStart: string, windowEnd: string): MonitorFirstAttemptBindSummary {
@@ -2106,9 +2534,51 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 				options?.opRef ?? null,
 				event?.retry_budget_generation ?? null,
 			);
+		// Persist protocol-failure provenance independently of the bounded failure
+		// history so pruning can never erase the hold that blocks unsafe replay.
+		if (
+			protocolFailure &&
+			parseProtocolFailureProvenance({
+				reason: protocolFailure.reason,
+				failedAt,
+				responseByteLength: protocolFailure.responseByteLength,
+				responseEntryCount: protocolFailure.responseEntryCount,
+			}) !== undefined
+		)
+			this.#core.metaSet(
+				monitorProtocolFailureKey(eventId),
+				JSON.stringify({
+					reason: protocolFailure.reason,
+					failedAt,
+					responseByteLength: protocolFailure.responseByteLength,
+					responseEntryCount: protocolFailure.responseEntryCount,
+				}),
+			);
+		else if (this.protocolProvenance(eventId) === undefined) {
+			// Backfill legacy retained history before this insertion can prune it.
+			const legacy = this.#db
+				.prepare(
+					"SELECT protocol_reason, failed_at, response_byte_length, response_entry_count FROM monitor_failures WHERE event_id = ? AND protocol_reason IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+				)
+				.get(eventId) as {
+				protocol_reason: string | null;
+				failed_at: string;
+				response_byte_length: number | null;
+				response_entry_count: number | null;
+			} | null;
+			const provenance = legacy
+				? parseProtocolFailureProvenance({
+						reason: legacy.protocol_reason,
+						failedAt: legacy.failed_at,
+						responseByteLength: legacy.response_byte_length,
+						responseEntryCount: legacy.response_entry_count,
+					})
+				: undefined;
+			if (provenance !== undefined) this.#core.metaSet(monitorProtocolFailureKey(eventId), JSON.stringify(provenance));
+		}
 		this.#db
 			.prepare(
-				"DELETE FROM monitor_failures WHERE event_id = ? AND rowid NOT IN (SELECT rowid FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT 20)",
+				`DELETE FROM monitor_failures WHERE event_id = ? AND rowid NOT IN (SELECT rowid FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT ${MONITOR_FAILURE_HISTORY_LIMIT})`,
 			)
 			.run(tx, eventId, eventId);
 	}
@@ -2147,6 +2617,18 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 				responseEntryCount: row.response_entry_count,
 			});
 		}
+		const durable = this.protocolProvenance(eventId);
+		if (
+			durable !== undefined &&
+			!protocolFailures.some(
+				(record) =>
+					record.reason === durable.reason &&
+					record.failedAt === durable.failedAt &&
+					record.responseByteLength === durable.responseByteLength &&
+					record.responseEntryCount === durable.responseEntryCount,
+			)
+		)
+			protocolFailures.push(durable);
 		const first = protocolFailures[0];
 		if (!first) return undefined;
 		const deliveredAt = event.stage === "delivered" ? event.updated_at : null;
@@ -2166,11 +2648,21 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 	}
 
 	failures(eventIds: readonly string[]): Map<string, MonitorFailureRow> {
+		const ids = [...new Set(eventIds)];
 		const rows = new Map<string, MonitorFailureRow>();
-		for (const eventId of eventIds) {
-			const row = this.failure(eventId);
-			if (row) rows.set(eventId, row);
-		}
+		if (ids.length === 0) return rows;
+		const matched = this.#db
+			.prepare(
+				`SELECT event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref
+				 FROM (
+					SELECT event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref,
+						ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY rowid DESC) AS rn
+					FROM monitor_failures
+					WHERE event_id IN (SELECT value FROM json_each(?))
+				 ) WHERE rn = 1`,
+			)
+			.all(JSON.stringify(ids)) as MonitorFailureRow[];
+		for (const row of matched) rows.set(row.event_id, row);
 		return rows;
 	}
 
@@ -2246,7 +2738,8 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			.all(cutoffs.historyCutoff, cutoffs.batch) as Array<{ event_id: string; monitor_id: string }>;
 		// Preserve success evidence even when retention runs before startup reconciliation.
 		for (const id of new Set(events.map((event) => event.monitor_id))) this.reconcileCoverage(tx, id);
-		for (const { event_id } of events) {
+		for (const { event_id, monitor_id } of events) {
+			deletePreAuthorEventProof(this.#core, monitor_id, event_id);
 			this.#db.prepare("DELETE FROM authored_outputs WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_failures WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_first_attempt_bind_observations WHERE event_id = ?").run(tx, event_id);
@@ -2254,10 +2747,11 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			this.#db.prepare("DELETE FROM monitor_events WHERE event_id = ?").run(tx, event_id);
 			// A pointer outliving its event can never be recovered or matched again.
 			this.#core.metaDelete(`monitor_authoring_turn:${event_id}`);
-			this.#core.metaDelete(`monitor_language_contract:${event_id}`);
 			this.#core.metaDelete(`monitor_legacy_shutdown_refund:${event_id}`);
 			this.#core.metaDelete(`monitor_operator_retry:${event_id}`);
 			this.#core.metaDelete(`monitor_bind_attempts:${event_id}`);
+			this.#core.metaDelete(monitorEventSettlementKey(event_id));
+			this.#core.metaDelete(monitorProtocolFailureKey(event_id));
 		}
 		const slots = this.#db
 			.prepare(

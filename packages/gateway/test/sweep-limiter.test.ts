@@ -477,12 +477,15 @@ test("a unit that handed its turn on never deadlocks with the unit that took it"
 	const order: string[] = [];
 	let inFlight = 0;
 	let peak = 0;
-	const read = (label: string, ms = 2) =>
+	const b1Started = deferred();
+	const releaseB1 = deferred();
+	const read = (label: string, gate?: Promise<void>) =>
 		limiter.read(async () => {
 			inFlight++;
 			peak = Math.max(peak, inFlight);
 			order.push(label);
-			await Bun.sleep(ms);
+			if (label === "b-1") b1Started.resolve();
+			if (gate) await gate;
 			inFlight--;
 		});
 	const first = await turns.take();
@@ -492,16 +495,22 @@ test("a unit that handed its turn on never deadlocks with the unit that took it"
 		// then waits through its grace while the next unit runs.
 		await sweepHandOn(async () => {
 			await read("a-handed-on");
-			await Bun.sleep(20);
+			// Hold the hand-on step until B's first read has the slot, so A's next
+			// read is requested while B is still inside that read.
+			await b1Started.promise;
 		});
-		await read("a-2");
+		const a2 = read("a-2");
+		// Let A's serialized read queue on the slot while B holds it.
+		await Promise.resolve();
+		releaseB1.resolve();
+		await a2;
 	});
 	const second = await turns.take();
 	const unitB = limiter
 		.runTurn(second, async () => {
-			await read("b-1", 10);
-			await read("b-2", 10);
-			await read("b-3", 10);
+			await read("b-1", releaseB1.promise);
+			await read("b-2");
+			await read("b-3");
 		})
 		.finally(() => second.release());
 	const outcome = await Promise.race([

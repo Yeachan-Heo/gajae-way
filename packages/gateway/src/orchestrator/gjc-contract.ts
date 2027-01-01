@@ -23,14 +23,14 @@ export const MIN_GJC_VERSION = "0.18.9";
  * still runs, but `ops cycle` gates on `gjc_unverified_version` until the
  * contract test passes on it and this constant is raised.
  */
-export const VERIFIED_GJC_THROUGH = "0.23";
+export const VERIFIED_GJC_THROUGH = "0.24";
 
 /**
  * First GJC release that may carry the durable session exit receipt global
  * operations (`exit_receipt` and `acknowledge_exit_receipt`, gajae-code#8620).
- * No release through 0.23.4 includes them, including the
- * pinned 0.23.3; newer runtimes are still probed once per broker generation
- * because GJC advertises no global-operation capability list.
+ * No release through 0.23.4 includes them. Newer runtimes, including the pinned
+ * 0.24.3, are still probed once per broker generation because GJC advertises no
+ * global-operation capability list.
  */
 export const SESSION_EXIT_RECEIPT_MIN_GJC_VERSION = "0.23.5";
 
@@ -57,6 +57,27 @@ export function gjcMaySupportSessionExitReceipts(version: string | undefined): b
 	if (!parts || !floor) return true;
 	for (let index = 0; index < 3; index++) {
 		if (parts[index]! !== floor[index]!) return parts[index]! > floor[index]!;
+	}
+	return true;
+}
+
+/**
+ * Oldest gjc release whose terminal `turn.abort` validates the expected turn
+ * identity and awaited-hold generation atomically before applying effects.
+ * The upstream fix merged after 0.23.4; until a runtime reports this version
+ * the gateway withholds `holdAwaitedJobs` rather than creating a hold that the
+ * held-wait limit cannot safely release.
+ */
+export const CONDITIONAL_TERMINAL_ABORT_MIN_GJC_VERSION = "0.23.5";
+
+export function gjcSupportsConditionalTerminalAbort(version: string | undefined): boolean {
+	if (!version) return false;
+	const actual = versionParts(version);
+	const minimum = versionParts(CONDITIONAL_TERMINAL_ABORT_MIN_GJC_VERSION);
+	if (!actual || !minimum) return false;
+	for (let index = 0; index < 3; index++) {
+		if (actual[index]! < minimum[index]!) return false;
+		if (actual[index]! > minimum[index]!) return true;
 	}
 	return true;
 }

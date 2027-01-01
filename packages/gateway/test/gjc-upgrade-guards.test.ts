@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliRunner } from "@gajae-gateway/subsession";
 import {
 	gjcMaySupportSessionExitReceipts,
+	gjcSupportsConditionalTerminalAbort,
 	isSessionGoneCode,
 	isVerifiedGjcVersion,
 } from "../src/orchestrator/gjc-contract";
@@ -37,9 +38,29 @@ test("the verified gjc range is inclusive of every patch of the ceiling minor an
 	expect(isVerifiedGjcVersion("0.22.99")).toBe(true);
 	expect(isVerifiedGjcVersion("0.23.0")).toBe(true);
 	expect(isVerifiedGjcVersion("0.23.99")).toBe(true);
-	expect(isVerifiedGjcVersion("0.24.0")).toBe(false);
+	expect(isVerifiedGjcVersion("0.24.3")).toBe(true);
+	expect(isVerifiedGjcVersion("0.24.99")).toBe(true);
+	expect(isVerifiedGjcVersion("0.25.0")).toBe(false);
 	expect(isVerifiedGjcVersion("1.0.0")).toBe(false);
 	expect(isVerifiedGjcVersion("not a version")).toBe(false);
+});
+
+test("conditional terminal abort is enabled only for a gjc runtime that validates both fields", () => {
+	expect(gjcSupportsConditionalTerminalAbort(undefined)).toBe(false);
+	expect(gjcSupportsConditionalTerminalAbort("0.23.3")).toBe(false);
+	expect(gjcSupportsConditionalTerminalAbort("0.23.4")).toBe(false);
+	expect(gjcSupportsConditionalTerminalAbort("0.23.5")).toBe(true);
+	expect(gjcSupportsConditionalTerminalAbort("0.24.0")).toBe(true);
+	expect(gjcSupportsConditionalTerminalAbort("not a version")).toBe(false);
+});
+
+test("the shipped gateway gjc pin satisfies the conditional held-abort capability gate", async () => {
+	const manifest = JSON.parse(await readFile(join(import.meta.dir, "..", "package.json"), "utf8")) as {
+		gjc?: { version?: string };
+	};
+	const pin = manifest.gjc?.version;
+	expect(pin).toBeDefined();
+	expect(gjcSupportsConditionalTerminalAbort(pin)).toBe(true);
 });
 
 test("every gjc spelling of a dropped session is one session-gone code", () => {
@@ -52,7 +73,7 @@ test("session exit receipts are skipped for GJC releases known to predate them a
 	expect(gjcMaySupportSessionExitReceipts("0.23.3")).toBe(false);
 	expect(gjcMaySupportSessionExitReceipts("gjc/0.23.4")).toBe(false);
 	expect(gjcMaySupportSessionExitReceipts("0.23.5")).toBe(true);
-	expect(gjcMaySupportSessionExitReceipts("0.24.0")).toBe(true);
+	expect(gjcMaySupportSessionExitReceipts("0.24.3")).toBe(true);
 	expect(gjcMaySupportSessionExitReceipts(undefined)).toBe(true);
 });
 

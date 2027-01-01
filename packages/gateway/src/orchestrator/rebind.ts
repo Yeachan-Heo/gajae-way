@@ -60,6 +60,8 @@ export interface RuntimeErrorDetail {
 	readonly message?: string;
 	/** The model provider's own code under a generic runtime code (`agent_error` → `token_expired`). */
 	readonly providerCode?: string;
+	/** Stable cause identity for breaker equality when `message` renders time-varying detail. */
+	readonly causeIdentity?: string;
 }
 
 /** A gjc failure that carries the runtime's own structured code. */
@@ -70,6 +72,8 @@ export class GjcRuntimeError extends Error {
 	readonly runtimeMessage: string | undefined;
 	/** The model provider's code, when the runtime's terminal outcome reported one. */
 	readonly providerCode: string | undefined;
+	/** Stable failure-cause identity, when the rendered message carries time-varying detail. */
+	readonly causeIdentity: string | undefined;
 
 	constructor(message: string, detail: RuntimeErrorDetail = {}) {
 		super(message);
@@ -77,6 +81,7 @@ export class GjcRuntimeError extends Error {
 		this.code = detail.code;
 		this.runtimeMessage = detail.message;
 		this.providerCode = detail.providerCode;
+		this.causeIdentity = detail.causeIdentity;
 	}
 }
 
@@ -620,6 +625,22 @@ const PROVIDER_CODE_REMEDIES = new Map<string, string>([
 ]);
 
 /**
+ * Complete failure identity for breaker equality checks. The short notice omits
+ * `providerCode`, but two failures with the same generic runtime code/message
+ * and different provider causes are not the same outage.
+ */
+export function failureFingerprint(error: unknown): string {
+	const described = describeFailure(error);
+	// A rendered retry deadline differs between otherwise identical failures; use
+	// the producer's stable cause identity when present so the streak keeps counting.
+	const cause =
+		error instanceof GjcRuntimeError && error.causeIdentity !== undefined
+			? (firstDiagnosis(error.causeIdentity) ?? described.message)
+			: described.message;
+	return JSON.stringify([described.code ?? null, described.providerCode ?? null, cause]);
+}
+
+/**
  * The single string used for BOTH the operator log and the delivered chat
  * notice, so a channel transcript is enough to triage without shell access
  * (#14). The `/new` hint appears only when a rebind is plausibly the remedy.
@@ -684,6 +705,8 @@ export function formatFailureChatNotice(error: unknown): string {
  * The consecutive budget is durable across gateway restarts so a restart cannot
  * act as an unauthorized cap reset; only a proven-good turn or `/new` restores it.
  */
+const REBIND_CACHE_LIMIT = 10_000;
+
 export class SessionRebinder {
 	readonly #store: RebindStore;
 	readonly #cap: number;
@@ -707,10 +730,21 @@ export class SessionRebinder {
 	#durable(originKey: string, used: number, lifetime: number): void {
 		this.#store.core.metaSet(`rebind_budget:${originKey}`, JSON.stringify({ used, lifetime }));
 	}
+	#evictIfNeeded(): void {
+		if (this.#hydrated.size <= REBIND_CACHE_LIMIT) return;
+		const oldest = this.#hydrated.values().next().value;
+		if (oldest !== undefined) {
+			this.#hydrated.delete(oldest);
+			this.#used.delete(oldest);
+			this.#lifetime.delete(oldest);
+			this.#corrupt.delete(oldest);
+		}
+	}
 
 	#countersFor(originKey: string): { used: number; lifetime: number } {
 		if (!this.#hydrated.has(originKey)) {
 			this.#hydrated.add(originKey);
+			this.#evictIfNeeded();
 			try {
 				// Absence (`undefined`) is the only clean "no counter yet" state: an
 				// EMPTY or malformed stored value is corruption, not absence, and must
@@ -785,9 +819,10 @@ export class SessionRebinder {
 		// Hydrate FIRST (so a restart inherits the durable lifetime), then lift the
 		// corruption hold — /new is the explicit operator rewrite of a corrupt
 		// counter, and must not re-read the value it is about to replace.
-		const { lifetime } = this.#countersFor(originKey);
+		const counters = this.#countersFor(originKey);
+		const wasCorrupt = this.#corrupt.delete(originKey);
 		this.#used.delete(originKey);
-		this.#corrupt.delete(originKey);
-		this.#durable(originKey, 0, lifetime);
+		if (counters.used === 0 && !wasCorrupt) return;
+		this.#durable(originKey, 0, counters.lifetime);
 	}
 }

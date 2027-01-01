@@ -48,7 +48,7 @@ test("reconcile reports only the original authored answer, never a late non-sile
 				firedAt: new Date().toISOString(),
 			});
 			// Author the event - this sets the stage to authored and stores the output
-			const result = database.monitors.authorFenced(tx, eventId, "", "original answer", false);
+			const result = database.monitors.authorFenced(tx, eventId, "", "original answer", true);
 			expect(result).toBe(true);
 		});
 
@@ -70,6 +70,7 @@ test("reconcile reports only the original authored answer, never a late non-sile
 					events.map(({ eventId }) => ({
 						eventId,
 						note: "different late answer",
+						deliver: true,
 					})),
 				);
 			},
@@ -146,6 +147,7 @@ test("REGRESSION: MonitorPropagator rejects late SILENT on authored row via reco
 			});
 			// Author the event with SILENT - this sets the stage to authored and stores the output
 			const result = database.monitors.authorFenced(tx, eventId, "", "[SILENT]", false);
+			database.monitors.eventUpdate(tx, eventId, "authored");
 			expect(result).toBe(true);
 		});
 

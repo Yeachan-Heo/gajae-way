@@ -2,7 +2,16 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import { resolve, sep } from "node:path";
-import { containsSilenceToken, isSilenceToken, type PromptImage } from "@gajae-gateway/protocol";
+import {
+	containsSilenceToken,
+	isShutupToken,
+	isSilenceToken,
+	isSilentOutput,
+	markdownCodeRanges,
+	type PromptImage,
+	parseFileReply,
+	splitBreakParts,
+} from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -44,7 +53,6 @@ import {
 	type FailedTurnEvidence,
 	type FailedTurnEvidenceInput,
 	locateSavedTranscript,
-	readFailedTransportCause,
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
 import { gjcMaySupportSessionExitReceipts, isSessionGoneCode } from "./gjc-contract";
@@ -81,9 +89,9 @@ const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhi
 type RequestObservation = <T>(work: () => Promise<T>, mode?: "dispatch") => Promise<T>;
 const observeWithoutDeadline: RequestObservation = (work) => work();
 
-class PromptSubmissionDeadlineExpiredError extends GjcCliError {
-	constructor() {
-		super("gjc sdk turn.prompt submission deadline expired", 0, "", {
+export class PromptSubmissionDeadlineExpiredError extends GjcCliError {
+	constructor(runtime = "gjc sdk") {
+		super(`${runtime} turn.prompt submission deadline expired`, 0, "", {
 			code: "submission_deadline_expired",
 			refused: true,
 		});
@@ -128,12 +136,17 @@ export interface SessionLiveness {
 	readonly live: boolean | undefined;
 	readonly disowned: boolean;
 	readonly activity?: SessionActivity;
-	/** The broker still holds the saved session but marks it deleted. */
+	/** The broker still holds the saved session but marks it deleted. Only forwarded for an exclusive row. */
 	readonly deleted?: boolean;
 	/** The broker's canonical `locator.cwd`. */
 	readonly workspace?: string;
 	/** The (last) host process identity; a closed session keeps its dead host's. */
 	readonly hostIncarnation?: string;
+	/**
+	 * A dead inspect row that is not exclusive to this session proves nothing:
+	 * retirement ignores it and cold-create readiness keeps polling it.
+	 */
+	readonly unprovenDead?: true;
 }
 
 /** Durable broker proof that one exact session host incarnation ended. */
@@ -344,21 +357,65 @@ type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true; reado
 
 /**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
- * `[REPLY:id]` markers stripped, and every part that is or carries a silence
- * token dropped whole.
+ * `[REPLY:id]` markers stripped, and every part that is or begins/ends with a
+ * silence marker dropped whole. A silence marker in one part never discards
+ * another part.
  */
 export function spokenParts(text: string): string[] {
-	return text
-		.split(/\n\s*\[BREAK\]\s*\n?/)
+	return splitBreakParts(text)
 		.map((part) => part.trim())
 		.filter((part) => part.length > 0 && !isSilenceToken(part) && !containsSilenceToken(part))
-		.map((part) => part.replace(/\[REPLY:[^\]\s]+\]/g, "").trim())
+		.map((part) => stripReplyTargets(part).trim())
 		.filter((part) => part.length > 0);
+}
+
+/** Remove [REPLY:<id>] routing tokens outside Markdown code; quoted examples stay intact. */
+function stripReplyTargets(text: string): string {
+	const code = markdownCodeRanges(text);
+	let out = "";
+	let cursor = 0;
+	for (const match of text.matchAll(/\[REPLY:[^\]\s]+\]/g)) {
+		if (code.some(([start, end]) => match.index >= start && match.index < end)) continue;
+		out += text.slice(cursor, match.index);
+		cursor = match.index + match[0].length;
+	}
+	return out + text.slice(cursor);
 }
 
 /** True when nothing in `text` would be posted. */
 export function isSilentReply(text: string): boolean {
 	return spokenParts(text).length === 0;
+}
+
+/**
+ * True when delivery would post something from `text`. A silent reply still
+ * carries a deliverable attachment when a `[BREAK]` part has a standalone
+ * `MEDIA:` directive: normal delivery drops the silent prose but preserves the
+ * file, so recovery and transcript selection must not discard the reply.
+ */
+export function isDeliverableReply(text: string): boolean {
+	if (!isSilentReply(text)) return true;
+	return splitBreakParts(text)
+		.map((part) => part.trim())
+		.some((part) => part.length > 0 && (parseFileReply(part)?.paths.length ?? 0) > 0);
+}
+
+/**
+ * `isDeliverableReply` for a speech-gated turn, where delivery drops the files of a
+ * silent part with its prose and sends a file-only part only beside other prose or
+ * when nothing was dropped. The gate model's own verdict is not known here.
+ */
+export function isSpeechGatedDeliverableReply(text: string): boolean {
+	let dropped = false;
+	let hasFiles = false;
+	for (const part of splitBreakParts(text).map((part) => part.trim())) {
+		if (part.length === 0) continue;
+		const body = stripReplyTargets(parseFileReply(part)?.body ?? part).trim();
+		if ([part, body].some((value) => isSilentOutput(value) || isShutupToken(value))) dropped = true;
+		else if (body.length > 0) return true;
+		else if (parseFileReply(part)) hasFiles = true;
+	}
+	return hasFiles && !dropped;
 }
 
 export interface SessionPort {
@@ -372,6 +429,8 @@ export interface SessionPort {
 	/** True when the pending create has outlived the session-create readiness budget. */
 	pendingSessionCreateExceededReadiness?(input: { readonly originKey: string; readonly epoch: number }): boolean;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
+	/** Current fingerprint of a host's activity/transcript progress, undefined when unreadable. */
+	busyProgress?(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined>;
 	/** Per-sweep discovery hint only. Missing/unknown entries require exact reads. */
 	observerSnapshot?(): Promise<ObserverSnapshot | undefined>;
 	/** Free tail slots available without evicting or waiting; undefined means unknown/unbounded. */
@@ -385,8 +444,12 @@ export interface SessionPort {
 	 * caller matches its session and host incarnation to the turn it wants to settle.
 	 */
 	exitReceipt?(input: SessionExitReceiptFilter): Promise<SessionExitReceipt | undefined>;
-	/** Acknowledges one exact receipt so later queries exclude it; idempotent. */
-	acknowledgeExitReceipt?(input: { sessionId: string; repo: string; receiptId: string }): Promise<void>;
+	/**
+	 * Acknowledges one exact receipt so later queries exclude it; idempotent.
+	 * Resolves true only when the broker confirmed the acknowledgement, false when
+	 * the runtime or broker does not support exit-receipt acknowledgements.
+	 */
+	acknowledgeExitReceipt?(input: { sessionId: string; repo: string; receiptId: string }): Promise<boolean>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
 	 * is not flagged `ambiguous` (competing unresolved authority roots), carries a
@@ -486,13 +549,36 @@ export interface SessionPort {
 	 */
 	ensureSessionPrincipal?(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<void>;
 	send(input: SessionSendInput): Promise<SendReceipt>;
+	/**
+	 * False when the configured engine/transport cannot inject text into an active
+	 * turn; follow-ups then stay queued for the next turn instead of attempting a
+	 * guaranteed refusal. Omitted means live steering is supported.
+	 */
+	readonly supportsLiveSteer?: boolean;
 	steer(input: SessionSteerInput): Promise<void>;
+	/**
+	 * Aborts the session's active turn and its owned work through the broker's
+	 * operator terminal abort route, which gjc honors across connections.
+	 * `aborted` is true only when gjc acknowledged `turn: "stopped"`; `ownedWork`
+	 * carries gjc's owned-work disposition (which may be `uncertain` or absent).
+	 * Root-turn settlement alone is not proof that owned work stopped: callers
+	 * that need quiescence must require `ownedWork: "stopped"`. A definitive
+	 * no-effect reply resolves `aborted: false`; an uncertain outcome throws:
+	 * the abort may or may not have landed.
+	 */
+	abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome>;
 	setModel(input: {
 		sessionId: string;
 		repo: string;
 		selection: GjcModelSelection;
 		relay?: TailHandle;
 	}): Promise<{ readonly changed: boolean }>;
+	/**
+	 * Removes the session's model binding so later turns omit engine model
+	 * selection and use the engine's native default. Ports that cannot restore
+	 * an unspecified default omit this method.
+	 */
+	clearModel?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<{ readonly changed: boolean }>;
 	setServiceTier(input: {
 		sessionId: string;
 		repo: string;
@@ -521,7 +607,9 @@ export interface SessionPort {
 	 * a silent row is returned only when no spoken row qualifies. The default
 	 * lower bound tolerates TURN_FLOOR_SKEW_MS of clock skew; callers attributing
 	 * a row to a specific turn from host-stamped bounds pass `strictLowerBound`
-	 * to exclude earlier-row answers stamped just before the floor.
+	 * to exclude earlier-row answers stamped just before the floor. Callers whose
+	 * downstream projection differs from ordinary delivery can pass `deliverable`
+	 * to decide which rows qualify as spoken.
 	 */
 	fetchAssistantSince?(input: {
 		sessionId: string;
@@ -531,6 +619,7 @@ export interface SessionPort {
 		relay?: TailHandle;
 		preferSpoken?: boolean;
 		strictLowerBound?: boolean;
+		deliverable?: (text: string) => boolean;
 	}): Promise<LastAssistantResult | undefined>;
 	attachTail(input: TailAttachInput): Promise<TailHandle>;
 	runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult>;
@@ -571,6 +660,8 @@ export interface SessionCompactionResult {
 	readonly status: SessionCompactionStatus;
 	/** Stable SDK error code of a run that did not succeed, when gjc reported one. */
 	readonly code?: string;
+	/** Safe, bounded diagnostic cause reported by the backend for a failed run. */
+	readonly detail?: string;
 	/**
 	 * A `failed` run that may still be compacting on the host: gjc's request
 	 * timed out, its outcome is uncertain after send, or no gjc answer was read.
@@ -581,12 +672,25 @@ export interface SessionCompactionResult {
 	 * the run is over, and so is every ordered control queued before it.
 	 */
 	readonly answered?: boolean;
+	/**
+	 * A `succeeded` run whose backend cannot prove it actually reduced context
+	 * (for example a CLI exit 0 that may be a no-op): the actor must verify the
+	 * next context reading before treating the compaction as effective.
+	 */
+	readonly effectUnverified?: boolean;
 }
 
 /** Session context usage: percent of the model's context window and the token count it stands for. */
 export interface SessionContextUsage {
 	readonly percent: number;
 	readonly tokens: number;
+	/**
+	 * Estimated tokens added by the turn that produced this sample (its prompt,
+	 * tool activity, and reply). Backends that can only sample context after a
+	 * turn report this so compaction verification can discount the turn's own
+	 * growth instead of treating it as a non-reducing compaction.
+	 */
+	readonly turnTokensAdded?: number;
 }
 
 export interface SessionCompactionInput {
@@ -634,6 +738,16 @@ export interface SessionSendInput {
 	readonly onRebuildOmitted?: () => void;
 	readonly model?: GjcModelSelection;
 	readonly codingRegister?: boolean;
+	/**
+	 * Ask gjc to hold this turn open while jobs launched with `await: true` run, and
+	 * to feed their results back into the same turn (gjc `turn.prompt` input
+	 * `holdAwaitedJobs: true`). Without it gjc ends the turn at the launch and
+	 * delivers the results in a later run. Work lanes set it so the attempt ends
+	 * with the model's final reply; persona turns leave it unset. The port only
+	 * sends the field when the session runtime also accepts the conditional
+	 * terminal abort needed to release an over-limit hold safely.
+	 */
+	readonly holdAwaitedJobs?: boolean;
 	/** How long a `busy` refusal is retried before it surfaces as a failure. */
 	readonly busyWaitMs?: number;
 	/** Absolute deadline (epoch ms) after which no prompt may be accepted, including after busy re-arms. */
@@ -663,6 +777,39 @@ export interface SessionSteerInput {
 	readonly relay?: TailHandle;
 	/** Durable local fence invoked synchronously after attachment/readiness and before the steer write. */
 	readonly beforeWrite?: () => void;
+}
+
+export interface SessionAbortInput {
+	readonly sessionId: string;
+	readonly repo: string;
+	/** The open attempt's operation ref; scopes the terminal-abort idempotency key. */
+	readonly opRef: string;
+	/**
+	 * Attempt-local abort sequence. Retries of an uncertain/thrown abort keep the
+	 * sequence so gjc replays that outcome; it advances after a definitive
+	 * no-effect reply or a resumed hold so a later abort reaches gjc fresh.
+	 */
+	readonly abortSeq: number;
+	/** Host turn identity the conditional abort must match at effect admission. */
+	readonly expectedTurnId: string;
+	/**
+	 * Monotonic awaited-jobs hold generation the conditional abort must match.
+	 * A resume advances the generation, so an in-flight abort must return no
+	 * effect instead of stopping the resumed root turn.
+	 */
+	readonly expectedHoldGeneration: number;
+}
+
+export interface SessionAbortOutcome {
+	readonly aborted: boolean;
+	/** gjc's owned-work disposition for an acknowledged terminal abort. */
+	readonly ownedWork?: string;
+	/**
+	 * True when the runtime rejected the conditional abort fields before any
+	 * effect. Callers must never retry without the condition; they keep failing
+	 * closed for an operator instead of sending an unconditional abort.
+	 */
+	readonly conditionalUnsupported?: boolean;
 }
 
 export interface WorkerOutputInput {
@@ -920,6 +1067,13 @@ export interface BrokerSessionPortOptions {
 	readonly platform?: NodeJS.Platform;
 	/** Test seam: overrides the OS process table scan used to verify writer exclusion. */
 	readonly processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
+	/**
+	 * Whether the live gjc runtime accepts the conditional terminal turn.abort
+	 * fields. Boot derives this from the detected runtime version; without a
+	 * provider the port withholds `holdAwaitedJobs` rather than create a hold it
+	 * cannot safely release.
+	 */
+	readonly conditionalAbortSupported?: () => boolean;
 }
 
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
@@ -1025,6 +1179,7 @@ type SignaledHost = {
  * transport: it neither discovers an endpoint nor opens an authenticated socket.
  */
 export class BrokerSessionPort implements SessionPort {
+	readonly supportsLiveSteer = true;
 	readonly #gatewayHome?: string;
 	readonly #database: Store;
 	readonly #cli: CliRunner;
@@ -1043,6 +1198,7 @@ export class BrokerSessionPort implements SessionPort {
 	#discoveredSessionCgroups?: Promise<SessionCgroupManager | undefined>;
 	readonly #onSessionPrincipalDelivered?: () => void;
 	readonly #processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
+	readonly #conditionalAbortSupported: () => boolean;
 	/** Broker generation whose GJC rejected the exit receipt operations as unknown. */
 	#exitReceiptsUnsupportedGeneration: number | undefined;
 
@@ -1054,6 +1210,7 @@ export class BrokerSessionPort implements SessionPort {
 		this.#fixedSessionCgroups = options.sessionCgroups;
 		this.#platform = options.platform ?? process.platform;
 		this.#processRows = options.processRows;
+		this.#conditionalAbortSupported = options.conditionalAbortSupported ?? (() => false);
 		this.#database.bindings.assertAuthority(this.#authority);
 		const run: CliRunner = async (args, commandOptions) => {
 			this.#database.bindings.assertAuthority(this.#authority);
@@ -1761,9 +1918,9 @@ export class BrokerSessionPort implements SessionPort {
 		return parseSessionExitReceipt(parsed?.receipt, input.sessionId);
 	}
 
-	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<void> {
+	async acknowledgeExitReceipt(input: { sessionId: string; repo: string; receiptId: string }): Promise<boolean> {
 		this.#assertOwned(input);
-		if (!this.#exitReceiptsSupported()) return;
+		if (!this.#exitReceiptsSupported()) return false;
 		const command = [
 			"sdk",
 			"session",
@@ -1780,17 +1937,18 @@ export class BrokerSessionPort implements SessionPort {
 		} catch (error) {
 			if (isUnsupportedOperationFailure(error)) {
 				this.#markExitReceiptsUnsupported();
-				return;
+				return false;
 			}
 			throw error;
 		}
 		if (isUnsupportedOperationResult(result)) {
 			this.#markExitReceiptsUnsupported();
-			return;
+			return false;
 		}
 		const parsed = parseEnvelope<{ acknowledged?: unknown }>(result, "session.acknowledge_exit_receipt");
 		if (parsed?.acknowledged !== true)
 			throw new SessionContractError("session exit receipt acknowledgement was not confirmed");
+		return true;
 	}
 
 	#exitReceiptsSupported(): boolean {
@@ -1837,6 +1995,8 @@ export class BrokerSessionPort implements SessionPort {
 			throw new GjcCliUnavailableError("session inspect did not provide a successful envelope");
 		const session = envelope.result?.session;
 		// A dead row is proof only when it is exclusive to this session, as in #inspectHost.
+		// The deleted marker is the same proof and carries the same fence: an ambiguous
+		// or mismatched row says nothing about this session's other hosts.
 		const exclusive = session?.sessionId === input.sessionId && session.ambiguous !== true;
 		const unprovenDead = session?.live === false && !exclusive;
 		const live = unprovenDead ? undefined : session?.live;
@@ -1849,7 +2009,7 @@ export class BrokerSessionPort implements SessionPort {
 			live: typeof live === "boolean" ? live : undefined,
 			disowned: false,
 			...(unprovenDead ? { unprovenDead: true as const } : {}),
-			...(session?.deleted === true ? { deleted: true } : {}),
+			...(session?.deleted === true && exclusive ? { deleted: true } : {}),
 			...(typeof workspace === "string" ? { workspace } : {}),
 			...(typeof host === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(host) ? { hostIncarnation: host } : {}),
 			...(exclusive && typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1 ? { hostPid: pid } : {}),
@@ -2437,6 +2597,8 @@ export class BrokerSessionPort implements SessionPort {
 		// intents reconcile the same clientRef and never resend on unknown.
 		// The hash covers every field that shapes the turn, so an op ref reused
 		// with the same text but another preamble or model is a different prompt.
+		// `holdAwaitedJobs` is a fixed property of the calling path (work lane), not
+		// part of the prompt, so a replayed intent still matches across an upgrade.
 		const promptIdentity = input.images?.length
 			? [input.text, input.systemPreamble ?? null, input.model ?? null, input.images]
 			: [input.text, input.systemPreamble ?? null, input.model ?? null];
@@ -2512,6 +2674,11 @@ export class BrokerSessionPort implements SessionPort {
 				throw error;
 			}
 		}
+		const holdAwaitedJobs = input.holdAwaitedJobs === true && this.#conditionalAbortSupported();
+		if (input.holdAwaitedJobs === true && !holdAwaitedJobs)
+			console.error(
+				`session_hold_awaited_jobs_withheld session=${input.sessionId} reason=conditional_abort_unsupported`,
+			);
 		// The prompt is submitted on the session's resident relay so that the
 		// connection OWNS the turn: the host streams the turn's content only to
 		// the connection that submitted it. A caller without a relay gets one
@@ -2580,6 +2747,7 @@ export class BrokerSessionPort implements SessionPort {
 							text,
 							clientRef: input.opRef,
 							...(input.images?.length ? { images: input.images } : {}),
+							...(holdAwaitedJobs ? { holdAwaitedJobs: true } : {}),
 						},
 						{
 							beforeWrite: () => {
@@ -2666,10 +2834,14 @@ export class BrokerSessionPort implements SessionPort {
 	 * the sample is undefined, so a stall is never concluded from partial
 	 * evidence (a quiet long call may move only the part that could not be read).
 	 */
-	async #busyProgress(input: { sessionId: string; repo: string; opRef: string }): Promise<string | undefined> {
+	async busyProgress(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined> {
+		return await this.#busyProgress(input);
+	}
+
+	async #busyProgress(input: { sessionId: string; repo: string; opRef?: string }): Promise<string | undefined> {
 		const unavailable = (source: string, detail: string): undefined => {
 			console.warn(
-				`session_busy_probe_unavailable session=${input.sessionId} opRef=${input.opRef} source=${source} detail=${sanitizeDiagnostic(detail)}`,
+				`session_busy_probe_unavailable session=${input.sessionId} opRef=${input.opRef ?? "startup"} source=${source} detail=${sanitizeDiagnostic(detail)}`,
 			);
 			return undefined;
 		};
@@ -2759,6 +2931,76 @@ export class BrokerSessionPort implements SessionPort {
 		}
 		if (!isSteerAccepted(body))
 			throw new GjcCliError("gjc sdk turn.steer acceptance unavailable", 0, "", { code: "receipt_identity_mismatch" });
+	}
+
+	async abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome> {
+		if (inSweep()) return await sweepControl(() => this.abortTurn(input));
+		this.#assertOwned(input);
+		assertControlAllowed("turn.abort", { operatorApproval: true });
+		// gjc's relay `turn.abort` in turn mode is owner-only; a reconnecting
+		// relay is a different connection and gets `no_active_turn`. The broker
+		// operator route injects the host's abort capability and overrides
+		// connection ownership, so this abort lands after a relay reopen or
+		// gateway recovery. The operator CLI requires --confirm. Scope `owned`
+		// stops the awaited jobs too; scope `turn` would leave them running and
+		// gjc could start a successor turn after this attempt has settled.
+		// `turn: "stopped"` proves only the root turn stopped; the returned
+		// `ownedWork` disposition (`stopped` vs `uncertain`) is the settlement
+		// proof and belongs to the work-lane acknowledgement decision.
+		//
+		// The request also carries the expected turn and hold generation for the
+		// host-side atomic conditional abort contract (gajae-code issue #8740).
+		// Pinned gjc 0.23.3's C04 terminal turn.abort accepts only
+		// mode/scope/operator, so it rejects this conditional request before any
+		// effect. That specific refusal is returned as `conditionalUnsupported`;
+		// callers must never retry with an unconditional abort.
+		//
+		// gjc durably records the outcome under the idempotency key, so the key
+		// includes the caller's abort sequence: uncertain retries keep the same
+		// sequence to replay, while a definitive no-effect reply or resumed hold
+		// advances it so the next abort is a fresh gjc request.
+		const key = `gw-held-wait-abort-${createHash("sha256")
+			.update(`${input.sessionId}\u0000${input.opRef}\u0000${input.abortSeq}`)
+			.digest("hex")}`;
+		let result: unknown;
+		try {
+			result = parseEnvelope<unknown>(
+				await this.#cli(
+					[
+						"sdk",
+						"session",
+						"raw",
+						"control",
+						input.sessionId,
+						"--op",
+						"turn.abort",
+						"--json-input",
+						JSON.stringify({
+							mode: "terminal",
+							scope: "owned",
+							operator: true,
+							expectedTurnId: input.expectedTurnId,
+							expectedHoldGeneration: input.expectedHoldGeneration,
+						}),
+						"--confirm",
+						"--idempotency-key",
+						key,
+					],
+					{ timeoutMs: 30_000 },
+				),
+				"turn.abort",
+			);
+		} catch (error) {
+			if (isConditionalAbortUnsupportedError(error)) return { aborted: false, conditionalUnsupported: true };
+			throw error;
+		}
+		const body = workerRecord(result);
+		if (body?.ok !== true || typeof body.turn !== "string")
+			throw new GjcCliError("gjc sdk turn.abort receipt unavailable", 0, "", { code: "receipt_identity_mismatch" });
+		const ownedWork = typeof body.ownedWork === "string" ? body.ownedWork : undefined;
+		if (body.turn === "stopped") return { aborted: true, ...(ownedWork === undefined ? {} : { ownedWork }) };
+		if (["no_active_turn", "no_effect", "no_store"].includes(body.turn)) return { aborted: false };
+		throw new GjcCliError("gjc sdk turn.abort outcome uncertain", 0, "", { code: "abort_uncertain" });
 	}
 
 	async setModel(input: {
@@ -3116,13 +3358,20 @@ export class BrokerSessionPort implements SessionPort {
 		relay?: TailHandle;
 		preferSpoken?: boolean;
 		strictLowerBound?: boolean;
+		deliverable?: (text: string) => boolean;
 	}): Promise<LastAssistantResult | undefined> {
 		this.#assertOwned(input);
 		return await this.#overRelay(input, "transcript.list", async (sdk) => await this.#assistantSince(input, sdk));
 	}
 
 	async #assistantSince(
-		input: { notBeforeMs: number; notAfterMs?: number; preferSpoken?: boolean; strictLowerBound?: boolean },
+		input: {
+			notBeforeMs: number;
+			notAfterMs?: number;
+			preferSpoken?: boolean;
+			strictLowerBound?: boolean;
+			deliverable?: (text: string) => boolean;
+		},
 		sdk: SdkTransport,
 	): Promise<LastAssistantResult | undefined> {
 		let cursor: string | undefined;
@@ -3158,7 +3407,7 @@ export class BrokerSessionPort implements SessionPort {
 				if (input.notAfterMs !== undefined && at > input.notAfterMs) continue;
 				latest = row;
 				const text = rowText(row);
-				if (text.trim() && !isSilentReply(text)) latestSpoken = row;
+				if (text.trim() && (input.deliverable ?? isDeliverableReply)(text)) latestSpoken = row;
 			}
 			if (page.complete === true) {
 				const chosen = (input.preferSpoken ? latestSpoken : undefined) ?? latest;
@@ -3935,7 +4184,7 @@ const HOST_SIGTERM_ESCALATION_GRACE_MS = 1_000;
 const HOST_SIGKILL_GRACE_MS = 1_000;
 const HOST_EXIT_POLL_MS = 100;
 
-type ProcessCommandInspection =
+export type ProcessCommandInspection =
 	| { readonly outcome: "live"; readonly command: string; readonly identity: string; readonly context: string }
 	| { readonly outcome: "gone" }
 	| { readonly outcome: "unreadable"; readonly reason: string };
@@ -4202,7 +4451,7 @@ function pathMatchesPrefixes(target: string, prefixes: readonly string[]): boole
 	return false;
 }
 
-async function processCommand(pid: number): Promise<ProcessCommandInspection> {
+export async function processCommand(pid: number): Promise<ProcessCommandInspection> {
 	try {
 		const proc = Bun.spawn(["ps", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command=", "-p", String(pid)], {
 			stdout: "pipe",
@@ -4259,6 +4508,18 @@ function sdkErrorCode(error: unknown): string | undefined {
 function stableErrorCode(value: unknown): string | undefined {
 	if (typeof value !== "string" || !/^[a-z0-9_.-]{1,64}$/i.test(value)) return undefined;
 	return value;
+}
+
+function isConditionalAbortUnsupportedError(error: unknown): boolean {
+	const details = recordOf(error instanceof GjcCliError ? error.details : undefined);
+	const candidates = [
+		details?.message,
+		error instanceof GjcCliError ? error.stderr : undefined,
+		error instanceof Error ? error.message : undefined,
+	];
+	return candidates.some(
+		(candidate) => typeof candidate === "string" && /Unknown turn\.abort terminal field/i.test(candidate),
+	);
 }
 
 /**

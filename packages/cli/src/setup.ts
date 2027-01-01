@@ -1,7 +1,26 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
+import {
+	type AgyProbeOutcome,
+	CLI_ENGINE_SPECS,
+	type CliEngine,
+	cliModelSelectorError,
+	isCliEngine,
+	parseConfigFile,
+	RUNTIME_ENGINES,
+	type RuntimeEngine,
+	resolveGjcProfileForCliEngine,
+	verifyCliEngineExecutable,
+} from "@gajae-gateway/protocol";
+import { giveAvatars } from "./avatar";
+import { type BrowserOpener, openBrowserUrl } from "./browser";
 import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
+import { assertTrustedProjectEnvironment } from "./project-dotenv";
+import { buildSlackAppManifest, generateSlackManifestUrl, printSlackSetupGuide } from "./slack-setup";
 
 /**
  * `gajaeway setup`: guided credential setup for the platform adapters.
@@ -19,6 +38,13 @@ import { printDiscordBotReady, printDiscordSetupGuide } from "./discord-setup";
 
 export const SETUP_PLATFORMS = ["discord", "slack", "telegram"] as const;
 export type SetupPlatform = (typeof SETUP_PLATFORMS)[number];
+export const SETUP_ENGINES = RUNTIME_ENGINES;
+export type SetupEngine = RuntimeEngine;
+/**
+ * Service tiers the gateway's CLI engines accept as no-ops. Every other tier
+ * is rejected by the gateway config parser, so setup must refuse to persist it.
+ */
+const CLI_ENGINE_SERVICE_TIERS = ["none", "auto", "default"] as const;
 
 /** Environment variables `--from-env` reads. Tokens have no flag spelling on purpose. */
 export const SETUP_ENV = {
@@ -31,7 +57,7 @@ export const SETUP_ENV = {
 } as const;
 
 export const SETUP_USAGE =
-	"usage: gajaeway setup [--from-env] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] | setup --status | setup --broker-agent [--from DIR]";
+	"usage: gajaeway setup [--from-env] [--engine gjc|agy|claude|codex] [--adapters discord,slack,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--open] | setup --slack-manifest [--name NAME] [--relay-url URL] [--json] [--open] | setup --status | setup --broker-agent [--from DIR]";
 
 /** Secret file names under `$GAJAEWAY_HOME/secrets`, matching docs/deployment.md. */
 export const SECRET_FILES = {
@@ -50,6 +76,15 @@ export class SetupError extends Error {
 	}
 }
 
+function assertValidSetupConfig(config: Record<string, unknown>, configPath: string): void {
+	try {
+		parseConfigFile(config);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new SetupError(`refusing to write invalid configuration to ${configPath}: ${detail}`);
+	}
+}
+
 export const REDACTED = "[redacted]";
 
 /** Replaces every occurrence of every secret. Short strings are skipped so a stray "a" cannot shred output. */
@@ -60,8 +95,13 @@ export function redact(text: string, secrets: Iterable<string>): string {
 }
 
 export interface ParsedSetupArgs {
-	readonly mode: "setup" | "status" | "broker-agent";
+	readonly mode: "setup" | "status" | "broker-agent" | "slack-manifest";
 	readonly fromEnv: boolean;
+	readonly openBrowser?: boolean;
+	readonly json?: boolean;
+	readonly appName?: string;
+	readonly relayUrl?: string;
+	readonly engine?: SetupEngine;
 	readonly adapters?: readonly SetupPlatform[];
 	readonly owners: readonly string[];
 	readonly discordAppId?: string;
@@ -72,7 +112,13 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 	let fromEnv = false;
 	let status = false;
 	let brokerAgent = false;
+	let slackManifest = false;
+	let openBrowser = false;
+	let json = false;
+	let appName: string | undefined;
+	let relayUrl: string | undefined;
 	let from: string | undefined;
+	let engine: SetupEngine | undefined;
 	let adapters: SetupPlatform[] | undefined;
 	const owners: string[] = [];
 	let discordAppId: string | undefined;
@@ -81,11 +127,25 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 		if (flag === "--from-env") fromEnv = true;
 		else if (flag === "--status") status = true;
 		else if (flag === "--broker-agent") brokerAgent = true;
-		else if (flag === "--from") {
+		else if (flag === "--slack-manifest") slackManifest = true;
+		else if (flag === "--open") openBrowser = true;
+		else if (flag === "--json") json = true;
+		else if (flag === "--name" || flag === "--relay-url") {
+			const value = args[++i];
+			if (value === undefined || value.trim() === "" || value.startsWith("--"))
+				throw new SetupError(`${flag} expects a value\n${SETUP_USAGE}`);
+			if (flag === "--name") appName = value.trim();
+			else relayUrl = value.trim();
+		} else if (flag === "--from") {
 			const value = args[++i];
 			if (value === undefined || value.trim() === "" || value.startsWith("--"))
 				throw new SetupError(`${flag} expects a value\n${SETUP_USAGE}`);
 			from = value;
+		} else if (flag === "--engine") {
+			const value = args[++i]?.trim();
+			if (!value || !(SETUP_ENGINES as readonly string[]).includes(value))
+				throw new SetupError(`--engine expects one of ${SETUP_ENGINES.join(", ")}\n${SETUP_USAGE}`);
+			engine = value as SetupEngine;
 		} else if (flag === "--adapters" || flag === "--owner" || flag === "--discord-app-id") {
 			const value = args[++i];
 			if (value === undefined || value.trim() === "" || value.startsWith("--"))
@@ -99,16 +159,53 @@ export function parseSetupArgs(args: readonly string[]): ParsedSetupArgs {
 			);
 		} else throw new SetupError(`unknown option: ${flag.split("=")[0]}\n${SETUP_USAGE}`);
 	}
-	if (status && (fromEnv || brokerAgent || from !== undefined || adapters || owners.length > 0 || discordAppId))
+	if (
+		status &&
+		(fromEnv ||
+			brokerAgent ||
+			slackManifest ||
+			openBrowser ||
+			json ||
+			appName !== undefined ||
+			relayUrl !== undefined ||
+			from !== undefined ||
+			engine ||
+			adapters ||
+			owners.length > 0 ||
+			discordAppId)
+	)
 		throw new SetupError(`--status takes no other options\n${SETUP_USAGE}`);
-	if (brokerAgent && (fromEnv || adapters || owners.length > 0 || discordAppId))
+	if (
+		brokerAgent &&
+		(fromEnv ||
+			slackManifest ||
+			openBrowser ||
+			json ||
+			appName !== undefined ||
+			relayUrl !== undefined ||
+			engine ||
+			adapters ||
+			owners.length > 0 ||
+			discordAppId)
+	)
 		throw new SetupError(
 			`--broker-agent is standalone and cannot be combined with adapter setup options\n${SETUP_USAGE}`,
 		);
+	if (slackManifest && (fromEnv || engine || adapters || owners.length > 0 || discordAppId || from !== undefined))
+		throw new SetupError(
+			`--slack-manifest is standalone and cannot be combined with adapter setup options\n${SETUP_USAGE}`,
+		);
+	if (!slackManifest && (json || appName !== undefined || relayUrl !== undefined))
+		throw new SetupError(`--json, --name, and --relay-url require --slack-manifest\n${SETUP_USAGE}`);
 	if (from !== undefined && !brokerAgent) throw new SetupError(`--from requires --broker-agent\n${SETUP_USAGE}`);
 	return {
-		mode: status ? "status" : brokerAgent ? "broker-agent" : "setup",
+		mode: status ? "status" : brokerAgent ? "broker-agent" : slackManifest ? "slack-manifest" : "setup",
 		fromEnv,
+		...(openBrowser ? { openBrowser } : {}),
+		...(json ? { json } : {}),
+		...(appName ? { appName } : {}),
+		...(relayUrl ? { relayUrl } : {}),
+		...(engine ? { engine } : {}),
 		...(adapters ? { adapters } : {}),
 		owners,
 		...(discordAppId ? { discordAppId } : {}),
@@ -200,11 +297,13 @@ export interface ValidatedIdentity {
 	readonly ownerId?: string;
 	/** Every owner id the platform resolved for the application (#862). */
 	readonly ownerIds?: readonly string[];
+	/** Whether the bot has a profile picture; absent when the platform did not say. */
+	readonly hasPicture?: boolean;
 	/** Application ID (Discord only). */
 	readonly appId?: string;
 }
 
-async function requestJson(
+export async function requestJson(
 	fetcher: FetchLike,
 	platform: string,
 	url: string,
@@ -283,6 +382,7 @@ export async function validateDiscord(
 		platform: "discord",
 		summary: `bot named ${String(me.body.username ?? "?")} (${String(me.body.id ?? "?")}) of application ${appId}`,
 		appId,
+		...(me.body.avatar === undefined ? {} : { hasPicture: me.body.avatar !== null }),
 		...(ownerId ? { ownerId } : {}),
 		...(ownerIds.length > 0 ? { ownerIds } : {}),
 	};
@@ -364,7 +464,7 @@ export async function validateAll(tokens: SetupTokens, fetcher: FetchLike): Prom
 }
 
 /** Atomic 0600 write: a temp file created 0600, then renamed over the target. */
-export async function writePrivateFile(path: string, contents: string): Promise<void> {
+export async function writePrivateFile(path: string, contents: string | Uint8Array): Promise<void> {
 	const temporary = `${path}.${randomUUID()}.tmp`;
 	try {
 		await writeFile(temporary, contents, { flag: "wx", mode: 0o600 });
@@ -375,7 +475,7 @@ export async function writePrivateFile(path: string, contents: string): Promise<
 	}
 }
 
-async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
+export async function readJsonObject(path: string): Promise<Record<string, unknown> | undefined> {
 	let text: string;
 	try {
 		text = await readFile(path, "utf8");
@@ -394,10 +494,218 @@ async function readJsonObject(path: string): Promise<Record<string, unknown> | u
 	return parsed as Record<string, unknown>;
 }
 
+function asSetupRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+async function cliExecutableFile(path: string): Promise<string | undefined> {
+	if (!path || !isAbsolute(path)) return undefined;
+	try {
+		const info = await stat(path);
+		if (!info.isFile()) return undefined;
+		await access(path, fsConstants.X_OK);
+		return path;
+	} catch {
+		return undefined;
+	}
+}
+
+const SETUP_CLI_PROBE_TIMEOUT_MS = 2_000;
+
+/**
+ * Bounded probe for one engine CLI command. Setup runs this only after
+ * `assertTrustedAgySetupEnvironment` has passed.
+ */
+async function probeCliSetupCommand(
+	path: string,
+	args: readonly string[],
+	env: NodeJS.ProcessEnv,
+	timeoutMs: number,
+): Promise<AgyProbeOutcome> {
+	let child: ReturnType<typeof Bun.spawn>;
+	try {
+		child = Bun.spawn([path, ...args], {
+			cwd: env.PWD,
+			env,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			detached: true,
+		});
+	} catch (error) {
+		return { state: "error", detail: error instanceof Error ? error.message : String(error) };
+	}
+	const killChild = () => {
+		try {
+			process.kill(-child.pid, "SIGKILL");
+		} catch {
+			/* not a group leader or already exited */
+		}
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			/* already exited */
+		}
+	};
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const timeout = new Promise<"timeout">((resolve) => {
+			timer = setTimeout(() => {
+				killChild();
+				resolve("timeout");
+			}, timeoutMs);
+			timer.unref?.();
+		});
+		const result = await Promise.race([
+			(async () => {
+				const [stdout, stderr, exitCode] = await Promise.all([
+					child.stdout instanceof ReadableStream ? new Response(child.stdout).text() : Promise.resolve(""),
+					child.stderr instanceof ReadableStream ? new Response(child.stderr).text() : Promise.resolve(""),
+					child.exited,
+				]);
+				return { stdout, stderr, exitCode };
+			})(),
+			timeout,
+		]);
+		if (result === "timeout") return { state: "timeout" };
+		return { state: "answered", exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+	} catch (error) {
+		killChild();
+		return { state: "error", detail: error instanceof Error ? error.message : String(error) };
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+/**
+ * Bounded engine executable check using the same parser and identity confirmation
+ * as the gateway's runtime preflight so setup never persists a config boot will reject.
+ */
+async function cliSetupVersionError(
+	engine: CliEngine,
+	path: string,
+	env: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+	const { productName, minVersion, executableEnv } = CLI_ENGINE_SPECS[engine];
+	const result = await verifyCliEngineExecutable(
+		engine,
+		(args, timeoutMs) => probeCliSetupCommand(path, args, env, timeoutMs),
+		{ timeoutMs: SETUP_CLI_PROBE_TIMEOUT_MS },
+	);
+	if (result.ok) return undefined;
+	const problem = `cannot configure engine "${engine}": ${path}`;
+	const fix = `install ${productName} (>= ${minVersion}) or fix config.${engine}.executable, then rerun setup`;
+	if (result.reason === "timeout")
+		return `${problem} ${result.probe} timed out after ${SETUP_CLI_PROBE_TIMEOUT_MS}ms; ${fix}`;
+	if (result.reason === "error") return `${problem} ${result.error}; ${fix}`;
+	if (result.reason === "below-minimum")
+		return `${problem} ${result.error}; upgrade ${productName} (>= ${minVersion}), set ${executableEnv}, or fix config.${engine}.executable, then rerun setup`;
+	return `${problem} is not ${engine === "agy" ? "an" : "a"} ${engine} executable (${result.probe} exited without a valid ${engine} version); ${fix}`;
+}
+
+/** Result of resolving the engine executable setup must persist for managed services. */
+interface CliSetupExecutableResolution {
+	readonly error?: string;
+	readonly executable?: string;
+	/** True when setup resolved an executable itself and must write it to `config.<engine>.executable`. */
+	readonly persist?: boolean;
+}
+
+/**
+ * Resolves the engine executable boot will use. An existing configured path is
+ * validated and preserved; otherwise the first executable candidate found
+ * (environment, PATH, standard user locations) is returned so setup can persist
+ * it for LaunchAgent/systemd services, which receive only GAJAEWAY_HOME and
+ * their own PATH.
+ */
+async function resolveCliSetupExecutable(
+	engine: CliEngine,
+	existingConfig: Record<string, unknown> | undefined,
+	env: NodeJS.ProcessEnv,
+): Promise<CliSetupExecutableResolution> {
+	const { binary, executableEnv, productName, minVersion } = CLI_ENGINE_SPECS[engine];
+	try {
+		assertTrustedProjectEnvironment([executableEnv, "HOME", "USERPROFILE", "PATH"], env);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		return { error: `cannot configure engine "${engine}": ${detail}` };
+	}
+	const section = asSetupRecord(existingConfig?.[engine]);
+	const rawConfigured = typeof section?.executable === "string" ? section.executable : "";
+	const configured = rawConfigured.trim();
+	if (configured) {
+		if (!isAbsolute(configured))
+			return {
+				error: `cannot configure engine "${engine}": config.${engine}.executable must be an absolute path to the ${engine} executable; fix ${configured}, then rerun setup`,
+			};
+		if (!(await cliExecutableFile(configured)))
+			return {
+				error: `cannot configure engine "${engine}": config.${engine}.executable is not an executable ${engine} file: ${configured}; install ${productName} (>= ${minVersion}) or fix the path, then rerun setup`,
+			};
+		const versionError = await cliSetupVersionError(engine, configured, env);
+		if (versionError !== undefined) return { error: versionError };
+		return {
+			executable: configured,
+			...(configured === rawConfigured ? {} : { persist: true }),
+		};
+	}
+	const explicit = env[executableEnv];
+	const candidates: string[] = [];
+	if (explicit) candidates.push(explicit);
+	const fromPath = env.PATH !== undefined ? Bun.which(binary, { PATH: env.PATH }) : Bun.which(binary);
+	if (fromPath) candidates.push(fromPath);
+	const home = env.HOME || homedir();
+	candidates.push(join(home, ".local", "bin", binary), `/usr/local/bin/${binary}`, `/opt/homebrew/bin/${binary}`);
+	let versionError: string | undefined;
+	for (const candidate of candidates) {
+		const resolved = await cliExecutableFile(candidate);
+		if (!resolved) continue;
+		const candidateVersionError = await cliSetupVersionError(engine, resolved, env);
+		if (candidateVersionError === undefined) return { executable: resolved, persist: true };
+		if (explicit !== undefined && candidate === explicit) return { error: candidateVersionError };
+		versionError ??= candidateVersionError;
+	}
+	if (versionError !== undefined) return { error: versionError };
+	return {
+		error: `cannot configure engine "${engine}": no ${engine} executable is available in this environment (the stock Compose image installs GJC only and does not wire a ${engine} CLI); install ${productName} (>= ${minVersion}), set ${executableEnv}, or set config.${engine}.executable, then rerun setup`,
+	};
+}
+
+/**
+ * Validates the model a setup engine switch would preserve against the same
+ * engine ingress rules the gateway applies at boot. Rejects an incompatible GJC
+ * selector before any file is modified instead of leaving an unbootable config.
+ */
+async function cliSetupModelError(engine: CliEngine, model: unknown, agentDir: string): Promise<string | undefined> {
+	if (typeof model === "string") return cliModelSelectorError(engine, model);
+	const record = asSetupRecord(model);
+	if (!record || Object.keys(record).length !== 1 || typeof record.preset !== "string" || record.preset.trim() === "")
+		return "model must be a non-empty selector string or contain only preset";
+	const preset = record.preset.trim();
+	let profiles = new Map<string, unknown>();
+	try {
+		const parsed = Bun.YAML.parse(await readFile(join(agentDir, "models.yml"), "utf8")) as unknown;
+		const map = asSetupRecord(asSetupRecord(parsed)?.profiles);
+		if (map) profiles = new Map(Object.entries(map));
+	} catch {
+		// Missing or malformed models.yml: there are no GJC profiles to resolve.
+	}
+	if (profiles.has(preset)) {
+		const resolved = resolveGjcProfileForCliEngine(engine, profiles.get(preset));
+		if (!resolved.ok) return `GJC profile "${preset}" is not supported by the ${engine} engine (${resolved.error})`;
+		return undefined;
+	}
+	return cliModelSelectorError(engine, preset);
+}
+
 export interface ApplySetupOptions {
 	readonly home: string;
 	readonly tokens: SetupTokens;
 	readonly owners: readonly string[];
+	readonly engine?: SetupEngine;
+	readonly env?: NodeJS.ProcessEnv;
 	/**
 	 * Retained so a call site can hand setup the ids it resolved (#862), but
 	 * deliberately unused for authorization: membership- or lookup-derived ids
@@ -413,6 +721,58 @@ export interface AppliedSetup {
 }
 
 /**
+ * Validates that preserving `existingConfig` under the effective engine
+ * produces a bootable gateway configuration before any files are modified.
+ * Returns the validated engine config section when a resolved executable must be persisted.
+ */
+export async function validateEngineConfigTransition(input: {
+	readonly home: string;
+	readonly configPath: string;
+	readonly existingConfig: Record<string, unknown> | undefined;
+	readonly engine?: SetupEngine;
+	readonly env?: NodeJS.ProcessEnv;
+}): Promise<{ readonly engineSection?: Record<string, unknown> }> {
+	const { home, configPath, existingConfig } = input;
+	const mergedEngine = input.engine ?? existingConfig?.engine ?? "gjc";
+	const existingServiceTier = existingConfig?.serviceTier;
+	if (
+		isCliEngine(mergedEngine) &&
+		existingServiceTier !== undefined &&
+		!(
+			typeof existingServiceTier === "string" &&
+			(CLI_ENGINE_SERVICE_TIERS as readonly string[]).includes(existingServiceTier)
+		)
+	) {
+		throw new SetupError(
+			`cannot configure engine "${mergedEngine}" with serviceTier ${JSON.stringify(existingServiceTier)}: the ${mergedEngine} engine has no processing-tier control and only accepts ${CLI_ENGINE_SERVICE_TIERS.join(", ")}; remove serviceTier or set it to one of those in ${configPath}, then rerun setup`,
+		);
+	}
+	if (isCliEngine(mergedEngine) && existingConfig?.model !== undefined) {
+		const existingGjc = asSetupRecord(existingConfig.gjc);
+		const agentDir =
+			typeof existingGjc?.agentDir === "string" && existingGjc.agentDir.trim() !== ""
+				? existingGjc.agentDir
+				: homeLayout(home).brokerAgentDir;
+		const modelError = await cliSetupModelError(mergedEngine, existingConfig.model, agentDir);
+		if (modelError !== undefined) {
+			throw new SetupError(
+				`cannot configure engine "${mergedEngine}" with model ${JSON.stringify(existingConfig.model)}: ${modelError}; replace model in ${configPath} with a ${mergedEngine}-compatible selector or remove it, then rerun setup`,
+			);
+		}
+	}
+	let engineSection: Record<string, unknown> | undefined;
+	if (isCliEngine(mergedEngine)) {
+		const executable = await resolveCliSetupExecutable(mergedEngine, existingConfig, input.env ?? process.env);
+		if (executable.error !== undefined) throw new SetupError(executable.error);
+		if (executable.persist)
+			engineSection = {
+				[mergedEngine]: { ...asSetupRecord(existingConfig?.[mergedEngine]), executable: executable.executable },
+			};
+	}
+	return engineSection === undefined ? {} : { engineSection };
+}
+
+/**
  * Writes secrets, adapter configs, and the gateway config. Existing files are
  * merged, not replaced: re-running setup for one adapter (token rotation)
  * leaves the other adapters and every unrelated config field untouched.
@@ -424,54 +784,57 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	const configPath = join(home, "config.json");
 	const adapterPath = (platform: SetupPlatform) => join(home, `adapter-${platform}.json`);
 	const existingConfig = await readJsonObject(configPath);
+	const { engineSection } = await validateEngineConfigTransition({
+		home,
+		configPath,
+		existingConfig,
+		engine: options.engine,
+		env: options.env,
+	});
 	const existingAdapters = new Map<SetupPlatform, Record<string, unknown> | undefined>();
 	for (const platform of SETUP_PLATFORMS)
 		if (tokens[platform]) existingAdapters.set(platform, await readJsonObject(adapterPath(platform)));
 
-	await mkdir(home, { recursive: true, mode: 0o700 });
-	await chmod(home, 0o700);
-	await mkdir(secretsDir, { recursive: true, mode: 0o700 });
-	await chmod(secretsDir, 0o700);
-
-	const written: string[] = [];
-	const secret = async (name: string, value: string) => {
-		const path = join(secretsDir, name);
-		await writePrivateFile(path, `${value}\n`);
-		written.push(path);
-		return path;
-	};
+	// Build the exact merged config before the first filesystem write so the
+	// gateway parser, not a later boot, decides whether every retained engine
+	// field under the selected engine is valid.
 	const credentials: Record<string, { credentialFile: string }> = {};
 	const adapterConfigs: [SetupPlatform, Record<string, unknown>][] = [];
 	if (tokens.discord) {
-		credentials.discord = { credentialFile: await secret(SECRET_FILES.discord, tokens.discord.token) };
+		credentials.discord = { credentialFile: join(secretsDir, SECRET_FILES.discord) };
 		adapterConfigs.push(["discord", { tokenFile: `secrets/${SECRET_FILES.discord}` }]);
 	}
 	if (tokens.slack) {
-		credentials["slack-bot"] = { credentialFile: await secret(SECRET_FILES.slackBot, tokens.slack.botToken) };
-		credentials["slack-app"] = { credentialFile: await secret(SECRET_FILES.slackApp, tokens.slack.appToken) };
+		credentials["slack-bot"] = { credentialFile: join(secretsDir, SECRET_FILES.slackBot) };
+		credentials["slack-app"] = { credentialFile: join(secretsDir, SECRET_FILES.slackApp) };
 		adapterConfigs.push([
 			"slack",
 			{ botTokenFile: `secrets/${SECRET_FILES.slackBot}`, appTokenFile: `secrets/${SECRET_FILES.slackApp}` },
 		]);
 	}
 	if (tokens.telegram) {
-		credentials.telegram = { credentialFile: await secret(SECRET_FILES.telegram, tokens.telegram.token) };
+		credentials.telegram = { credentialFile: join(secretsDir, SECRET_FILES.telegram) };
 		adapterConfigs.push(["telegram", { tokenFile: `secrets/${SECRET_FILES.telegram}` }]);
 	}
-	for (const [platform, references] of adapterConfigs) {
-		const path = adapterPath(platform);
-		await writePrivateFile(
-			path,
-			`${JSON.stringify({ ...existingAdapters.get(platform), ...references }, null, "\t")}\n`,
-		);
-		written.push(path);
-	}
+	const mergedAdapters = adapterConfigs.map(([platform, references]) => {
+		const existingAdapter = existingAdapters.get(platform);
+		// Switching Slack back to direct Socket Mode (appTokenFile) must remove any
+		// prior hosted relay section because the two transport modes are mutually exclusive.
+		const mergedAdapter =
+			platform === "slack" && existingAdapter
+				? (({ relay: _dropRelay, ...rest }) => ({ ...rest, ...references }))(existingAdapter)
+				: { ...existingAdapter, ...references };
+		return [platform, mergedAdapter] as const;
+	});
 
 	const base = existingConfig ?? { schemaVersion: 1 };
-	const previousCredentials =
+	const rawPreviousCredentials =
 		typeof base.credentials === "object" && base.credentials !== null && !Array.isArray(base.credentials)
 			? (base.credentials as Record<string, unknown>)
 			: {};
+	const previousCredentials = tokens.slack
+		? (({ "slack-relay": _dropSlackRelay, ...rest }) => rest)(rawPreviousCredentials)
+		: rawPreviousCredentials;
 	const previousAllowlist = Array.isArray(base.mentionAllowlist)
 		? base.mentionAllowlist.filter((id): id is string => typeof id === "string")
 		: [];
@@ -490,10 +853,37 @@ export async function applySetup(options: ApplySetupOptions): Promise<AppliedSet
 	const ownerTarget = existingOwnerTarget ?? undefined;
 	const config = {
 		...base,
+		...(options.engine ? { engine: options.engine } : {}),
+		...engineSection,
 		credentials: { ...previousCredentials, ...credentials },
 		...(owners.length > 0 ? { mentionAllowlist: owners } : {}),
 		...(ownerTarget ? { ownerTarget } : {}),
 	};
+	assertValidSetupConfig(config, configPath);
+
+	await mkdir(home, { recursive: true, mode: 0o700 });
+	await chmod(home, 0o700);
+	await mkdir(secretsDir, { recursive: true, mode: 0o700 });
+	await chmod(secretsDir, 0o700);
+
+	const written: string[] = [];
+	const secret = async (name: string, value: string) => {
+		const path = join(secretsDir, name);
+		await writePrivateFile(path, `${value}\n`);
+		written.push(path);
+		return path;
+	};
+	if (tokens.discord) await secret(SECRET_FILES.discord, tokens.discord.token);
+	if (tokens.slack) {
+		await secret(SECRET_FILES.slackBot, tokens.slack.botToken);
+		await secret(SECRET_FILES.slackApp, tokens.slack.appToken);
+	}
+	if (tokens.telegram) await secret(SECRET_FILES.telegram, tokens.telegram.token);
+	for (const [platform, mergedAdapter] of mergedAdapters) {
+		const path = adapterPath(platform);
+		await writePrivateFile(path, `${JSON.stringify(mergedAdapter, null, "\t")}\n`);
+		written.push(path);
+	}
 	await writePrivateFile(configPath, `${JSON.stringify(config, null, "\t")}\n`);
 	written.push(configPath);
 	return {
@@ -538,6 +928,7 @@ export async function tokensFromPrompts(
 	prompter: Prompter,
 	parsed: ParsedSetupArgs,
 	log?: (line: string) => void,
+	openUrl?: BrowserOpener,
 ): Promise<{ tokens: SetupTokens; owners: string[] }> {
 	const wanted = parsed.adapters ?? [];
 	const enable = async (platform: SetupPlatform, label: string) =>
@@ -546,11 +937,15 @@ export async function tokensFromPrompts(
 	if (await enable("discord", "Discord")) {
 		const logger = log ?? (() => {});
 		printDiscordSetupGuide(logger);
+		if (parsed.openBrowser && openUrl) await openUrl("https://discord.com/developers/applications");
 		const token = await askRequiredSecret(prompter, "Paste your Discord bot token here (input hidden): ");
 		const appId = parsed.discordAppId ?? (await prompter.ask("Discord application id (optional): ")).trim();
 		tokens.discord = { token, ...(appId ? { appId } : {}) };
 	}
 	if (await enable("slack", "Slack (Socket Mode)")) {
+		const logger = log ?? (() => {});
+		const manifestUrl = printSlackSetupGuide(logger);
+		if (parsed.openBrowser && openUrl) await openUrl(manifestUrl);
 		const botToken = await askRequiredSecret(prompter, "Slack bot token xoxb-… (input hidden): ");
 		const appToken = await askRequiredSecret(prompter, "Slack app-level token xapp-… (input hidden): ");
 		tokens.slack = { botToken, appToken };
@@ -643,7 +1038,10 @@ async function defaultBrokerAgentRunner(command: readonly string[]): Promise<Bro
 async function setupBinDir(options: RunSetupOptions): Promise<string> {
 	if (options.binDir !== undefined) return options.binDir;
 	const env = options.env ?? process.env;
-	if (env.GAJAEWAY_BIN_DIR) return env.GAJAEWAY_BIN_DIR;
+	if (env.GAJAEWAY_BIN_DIR) {
+		assertTrustedProjectEnvironment(["GAJAEWAY_BIN_DIR"], env);
+		return env.GAJAEWAY_BIN_DIR;
+	}
 	const executable = await realpath(process.execPath).catch(() => undefined);
 	if (executable !== undefined && basename(executable).startsWith("gajaeway")) return dirname(executable);
 	throw new SetupError("setup --broker-agent requires the installed gajaeway binary or an explicit bin directory");
@@ -656,14 +1054,30 @@ export interface RunSetupOptions {
 	readonly prompter?: () => Prompter;
 	readonly log?: (line: string) => void;
 	readonly runBrokerAgent?: BrokerAgentRunner;
+	readonly openUrl?: BrowserOpener;
 }
 
 /** The whole command. Returns the lines it printed so tests can assert nothing secret escaped. */
 export async function runSetup(args: readonly string[], options: RunSetupOptions): Promise<void> {
 	const log = options.log ?? ((line: string) => console.log(line));
+	const openUrl = options.openUrl ?? openBrowserUrl;
 	const parsed = parseSetupArgs(args);
 	if (parsed.mode === "status") {
 		log((await enabledAdapters(options.home)).join(","));
+		return;
+	}
+	if (parsed.mode === "slack-manifest") {
+		const manifestOptions = {
+			...(parsed.appName ? { appName: parsed.appName } : {}),
+			...(parsed.relayUrl ? { relayBaseUrl: parsed.relayUrl } : {}),
+		};
+		if (parsed.json) {
+			log(JSON.stringify(buildSlackAppManifest(manifestOptions), null, 2));
+			return;
+		}
+		const url = generateSlackManifestUrl(manifestOptions);
+		printSlackSetupGuide(log, manifestOptions);
+		if (parsed.openBrowser) await openUrl(url);
 		return;
 	}
 	if (parsed.mode === "broker-agent") {
@@ -691,7 +1105,7 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 	} else {
 		const prompter = (options.prompter ?? terminalPrompter)();
 		try {
-			({ tokens, owners } = await tokensFromPrompts(prompter, parsed, log));
+			({ tokens, owners } = await tokensFromPrompts(prompter, parsed, log, openUrl));
 		} finally {
 			prompter.close();
 		}
@@ -722,6 +1136,8 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			home: options.home,
 			tokens,
 			owners,
+			...(parsed.engine ? { engine: parsed.engine } : {}),
+			...(options.env ? { env: options.env } : {}),
 			...(discordIdentity?.ownerIds ? { appOwnerIds: discordIdentity.ownerIds } : {}),
 		});
 		for (const path of applied.written) log(`wrote ${path}`);
@@ -729,6 +1145,13 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			log(
 				"warning: no owner id configured; the gateway declines every DM until config.json mentionAllowlist names you (rerun setup with --owner ID)",
 			);
+		await giveAvatars({
+			home: options.home,
+			tokens,
+			identities,
+			fetch: options.fetch ?? ((input, init) => fetch(input, init)),
+			log,
+		});
 		log(`enabled adapters: ${(await enabledAdapters(options.home)).join(",")}`);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);

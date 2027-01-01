@@ -218,7 +218,8 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 		).toThrow(/schemaVersion/);
 	});
 
-	test("reads dev v4 and v5 records and upgrades them to v6", () => {
+	test("reads dev v4, v5, and v6 records and upgrades them to v7", () => {
+		expect(LANE_JOB_SCHEMA_VERSION).toBe(7);
 		const hold = {
 			id: `lane-report-${"a".repeat(64)}`,
 			sequence: 1,
@@ -249,10 +250,41 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 		const fromV5 = parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 5, retainedReports: [report] }));
 		expect(fromV5.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
 		expect(fromV5.retainedReports).toEqual([report]);
+
+		const closed = closeAttempt({
+			record: appendAttempt(record(), attempt()),
+			opRef: attempt().opRef,
+			endState: "completed",
+			endedAt: NOW.toISOString(),
+		});
+		const disposition = {
+			key: "dispose-key",
+			opRef: attempt().opRef,
+			actor: "local-operator",
+			reason: "reviewed",
+			evidence: "review:1022",
+			at: NOW.toISOString(),
+			priorState: "awaiting_operator" as const,
+			executionEndUnproven: true as const,
+		};
+		const disposed = { ...closed, state: "disposed" as const, disposition };
+		const parsedDisposition = parseLaneJobRecord(JSON.stringify({ ...disposed, schemaVersion: 6 }));
+		expect(parsedDisposition.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
+		expect(parsedDisposition.disposition).toEqual(disposition);
+		expect(() =>
+			parseLaneJobRecord(
+				JSON.stringify({ ...disposed, schemaVersion: 6, disposition: { ...disposition, actor: "discord/dm/owner" } }),
+			),
+		).toThrow(/executionEndUnproven/);
+		expect(() =>
+			parseLaneJobRecord(
+				JSON.stringify({ ...disposed, schemaVersion: 6, disposition: { ...disposition, executionEndUnproven: false } }),
+			),
+		).toThrow(/executionEndUnproven/);
 	});
 
-	test("writes v6 for #834 reclamation and integration provenance, fenced from dev v5 readers", () => {
-		expect(LANE_JOB_SCHEMA_VERSION).toBe(6);
+	test("writes v7 for #834 reclamation and integration provenance, fenced from dev v6 readers", () => {
+		expect(LANE_JOB_SCHEMA_VERSION).toBe(7);
 		const created = createLaneJobRecord({
 			jobId: "lanejob-project-issue-10-lane-jobs",
 			branch: "work/lane-jobs",
@@ -261,7 +293,7 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 			integrationUrl: "https://example.test/project.git",
 			now: () => NOW,
 		});
-		expect(created.schemaVersion).toBe(6);
+		expect(created.schemaVersion).toBe(7);
 		const reclaimed = parseLaneJobRecord(
 			JSON.stringify({
 				...created,
@@ -274,7 +306,7 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 				reclaimHeadSha: "a".repeat(40),
 			}),
 		);
-		expect(reclaimed.schemaVersion).toBe(6);
+		expect(reclaimed.schemaVersion).toBe(7);
 		expect(reclaimed.integrationRef).toBe("dev");
 		expect(reclaimed.integrationUrl).toBe("https://example.test/project.git");
 		expect(reclaimed.reclaimedAt).toBe(NOW.toISOString());
@@ -303,10 +335,10 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 				}),
 			),
 		).toThrow(/reclaimDeletingAt requires/);
-		// Dev v5 semantics accepted only versions 1-5, so a v6 record carrying
+		// Dev v6 semantics accepted only versions 1-6, so a v7 record carrying
 		// #834 reclamation/integration provenance is unreadable to them rather
 		// than normalized with those landing-proof fields silently dropped.
-		expect(() => parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 7 }))).toThrow(/schemaVersion/);
+		expect(() => parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 8 }))).toThrow(/schemaVersion/);
 	});
 
 	test("accepts valid Git branch names with + for integration provenance", () => {
@@ -859,6 +891,16 @@ describe("awaiting_checks cycle (#481)", () => {
 		const decision = planContinuation(planInput({ record: parked, latestAttempt: parked.attempts[0] }));
 		expect(decision.action).toBe("hold_for_operator");
 		expect(decision.reason).toMatch(/checks are still pending/);
+	});
+
+	test("a re-steer counted after its attempt started keeps the checks cycle", () => {
+		const parked = awaiting();
+		const running = appendAttempt(parked, attempt({ opRef: "gw-lanejob-02" }));
+		expect(running.state).toBe("running");
+		const counted = recordChecksRetry(running, NOW.toISOString());
+		expect(counted.state).toBe("running");
+		expect(counted.awaitingChecks?.retries).toBe(1);
+		expect(counted.awaitingChecks?.since).toBe(parked.awaitingChecks?.since);
 	});
 
 	test("an awaiting_checks record without its cycle, or with a corrupt one, fails closed", () => {

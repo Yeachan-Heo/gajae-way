@@ -1,0 +1,27 @@
+name: GJC pin
+
+# Runs when a change can move the pinned GJC version, which lives in this manifest.
+on:
+  pull_request:
+    paths: [packages/gateway/package.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gjc-pin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tool-turn:
+    name: Pinned GJC runs a tool
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - run: bun install --frozen-lockfile
+      - run: bun scripts/verify-pinned-gjc-turn.ts
