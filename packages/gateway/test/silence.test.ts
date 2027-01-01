@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isShutupToken, isSilenceToken } from "@gajae-gateway/protocol";
@@ -1805,6 +1805,82 @@ test.each([
 			expect(await memoryGit(root, ["ls-tree", "-r", "--name-only", "HEAD"])).not.toContain(dailyPath);
 		else expect(await headDaily()).not.toContain("revocationretryprivatepostmarker");
 		expect(await searchMemory(root, "revocationretryprivatepostmarker", 10)).toEqual([]);
+	} finally {
+		database.close();
+	}
+});
+
+test("suppressed capture removal recognizes capture markers in a CRLF daily file", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-crlf-revocation-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "crlf-revocation-target" } as const;
+		const originKey = "discord/channel/crlf-revocation-target";
+		const deliveryId = "gw-po-crlf-revocation";
+		const secret = "crlfrevocationprivatepostmarker";
+		const text = `[SILENT] ${secret} prose`;
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		const root = await initializeMemory(directory);
+		const now = new Date();
+		await appendDaily(root, JSON.stringify(origin), "owner", "keepcrlfmarker visible", "keep-crlf-capture", now, {
+			skipMapRegen: true,
+		});
+		await appendDaily(root, JSON.stringify(origin), "(posted here from elsewhere)", text, intentId, now, {
+			skipMapRegen: true,
+		});
+		const dailyPath = `${await captureRoot(root)}/${now.toISOString().slice(0, 10)}.md`;
+		const lf = await readFile(join(root, dailyPath), "utf8");
+		await writeFile(join(root, dailyPath), lf.replaceAll("\n", "\r\n"), "utf8");
+		const writer = new CorpusWriter(root);
+		await writer.stageFiles(dailyPath);
+		await writer.commit("write CRLF daily captures");
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "crlf-revocation-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "crlf-revocation-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here from elsewhere)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+				}),
+			});
+		});
+		expect(await memoryGit(root, ["show", `HEAD:${dailyPath}`])).toContain(secret);
+		expect(new DeliveryService(database).sweep(Date.now(), false, true).payloads).toHaveLength(0);
+		expect(database.memory.get(intentId)?.state).toBe("quarantined");
+		const queue = new MemoryClosureQueue(database, directory);
+		await queue.revokeSuppressedDeliveries();
+		expect(database.memory.get(intentId)?.quarantine_reason?.endsWith(":revoked")).toBe(true);
+		const worktree = await readFile(join(root, dailyPath), "utf8");
+		const head = await memoryGit(root, ["show", `HEAD:${dailyPath}`]);
+		for (const content of [worktree, head]) {
+			expect(content).not.toContain(secret);
+			expect(content).toContain("keepcrlfmarker");
+			// The rewrite keeps the file's CRLF ending style instead of mixing LF.
+			expect(content).toContain("\r\n");
+			expect(content.replaceAll("\r\n", "")).not.toContain("\n");
+		}
+		expect(await searchMemory(root, secret, 10)).toEqual([]);
 	} finally {
 		database.close();
 	}

@@ -106,7 +106,12 @@ async function openChannel(
 	reply: string,
 	platform: "discord" | "slack" = "discord",
 	scripted?: ScriptedSessionPort,
-): Promise<{ send(text: string, engagement: object): Promise<any[]> }> {
+): Promise<{
+	send(text: string, engagement: object): Promise<any[]>;
+	request(text: string, engagement: object): void;
+	waitUntil(predicate: () => boolean, message: string): Promise<void>;
+	frames: any[];
+}> {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-speech-gate-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -146,23 +151,36 @@ async function openChannel(
 	socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
 	for (let attempt = 0; attempt < 60 && frames.length < 1; attempt++) await Bun.sleep(5);
 	let sequence = 0;
+	const request = (text: string, engagement: object): void => {
+		const id = `c${++sequence}`;
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "chat.send",
+				params: {
+					origin: { platform, kind: "channel", conversationId: "chan-1" },
+					text,
+					messageId: `m${sequence}`,
+					engagement: { group: true, mentioned: false, ...engagement },
+				},
+			})}\n`,
+		);
+	};
+	const waitUntil = async (predicate: () => boolean, message: string): Promise<void> => {
+		for (let attempt = 0; attempt < 600; attempt++) {
+			if (predicate()) return;
+			await Bun.sleep(5);
+		}
+		expect(predicate(), message).toBe(true);
+	};
 	return {
+		frames,
+		request,
+		waitUntil,
 		async send(text, engagement) {
-			const id = `c${++sequence}`;
-			socket.write(
-				`${JSON.stringify({
-					v: "0.1",
-					type: "request",
-					id,
-					verb: "chat.send",
-					params: {
-						origin: { platform, kind: "channel", conversationId: "chan-1" },
-						text,
-						messageId: `m${sequence}`,
-						engagement: { group: true, mentioned: false, ...engagement },
-					},
-				})}\n`,
-			);
+			request(text, engagement);
 			for (let attempt = 0; attempt < 100; attempt++) await Bun.sleep(5);
 			return frames;
 		},
@@ -246,14 +264,27 @@ test("a file from gated mid-work speech follows the verdicts of its own part and
 	] as const) {
 		const port = new ScriptedSessionPort({ onBind: () => crypto.randomUUID() });
 		const room = await openChannel("", "discord", port);
-		const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+		room.request("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+		await room.waitUntil(() => port.sends.length > 0, "persona turn was not sent");
 		const send = port.sends[0]!;
+		const suppressedBefore = logs.filter((line) => line.startsWith("gateway mid-work speech suppressed ")).length;
 		port.emitAssistant(send.sessionId, midWork, "mid-work", send.opRef);
-		await Bun.sleep(200);
-		expect(messages(frames)).toEqual([]);
+		await room.waitUntil(
+			() => logs.filter((line) => line.startsWith("gateway mid-work speech suppressed ")).length > suppressedBefore,
+			"mid-work speech was not held",
+		);
+		expect(messages(room.frames)).toEqual([]);
 		port.complete(send.opRef, terminal);
-		await Bun.sleep(400);
-		expect(messages(frames)).toEqual([...expected]);
+		// The terminal progress frame is written after every chat.message, so
+		// observing it proves the turn's frames have all reached the client.
+		await room.waitUntil(
+			() =>
+				room.frames.some(
+					(frame) => frame.type === "event" && frame.event === "chat.progress" && frame.payload?.final === true,
+				),
+			"turn did not finish",
+		);
+		expect(messages(room.frames)).toEqual([...expected]);
 		await server?.stop();
 		server = undefined;
 	}

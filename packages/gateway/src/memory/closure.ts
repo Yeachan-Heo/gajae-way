@@ -82,7 +82,10 @@ function captureEntryMatches(content: string, intentId: string, mutation?: Daily
 /** Remove every capture heading block carrying this intent id from a daily file. */
 function removeCaptureIntentEntry(content: string, intentId: string): string {
 	const marker = `${CAPTURE_INTENT_PREFIX}${intentId}`;
-	const lines = content.split("\n");
+	const eol = content.includes("\r\n") ? "\r\n" : "\n";
+	// Split on both endings so a CRLF line never carries a trailing `\r` into the
+	// exact marker comparison; a rewrite keeps the file's existing ending style.
+	const lines = content.split(/\r?\n/);
 	const kept: string[] = [];
 	let block: string[] = [];
 	let removed = false;
@@ -97,7 +100,7 @@ function removeCaptureIntentEntry(content: string, intentId: string): string {
 		block.push(line);
 	}
 	flush();
-	return removed ? kept.join("\n") : content;
+	return removed ? kept.join(eol) : content;
 }
 
 class MemoryContentNotFoundError extends Error {
