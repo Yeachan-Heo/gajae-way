@@ -37,6 +37,12 @@ export type PendingImage = {
 	 * promote the message into an engaged image turn while this marker is present.
 	 */
 	readonly declinedPending?: boolean;
+	/**
+	 * A completed declined fence whose context repair was queued by gateway restore
+	 * reconciliation. It keeps its dedupe-fence identity but blocks newer ingress
+	 * through context-only ingestion or terminal refusal.
+	 */
+	readonly restoredContextPending?: boolean;
 	/** Rejected by adapter policy before any gateway call: no gateway context row ever existed. */
 	readonly adapterDeclined?: boolean;
 	/**
@@ -191,6 +197,7 @@ function validateEntry(value: unknown): asserts value is PendingImage {
 			)) ||
 		("declined" in value && typeof value.declined !== "boolean") ||
 		("declinedPending" in value && typeof value.declinedPending !== "boolean") ||
+		("restoredContextPending" in value && typeof value.restoredContextPending !== "boolean") ||
 		("adapterDeclined" in value && typeof value.adapterDeclined !== "boolean") ||
 		("contextOnly" in value && typeof value.contextOnly !== "boolean") ||
 		("restored" in value && typeof value.restored !== "boolean") ||
@@ -200,6 +207,7 @@ function validateEntry(value: unknown): asserts value is PendingImage {
 		(value.declined === true && value.completed !== true) ||
 		(value.payloadUnknown === true && (value.completed !== true || value.declined === true)) ||
 		(value.declinedPending === true && (value.completed !== true || value.declined !== true)) ||
+		(value.restoredContextPending === true && (value.completed !== true || value.declined !== true)) ||
 		(value.contextOnly === true && (value.completed !== true || value.declined !== true)) ||
 		(value.terminal === true && value.completed === true)
 	) {
@@ -733,8 +741,15 @@ export class ImageOutbox {
 		return this.#entries;
 	}
 
-	/** Retain non-enumerable sources as replay intents after a gateway restore. */
-	async invalidateCompleted(retainGuild: (entry: PendingImage) => boolean): Promise<void> {
+	/**
+	 * Retain non-enumerable sources as replay intents after a gateway restore. A
+	 * declined fence queued for context repair is marked restored-pending so newer
+	 * ingress cannot pass it before its context-only continuation settles.
+	 */
+	async invalidateCompleted(
+		retainGuild: (entry: PendingImage) => boolean,
+		restoredDeclinedPending?: (entry: PendingImage) => boolean,
+	): Promise<void> {
 		return this.#serialize(async () => {
 			const entries = await this.#loadEntries();
 			if (!entries.some((entry) => entry.completed)) return;
@@ -742,8 +757,14 @@ export class ImageOutbox {
 				if (!entry.completed) return [entry];
 				// A declined send never created a gateway turn, so its tombstone is the only
 				// dedupe fence left after a database restore. Keep it instead of resurrecting
-				// the message as replayable work when policy later allows the sender.
-				if (entry.declined) return [entry];
+				// the message as replayable work when policy later allows the sender. A
+				// restored fence whose context repair is queued stays an ingress barrier
+				// until that repair finalizes or rejects it terminally.
+				if (entry.declined) {
+					if (entry.restoredContextPending !== true && restoredDeclinedPending?.(entry) === true)
+						return [{ ...entry, restoredContextPending: true }];
+					return [entry];
+				}
 				// ID-only acceptance does not prove the currently observed image was the
 				// accepted payload; never turn this tombstone back into a replay intent.
 				if (entry.payloadUnknown === true) return [entry];
@@ -968,6 +989,27 @@ export class ImageOutbox {
 			const entries = await this.#loadEntries();
 			const kept = entries.filter(keep);
 			if (kept.length === entries.length) return;
+			await writeEntries(this.#path, kept);
+			this.#entries = kept;
+			this.#dropped = 0;
+			this.#index = new Map(kept.map((entry) => [entry.messageId, entry]));
+		});
+	}
+
+	/** Clear pending context-repair markers for a batch of declined fences in one write. */
+	async finalizeDeclinedPending(ids: ReadonlySet<string>): Promise<void> {
+		if (ids.size === 0) return;
+		return this.#serialize(async () => {
+			const entries = await this.#loadEntries();
+			let changed = false;
+			const kept = entries.map((entry) => {
+				if (!ids.has(entry.messageId) || (entry.declinedPending !== true && entry.restoredContextPending !== true))
+					return entry;
+				changed = true;
+				const { declinedPending: _pending, restoredContextPending: _restoredPending, ...finalized } = entry;
+				return finalized;
+			});
+			if (!changed) return;
 			await writeEntries(this.#path, kept);
 			this.#entries = kept;
 			this.#dropped = 0;

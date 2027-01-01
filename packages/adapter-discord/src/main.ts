@@ -2351,6 +2351,21 @@ function isDeclinedPendingImage(entry: PendingImage): boolean {
 	);
 }
 
+/** A restored declined fence whose queued context repair has not finalized yet. */
+function isRestoredDeclinedContextPendingImage(entry: PendingImage): boolean {
+	return (
+		entry.completed === true &&
+		entry.declined === true &&
+		entry.restoredContextPending === true &&
+		entry.adapterDeclined !== true
+	);
+}
+
+/** A completed declined fence whose context-only continuation still blocks ingress. */
+function isDeclinedContextPendingImage(entry: PendingImage): boolean {
+	return isDeclinedPendingImage(entry) || isRestoredDeclinedContextPendingImage(entry);
+}
+
 /** Gateway rejects prompt images combined with these control commands as invalid params. */
 function isImageControlCommandBody(text: string): boolean {
 	return (
@@ -3106,7 +3121,7 @@ export class ReconnectingGateway {
 					// A scheduled retry inherits the owner's live/recovery context; a recovered
 					// intent must not gain presence just because the retry runs in-process.
 					if (pending) {
-						if (pending.completed === true && pending.declined === true && pending.declinedPending === true)
+						if (isDeclinedContextPendingImage(pending))
 							return this.processImage(message, engagement, unnamed, turn, recovered, false, liveRetry, livePresence);
 						return this.retryPendingImage(pending, undefined, false, liveRetry, livePresence);
 					}
@@ -3135,7 +3150,8 @@ export class ReconnectingGateway {
 				// A pending declined disposition already owns a completed row, but its
 				// context repair has not settled yet, so keep the waiter held until the
 				// fence is finalized or the retry budget dead-letters it.
-				const resolved = current?.completed === true && current.declinedPending !== true;
+				const resolved =
+					current?.completed === true && current.declinedPending !== true && current.restoredContextPending !== true;
 				if (!parked && !resolved && !(current?.terminal && current.audited)) await wait.promise;
 			}
 		} finally {
@@ -3206,10 +3222,10 @@ export class ReconnectingGateway {
 			const waits = blockers.map((blocker) => this.imageSettlement(blocker.messageId));
 			for (const blocker of blockers) {
 				if (this.#imageOwners.has(blocker.messageId) || this.#imageRetries.has(blocker.messageId)) continue;
-				if (isDeclinedPendingImage(blocker)) {
+				if (isDeclinedContextPendingImage(blocker)) {
 					// A declined fence whose context-only repair did not finalize before a
-					// restart still owns the conversation's ordering: join or start that
-					// repair before letting newer ingress open a turn.
+					// restart, or was queued by a gateway restore, still owns the conversation's
+					// ordering: join or start that repair before letting newer ingress open a turn.
 					void this.replayDeclinedPendingImage(blocker)
 						.then((repaired) => {
 							if (!repaired) this.scheduleRecoveryRetry();
@@ -3386,7 +3402,9 @@ export class ReconnectingGateway {
 			messageId: message.id,
 			channelId,
 			completed: true,
-			completedAt: Date.now(),
+			// Keep an existing fence's completion time: a restored fence repaired
+			// after a gateway restore must retain its original replay-horizon age.
+			completedAt: entry?.completedAt ?? Date.now(),
 			declined: true,
 			...(pending ? { declinedPending: true } : {}),
 			...(entry?.contextOnly === true ? { contextOnly: true } : {}),
@@ -3493,11 +3511,14 @@ export class ReconnectingGateway {
 			}
 			await turn;
 			if (
-				await this.hasUnresolvedImagePredecessor({
-					messageId: message.id,
-					channelId,
-					origin: disposition?.origin ?? sourceOrigin,
-				})
+				await this.hasUnresolvedImagePredecessor(
+					{
+						messageId: message.id,
+						channelId,
+						origin: disposition?.origin ?? sourceOrigin,
+					},
+					false,
+				)
 			)
 				return "unavailable";
 			await this.ensureCursors();
@@ -3697,7 +3718,7 @@ export class ReconnectingGateway {
 		fallbackOrigin: OriginRef,
 		fallbackChannelId: string,
 	): Promise<boolean> {
-		if (entry.declinedPending !== true) return true;
+		if (entry.declinedPending !== true && entry.restoredContextPending !== true) return true;
 		try {
 			await this.#imageOutbox.put(this.declinedImageFence(entry, message, fallbackOrigin, fallbackChannelId, false));
 			this.releaseImageWaiters(entry.messageId);
@@ -3964,12 +3985,7 @@ export class ReconnectingGateway {
 		}
 		// A pending declined disposition is authoritative even if policy now engages or
 		// the source was edited: finish its context repair before any image work.
-		if (
-			entry.completed === true &&
-			entry.declined === true &&
-			entry.declinedPending === true &&
-			entry.adapterDeclined !== true
-		) {
+		if (isDeclinedContextPendingImage(entry)) {
 			return await this.finishDeclinedImage(entry, message, sourceOrigin, engagement, turn, true);
 		}
 		const admittedIdentity = entry.sourceIdentity ?? imageSourceIdentity(message);
@@ -4208,10 +4224,15 @@ export class ReconnectingGateway {
 	 * while its turn targets a thread, and a cross-source predecessor targeting that same
 	 * thread must still hold every retry and deferral. Parked (budget-backoff) rows are not
 	 * deliverable work and keep the documented exception; completed and terminal rows are
-	 * resolved evidence and never block. An unreadable journal cannot prove ordering, so it
-	 * holds the intent retryable instead of sending out of order.
+	 * resolved evidence and never block unless their context-only continuation is pending.
+	 * An unreadable journal cannot prove ordering, so it holds the intent retryable instead
+	 * of sending out of order. Recovery-driven context repair passes
+	 * `includeRestoredContextRepair = false` so it does not wait on other restored fences.
 	 */
-	private async hasUnresolvedImagePredecessor(entry: PendingImage): Promise<boolean> {
+	private async hasUnresolvedImagePredecessor(
+		entry: PendingImage,
+		includeRestoredContextRepair = true,
+	): Promise<boolean> {
 		for (;;) {
 			// A pending restore can still turn an older completed row into a replay
 			// intent. Do not let this owner prepare or send past it.
@@ -4221,6 +4242,7 @@ export class ReconnectingGateway {
 				entry.messageId,
 				entry.channelId,
 				this.imageDestinationConversation(entry) ?? entry.channelId,
+				includeRestoredContextRepair,
 			);
 			// A rewind detected while the journal was read makes that read stale:
 			// completed rows it treated as resolved may still become replay intents.
@@ -4240,8 +4262,9 @@ export class ReconnectingGateway {
 	 * Older durable intents in one conversation that still owe delivery, or undefined when
 	 * the journal cannot be read. Terminal rows are resolved evidence and a parked row is not
 	 * deliverable work: both keep the documented release exceptions. A completed declined
-	 * fence whose context-only continuation is still pending (`declinedPending`) remains a
-	 * blocker across restart until its repair finalizes or reaches a terminal refusal.
+	 * fence whose context-only continuation is still pending (`declinedPending`) or whose
+	 * restored context repair is queued (`restoredContextPending`) remains a blocker across
+	 * restart until its repair finalizes or reaches a terminal refusal.
 	 *
 	 * `conversationId` widens the match to a restored image whose reply destination is that
 	 * conversation: a live image can live in a parent channel while its gateway turn targets
@@ -4253,6 +4276,7 @@ export class ReconnectingGateway {
 		messageId: string,
 		channelId: string,
 		conversationId?: string,
+		includeRestoredContextRepair = true,
 	): Promise<PendingImage[] | undefined> {
 		let pending: readonly PendingImage[];
 		try {
@@ -4264,7 +4288,9 @@ export class ReconnectingGateway {
 			(candidate) =>
 				candidate.messageId !== messageId &&
 				candidate.terminal !== true &&
-				(!candidate.completed || isDeclinedPendingImage(candidate)) &&
+				(!candidate.completed ||
+					isDeclinedPendingImage(candidate) ||
+					(includeRestoredContextRepair && isRestoredDeclinedContextPendingImage(candidate))) &&
 				// An unresolved legacy ACK is not deliverable work: it must never hold newer
 				// messages in the conversation behind it while its disposition is unknown.
 				this.#cursors?.acknowledged[candidate.messageId]?.legacyUnresolved !== true &&
@@ -4470,16 +4496,14 @@ export class ReconnectingGateway {
 		}
 		let incomplete = false;
 		const rows = pending
-			.filter(
-				(entry) =>
-					entry.completed === true &&
-					entry.declined === true &&
-					entry.declinedPending === true &&
-					entry.adapterDeclined !== true,
-			)
+			.filter((entry) => isDeclinedContextPendingImage(entry))
 			.sort((a, b) => compareSnowflakeIds(a.messageId, b.messageId));
+		const finalizedRestored = new Set<string>();
 		for (const entry of rows) {
-			if (passClient !== undefined && this.#client !== passClient) return true;
+			if (passClient !== undefined && this.#client !== passClient) {
+				incomplete = true;
+				break;
+			}
 			if (
 				this.#imageOwners.has(entry.messageId) ||
 				this.#imageTurnOpen.has(entry.messageId) ||
@@ -4495,29 +4519,35 @@ export class ReconnectingGateway {
 				incomplete = true;
 				continue;
 			}
-			if (
-				latest === undefined ||
-				latest.completed !== true ||
-				latest.declined !== true ||
-				latest.declinedPending !== true ||
-				latest.adapterDeclined === true
-			)
-				continue;
-			if (!(await this.replayDeclinedPendingImage(latest, passClient))) incomplete = true;
+			if (latest === undefined || !isDeclinedContextPendingImage(latest)) continue;
+			if (!(await this.replayDeclinedPendingImage(latest, passClient, finalizedRestored))) incomplete = true;
+		}
+		if (finalizedRestored.size > 0) {
+			try {
+				await this.#imageOutbox.finalizeDeclinedPending(finalizedRestored);
+				for (const messageId of finalizedRestored) this.resolveDeclinedPendingFence(messageId);
+			} catch {
+				incomplete = true;
+			}
 		}
 		return incomplete;
 	}
 
-	private async replayDeclinedPendingImage(entry: PendingImage, passClient?: GajaewayClient): Promise<boolean> {
+	private async replayDeclinedPendingImage(
+		entry: PendingImage,
+		passClient?: GajaewayClient,
+		finalizedRestored?: Set<string>,
+	): Promise<boolean> {
 		const current = () => !this.#disposed && (passClient === undefined || this.#client === passClient);
 		let fetched: unknown;
 		try {
 			fetched = await this.discord.channels.fetch(entry.channelId);
 		} catch (error) {
 			if (isPermanentDiscordUnreadable(error)) {
-				return !this.noteUnreadableRecoveryTarget(
-					entry.channelId,
+				return await this.settleUnreadableDeclinedPending(
+					entry,
 					error instanceof Error ? error.message : String(error),
+					finalizedRestored,
 				);
 			}
 			console.error(
@@ -4527,16 +4557,21 @@ export class ReconnectingGateway {
 		}
 		if (!current()) return false;
 		if (!isRecoverableChannel(fetched)) {
-			return !this.noteUnreadableRecoveryTarget(entry.channelId, "deleted, no access, or not a text channel");
+			return await this.settleUnreadableDeclinedPending(
+				entry,
+				"deleted, no access, or not a text channel",
+				finalizedRestored,
+			);
 		}
 		let message: DiscordInboundMessage | undefined;
 		try {
 			message = await fetchRecoveryMessageById(fetched, entry.messageId);
 		} catch (error) {
 			if (isPermanentDiscordUnreadable(error)) {
-				return !this.noteUnreadableRecoveryTarget(
-					entry.channelId,
+				return await this.settleUnreadableDeclinedPending(
+					entry,
 					error instanceof Error ? error.message : String(error),
+					finalizedRestored,
 				);
 			}
 			console.error(
@@ -4548,10 +4583,10 @@ export class ReconnectingGateway {
 		// A source that no longer exists can never rebuild context; settle the fence so
 		// it does not wedge recovery. The final declined row still dedupes a replay.
 		if (!message) {
-			return await this.finalizeDeclinedPendingFence(entry);
+			return await this.finalizeDeclinedPendingFence(entry, finalizedRestored);
 		}
 		const engagement = decideInbound(message, this.getBotUser(), this.config.channels);
-		if (!engagement) return await this.finalizeDeclinedPendingFence(entry);
+		if (!engagement) return await this.finalizeDeclinedPendingFence(entry, finalizedRestored);
 		const outcome = await this.processImage(
 			message,
 			engagement,
@@ -4565,15 +4600,33 @@ export class ReconnectingGateway {
 		return outcome !== "unavailable";
 	}
 
-	private async finalizeDeclinedPendingFence(entry: PendingImage): Promise<boolean> {
-		if (entry.declinedPending !== true) return true;
+	/** Settle a pending fence whose channel became permanently unreadable after quarantine. */
+	private async settleUnreadableDeclinedPending(
+		entry: PendingImage,
+		reason: string,
+		finalizedRestored?: Set<string>,
+	): Promise<boolean> {
+		if (this.noteUnreadableRecoveryTarget(entry.channelId, reason)) return false;
+		return await this.finalizeDeclinedPendingFence(entry, finalizedRestored);
+	}
+
+	private resolveDeclinedPendingFence(messageId: string): void {
+		this.forgetAttempts(messageId);
+		this.#acceptThreadRoot(messageId);
+		this.#joinedThreadHistory.delete(messageId);
+		this.releaseImageWaiters(messageId);
+	}
+
+	private async finalizeDeclinedPendingFence(entry: PendingImage, finalizedRestored?: Set<string>): Promise<boolean> {
+		if (entry.declinedPending !== true && entry.restoredContextPending !== true) return true;
+		if (finalizedRestored !== undefined && entry.restoredContextPending === true) {
+			finalizedRestored.add(entry.messageId);
+			return true;
+		}
 		try {
-			const { declinedPending: _pending, ...finalized } = entry;
+			const { declinedPending: _pending, restoredContextPending: _restoredPending, ...finalized } = entry;
 			await this.#imageOutbox.put(finalized);
-			this.forgetAttempts(entry.messageId);
-			this.#acceptThreadRoot(entry.messageId);
-			this.#joinedThreadHistory.delete(entry.messageId);
-			this.releaseImageWaiters(entry.messageId);
+			this.resolveDeclinedPendingFence(entry.messageId);
 			return true;
 		} catch (error) {
 			console.error(
@@ -6316,7 +6369,7 @@ export class ReconnectingGateway {
 		// unreadable journal, which cannot prove ordering — keeps this conversation's cursor
 		// behind the message. This pass never awaits settlement: unrelated conversations
 		// keep recovering and the image's own replay/retry path resolves the predecessor.
-		const predecessors = await this.unresolvedImagePredecessors(message.id, channelId, origin.conversationId);
+		const predecessors = await this.unresolvedImagePredecessors(message.id, channelId, origin.conversationId, false);
 		if (predecessors === undefined) {
 			console.error(
 				`Discord recovery could not read the image outbox for channel=${channelId}; holding message=${message.id} instead of dispatching without ordering evidence.`,
@@ -7015,6 +7068,7 @@ export class ReconnectingGateway {
 			let completedDms: Array<{ channelId: string; at: number }> = [];
 			const contextRepairDms = new Set<string>();
 			const contextRepairGuildChannels = new Set<string>();
+			const restoredDeclinedIds = new Set<string>();
 			const now = Date.now();
 			const cutoff = now - RECOVERY_KNOWN_DM_TTL_MS;
 			const restoredFloor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
@@ -7036,6 +7090,7 @@ export class ReconnectingGateway {
 						if (entry.adapterDeclined === true) continue;
 						const at = entry.completedAt ?? snowflakeTimestamp(entry.messageId);
 						if (at <= 0 || at < cutoff) continue;
+						restoredDeclinedIds.add(entry.messageId);
 						if (entry.dm) {
 							observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
 							contextRepairDms.add(entry.channelId);
@@ -7247,7 +7302,11 @@ export class ReconnectingGateway {
 			await this.cursorsFlushed;
 			if (this.#cursorSaveFault) return false;
 			try {
-				await this.#imageOutbox.invalidateCompleted(retainGuild);
+				await this.#imageOutbox.invalidateCompleted(
+					retainGuild,
+					(entry) =>
+						restoredDeclinedIds.has(entry.messageId) && entry.declined === true && entry.adapterDeclined !== true,
+				);
 				// Owners started during cursor persistence could still have read
 				// a pre-restore tombstone. Fence those observations as well.
 				this.#imageGeneration++;

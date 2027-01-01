@@ -272,6 +272,18 @@ function liveDmText(id: string, channelId: string, content: string) {
 	};
 }
 
+/** A live guild text message as discord.js would hand it to `messageCreate`. */
+function liveGuildText(id: string, channelId: string, content: string) {
+	return {
+		id,
+		content,
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [],
+	};
+}
+
 /** A native image message the adapter itself admitted as live thread ingress. */
 function liveThreadImage(id: string, threadId: string, parentId: string) {
 	return {
@@ -325,7 +337,7 @@ async function startRestartedAdapter(options: {
 	/** Discord messages a replay revalidation may re-read; defaults to the live test source. */
 	sources?: Readonly<Record<string, unknown>>;
 	/** History page for a channel (DM or configured parent); defaults to empty. */
-	history?: (channelId: string, after: string | undefined) => unknown[];
+	history?: (channelId: string, after: string | undefined) => unknown[] | Promise<unknown[]>;
 	channels?: Record<string, { engagement: "open" }>;
 	chatSend: (messageId: string, params: unknown) => Promise<unknown>;
 }) {
@@ -6445,6 +6457,86 @@ test("a restore repairs context for an evicted gateway-declined DM but not adapt
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+test("restored declined guild-image context repair holds newer live ingress until repair settles", async () => {
+	const channelId = "channel-declined-race";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 120_000);
+	const liveId = snowflakeFromTimestamp(now - 20_000);
+	const olderMessage = {
+		id: imageId,
+		content: "look at this screenshot",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const historyStarted = deferred();
+	const releaseHistory = deferred();
+	let historyHeld = false;
+	const sent: Array<{ messageId: string; contextOnly: boolean }> = [];
+	const adapter = await startRestartedAdapter({
+		imageId,
+		channels: { [channelId]: { engagement: "open" } },
+		cursor: {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [channelId]: snowflakeFromTimestamp(now - 90_000) },
+		},
+		outbox: [
+			{
+				messageId: imageId,
+				channelId,
+				completed: true,
+				completedAt: now - 60_000,
+				declined: true,
+				origin: { platform: "discord", kind: "channel", conversationId: channelId },
+			},
+		],
+		sources: { [imageId]: olderMessage },
+		history: async (_requested, after) => {
+			if (!historyHeld) {
+				historyHeld = true;
+				historyStarted.release();
+				await releaseHistory.promise;
+			}
+			return !after || BigInt(after) < BigInt(imageId) ? [olderMessage] : [];
+		},
+		chatSend: async (messageId, params) => {
+			const contextOnly = (params as { engagement?: { contextOnly?: boolean } }).engagement?.contextOnly === true;
+			sent.push({ messageId, contextOnly });
+			return contextOnly ? { engaged: false, turnId: null } : { engaged: true, turnId: `turn-${messageId}` };
+		},
+	});
+	try {
+		// The restore reconciliation has settled and the history pass is paused before it
+		// fetches the older image source; newer same-channel ingress now arrives.
+		await bounded(historyStarted.promise);
+		adapter.discord()!.emit("messageCreate", liveGuildText(liveId, channelId, "what was on my screen?") as never);
+		await eventually(() => sent.some((entry) => entry.messageId === liveId));
+		expect(sent).toEqual([
+			{ messageId: imageId, contextOnly: true },
+			{ messageId: liveId, contextOnly: false },
+		]);
+		const rows = JSON.parse(
+			await readFile(join(adapter.home, "adapters", "discord", "image-outbox.json"), "utf8"),
+		) as Array<Record<string, unknown>>;
+		expect(rows).toEqual([
+			{
+				messageId: imageId,
+				channelId,
+				completed: true,
+				completedAt: now - 60_000,
+				declined: true,
+				origin: { platform: "discord", kind: "channel", conversationId: channelId },
+			},
+		]);
+	} finally {
+		releaseHistory.release();
+		await delay(20);
+		await adapter.restore();
+	}
+}, 20_000);
 
 test("a restore repairs declined guild-image context at its resolved thread origin", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-declined-thread-"));
