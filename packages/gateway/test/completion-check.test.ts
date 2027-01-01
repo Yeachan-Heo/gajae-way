@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type CompletionCheckInput, commandCompletionCheck } from "../src/orchestrator/completion-check";
+import { type CompletionCheckInput, commandCompletionCheck, descendantsOf } from "../src/orchestrator/completion-check";
 import { hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -176,4 +176,31 @@ test("completion check kills a running command when its signal aborts", async ()
 	abort.abort();
 	expect(await pending).toEqual({ kind: "unavailable", cause: "aborted" });
 	expect(await untilGone(pid)).toBe(true);
+});
+
+test("descendantsOf runs asynchronously without blocking timers and bounds a hung listing (#1047)", async () => {
+	const directory = await scratch();
+	const slowPs = await script(directory, "sleep 0.12\nprintf '100 1\\n101 100\\n102 101\\n200 1\\n'");
+	let ticks = 0;
+	const ticker = setInterval(() => {
+		ticks++;
+	}, 15);
+	try {
+		const found = await descendantsOf(100, { argv: [slowPs], timeoutMs: 5_000 });
+		expect(found).toEqual([101, 102]);
+		expect(ticks).toBeGreaterThanOrEqual(2);
+	} finally {
+		clearInterval(ticker);
+	}
+
+	const hungPidFile = join(directory, "hung-ps.pid");
+	const hungPs = await script(directory, `${recordPid("$$", hungPidFile)}\nsleep 30`);
+	const startedAt = Date.now();
+	const timedOut = await descendantsOf(100, { argv: [hungPs], timeoutMs: 150 });
+	expect(timedOut).toEqual([]);
+	expect(Date.now() - startedAt).toBeLessThan(3_000);
+	if (existsSync(hungPidFile)) {
+		const pid = await hookPid(hungPidFile);
+		expect(await untilGone(pid)).toBe(true);
+	}
 });

@@ -714,6 +714,8 @@ type HelperJobsProbe =
  * Get the service directory where the gateway is running from.
  * This is the git root of the directory containing the running binary.
  */
+const SERVICE_DIRECTORY_GIT_TIMEOUT_MS = 5_000;
+
 export function getServiceDirectory(): string {
 	// A source checkout runs this module from disk; a compiled binary embeds it under a
 	// virtual root, so fall back to the binary's own directory there. `process.execPath`
@@ -723,7 +725,13 @@ export function getServiceDirectory(): string {
 	const anchor = isEmbeddedModuleDir(moduleDir) ? dirname(process.execPath) : moduleDir;
 	try {
 		return withMainThreadOperation("git.rev_parse_show_toplevel", () =>
-			execSync("git rev-parse --show-toplevel", { cwd: anchor, encoding: "utf-8" }).trim(),
+			execSync("git rev-parse --show-toplevel", {
+				cwd: anchor,
+				encoding: "utf-8",
+				timeout: SERVICE_DIRECTORY_GIT_TIMEOUT_MS,
+				killSignal: "SIGKILL",
+				env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			}).trim(),
 		);
 	} catch {
 		return anchor;

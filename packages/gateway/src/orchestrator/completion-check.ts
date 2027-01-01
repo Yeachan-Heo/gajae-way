@@ -1,10 +1,11 @@
-import { withMainThreadOperation } from "../main-thread-activity";
 import { killGroup } from "./git-command";
 
 /** Bytes of a completion-check command's stdout kept as its unmet-conditions output. */
 const STDOUT_LIMIT_BYTES = 65_536;
 /** Bytes of stderr kept for the gateway's own diagnostic line. */
 const STDERR_LIMIT_BYTES = 4_096;
+/** Bound on the async `ps` listing before falling back directly to process-group SIGKILL (#1047). */
+const PS_LIST_TIMEOUT_MS = 5_000;
 
 export interface CompletionCheckInput {
 	/** Lane name, as given to `work.start`. */
@@ -90,14 +91,14 @@ export function commandCompletionCheck(argv: readonly string[], timeoutMs: numbe
 			try {
 				result = await Promise.race([completed, interrupted]);
 			} catch (error) {
-				terminate(child);
+				await terminate(child);
 				await child.exited;
 				return { kind: "unavailable", cause: "abnormal_exit", detail: errorMessage(error) };
 			} finally {
 				clear();
 			}
 			if (result === "timeout" || result === "aborted") {
-				terminate(child);
+				await terminate(child);
 				// SIGKILL cannot be ignored: reap the command so nothing outlives the call.
 				await child.exited;
 				completed.catch(() => undefined);
@@ -157,8 +158,8 @@ function checkEnvironment(input: CompletionCheckInput): Record<string, string> {
  * A descendant that both detaches and is reparented before this snapshot
  * escapes; closing that needs the containment scope in the PR discussion.
  */
-function terminate(child: { readonly pid: number }): void {
-	const descendants = descendantsOf(child.pid);
+async function terminate(child: { readonly pid: number }): Promise<void> {
+	const descendants = await descendantsOf(child.pid);
 	killGroup(child.pid);
 	for (const pid of descendants) {
 		try {
@@ -169,13 +170,50 @@ function terminate(child: { readonly pid: number }): void {
 	}
 }
 
-function descendantsOf(root: number): number[] {
-	const listing = withMainThreadOperation("process.list", () =>
-		Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid="], { stdout: "pipe", stderr: "ignore" }),
-	);
-	if (listing.exitCode !== 0) return [];
+/**
+ * Reads the process tree asynchronously under a hard deadline so a contended
+ * process table can never park the gateway's main event loop (#1047).
+ */
+export async function descendantsOf(
+	root: number,
+	options: { readonly argv?: readonly string[]; readonly timeoutMs?: number } = {},
+): Promise<number[]> {
+	const argv = options.argv ?? ["ps", "-A", "-o", "pid=,ppid="];
+	const timeoutMs = options.timeoutMs ?? PS_LIST_TIMEOUT_MS;
+	let child: ReturnType<typeof Bun.spawn>;
+	try {
+		child = Bun.spawn([...argv], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			detached: true,
+		});
+	} catch {
+		return [];
+	}
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<"timeout">((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	});
+	const completed = Promise.all([
+		child.exited,
+		child.stdout && typeof child.stdout !== "number" ? new Response(child.stdout).text() : Promise.resolve(""),
+	]).then(([exitCode, stdout]) => ({ exitCode, stdout }));
+	let outcome: Awaited<typeof completed> | "timeout";
+	try {
+		outcome = await Promise.race([completed, expired]);
+	} finally {
+		clearTimeout(timer);
+	}
+	if (outcome === "timeout") {
+		killGroup(child.pid);
+		await child.exited;
+		completed.catch(() => undefined);
+		return [];
+	}
+	if (outcome.exitCode !== 0) return [];
 	const children = new Map<number, number[]>();
-	for (const line of listing.stdout.toString().split("\n")) {
+	for (const line of outcome.stdout.split("\n")) {
 		const [pidText, ppidText] = line.trim().split(/\s+/);
 		const pid = Number(pidText);
 		const ppid = Number(ppidText);

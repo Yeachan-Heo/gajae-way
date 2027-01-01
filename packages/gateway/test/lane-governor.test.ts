@@ -1,6 +1,6 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
@@ -12,7 +12,7 @@ import {
 	newOpRef,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
-import { LaneGovernor, laneJobIdentity, workSessionKey } from "../src/orchestrator/lane-governor";
+import { LaneGovernor, laneJobIdentity, scanLinuxProcWriters, workSessionKey } from "../src/orchestrator/lane-governor";
 import { currentSweep, inSweep, SweepLimiter } from "../src/orchestrator/sweep-limiter";
 import { BrokerAuthorityError, Store } from "../src/store";
 import type { WorkAttemptSettlement, WorkAttemptTerminalEvidence } from "../src/store/groups/work";
@@ -1743,4 +1743,61 @@ test("the dead sweep never closes a session that answers live under the lock, ev
 	// The operator's own force retire still abandons the same lane.
 	expect((await governor.forceRetire("flap")).retired).toBe(true);
 	expect(settled).toEqual(["operator_abandoned"]);
+});
+
+test("scanLinuxProcWriters scans procfs asynchronously across cwd, fd, and maps without blocking timers (#1047)", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-proc-scan-"));
+	try {
+		const procRoot = join(root, "proc");
+		const target = join(root, "worktree");
+		await mkdir(procRoot, { recursive: true });
+		await mkdir(target, { recursive: true });
+
+		// Populate enough synthetic proc entries that async I/O yields to timers.
+		for (let pid = 1000; pid < 1080; pid++) {
+			const pidDir = join(procRoot, `${pid}`);
+			await mkdir(join(pidDir, "fd"), { recursive: true });
+			await symlink(join(root, "unrelated"), join(pidDir, "cwd"));
+			await writeFile(join(pidDir, "maps"), "00400000-00401000 r-xp 00000000 08:01 1 /usr/bin/env\n");
+		}
+		// Match via cwd.
+		const cwdPid = join(procRoot, "2001");
+		await mkdir(cwdPid, { recursive: true });
+		await symlink(join(target, "sub"), join(cwdPid, "cwd"));
+		// Match via fd symlink (deleted target).
+		const fdPid = join(procRoot, "2002");
+		await mkdir(join(fdPid, "fd"), { recursive: true });
+		await symlink(join(root, "other"), join(fdPid, "cwd"));
+		await symlink(`${join(target, "file.log")} (deleted)`, join(fdPid, "fd", "3"));
+		// Match via memory map.
+		const mapsPid = join(procRoot, "2003");
+		await mkdir(join(mapsPid, "fd"), { recursive: true });
+		await symlink(join(root, "other"), join(mapsPid, "cwd"));
+		await writeFile(join(mapsPid, "maps"), `7f0000-7f1000 r--p 00000000 08:01 2 ${join(target, "libfoo.so")}\n`);
+		// Self PID is excluded even if its cwd points at target.
+		const selfDir = join(procRoot, "2004");
+		await mkdir(selfDir, { recursive: true });
+		await symlink(target, join(selfDir, "cwd"));
+
+		let timerFired = false;
+		const timer = setTimeout(() => {
+			timerFired = true;
+		}, 0);
+		try {
+			const result = await scanLinuxProcWriters([target], Date.now() + 5_000, procRoot, 2004);
+			expect(result).toEqual({ ok: true, pids: expect.arrayContaining([2001, 2002, 2003]) });
+			if (result.ok) {
+				expect(result.pids.sort((a, b) => a - b)).toEqual([2001, 2002, 2003]);
+			}
+			expect(timerFired).toBe(true);
+		} finally {
+			clearTimeout(timer);
+		}
+
+		// Already-expired deadline fails closed cleanly.
+		const expired = await scanLinuxProcWriters([target], Date.now() - 1, procRoot, 2004);
+		expect(expired.ok).toBe(false);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
 });
