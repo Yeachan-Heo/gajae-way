@@ -1,14 +1,10 @@
-import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { type FileLock, tryLockFile } from "@gajae-gateway/home";
 import type { KubeOwnershipStore, OwnedGajae } from "./kube";
-import { readJson, writeJson } from "./private-file";
+import { readJson, withFileLock, writeJson } from "./private-file";
 
 type PlaceRecords = Readonly<Record<string, OwnedGajae>>;
 type OwnershipRecords = Readonly<Record<string, PlaceRecords>>;
-
-const LOCK_WAIT_MS = 10;
-const LOCK_ATTEMPTS = 500;
+const LOCK_MESSAGE = "the ownership file is locked by another process";
 
 function isOwned(value: unknown): value is OwnedGajae {
 	if (value === null || typeof value !== "object") return false;
@@ -18,7 +14,8 @@ function isOwned(value: unknown): value is OwnedGajae {
 		record.attempt.length > 0 &&
 		(record.uid === undefined || typeof record.uid === "string") &&
 		(record.image === undefined || typeof record.image === "string") &&
-		(record.claimUid === undefined || typeof record.claimUid === "string")
+		(record.claimUid === undefined || typeof record.claimUid === "string") &&
+		(record.deleting === undefined || typeof record.deleting === "boolean")
 	);
 }
 
@@ -62,6 +59,8 @@ export class FileOwnership {
 			);
 		return {
 			get: (name) => this.#exclusive(() => this.#withLock(async () => (await this.#read())[place]?.[name])),
+			entries: () =>
+				this.#exclusive(() => this.#withLock(async () => Object.entries((await this.#read())[place] ?? {}))),
 			update,
 			set: (name, record) => update(name, () => record),
 			delete: (name) => update(name, () => undefined),
@@ -69,23 +68,7 @@ export class FileOwnership {
 	}
 
 	async #withLock<T>(operation: () => Promise<T>): Promise<T> {
-		const lock = await this.#acquire();
-		try {
-			return await operation();
-		} finally {
-			await lock.release();
-		}
-	}
-
-	/** A kernel lock, so a crashed process never leaves the file locked. */
-	async #acquire(): Promise<FileLock> {
-		await mkdir(dirname(this.#lockPath), { recursive: true, mode: 0o700 });
-		for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt++) {
-			const lock = await tryLockFile(this.#lockPath);
-			if (lock) return lock;
-			await Bun.sleep(LOCK_WAIT_MS);
-		}
-		throw new Error("the ownership file is locked by another process");
+		return withFileLock(this.#lockPath, operation, LOCK_MESSAGE);
 	}
 
 	async #read(): Promise<OwnershipRecords> {

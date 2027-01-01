@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { openBrowserUrl } from "../../cli/src/browser";
 import { discoverLoginPath } from "../../cli/src/services";
 import { LimaRuntime } from "./lima";
+import { FileOwnership } from "./ownership";
 import { Places } from "./places";
+import { runCommand } from "./runtime";
 import { startFleetServer } from "./server";
 import { Vault } from "./vault";
 
@@ -23,9 +25,18 @@ process.env.PATH = [process.env.PATH, await discoverLoginPath()].filter(Boolean)
 const home = join(homedir(), ".gajaeway-fleet");
 // ssh puts its connection sockets here before anything else is saved.
 await mkdir(home, { recursive: true, mode: 0o700 });
-const local = Bun.which("limactl", { PATH: process.env.PATH }) ? new LimaRuntime("gajaebase") : undefined;
+const placesPath = join(home, "places.json");
+const local = Bun.which("limactl", { PATH: process.env.PATH })
+	? new LimaRuntime(
+			"gajaebase",
+			runCommand,
+			"limactl",
+			new FileOwnership(placesPath).forPlace("lima"),
+			join(home, "lima-build.lock"),
+		)
+	: undefined;
 const server = startFleetServer({
-	places: new Places(join(home, "places.json"), local),
+	places: new Places(placesPath, local),
 	vault: new Vault(join(home, "vault.json")),
 });
 console.log(server.url);

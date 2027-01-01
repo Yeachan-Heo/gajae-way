@@ -36,6 +36,8 @@ export interface OwnedGajae {
 	readonly image?: string;
 	/** Server-assigned uid of its home PVC once created. */
 	readonly claimUid?: string;
+	/** Set once deletion has started, so unfinished cleanup stays visible and retryable. */
+	readonly deleting?: boolean;
 }
 
 /** Lets a runtime remember which creations it made, across process restarts. */
@@ -45,6 +47,8 @@ export interface KubeOwnershipStore {
 	delete(name: string): Promise<void>;
 	/** Atomic compare-and-swap style update under the store's lock. */
 	update(name: string, change: (current: OwnedGajae | undefined) => OwnedGajae | undefined): Promise<void>;
+	/** Every record in this store, including orphaned deletion records. */
+	entries(): Promise<readonly (readonly [string, OwnedGajae])[]>;
 }
 
 /** Process-local ownership store; the app persists one with `Places`. */
@@ -67,6 +71,10 @@ export class MemoryOwnership implements KubeOwnershipStore {
 		const next = change(this.#records.get(name));
 		if (next === undefined) this.#records.delete(name);
 		else this.#records.set(name, next);
+	}
+
+	async entries(): Promise<readonly (readonly [string, OwnedGajae])[]> {
+		return [...this.#records.entries()];
 	}
 }
 
@@ -391,16 +399,33 @@ export class KubeRuntime implements GajaeRuntime {
 	async list(): Promise<readonly Gajae[]> {
 		const output = await mustRun(this.run, this.#kubectl("get", "statefulset", "-l", MANAGED, "-o", "json"));
 		const gajaes: Gajae[] = [];
+		const present = new Set<string>();
 		for (const set of parseJson<{ items?: StatefulSet[] }>(output)?.items ?? []) {
+			if (set.metadata.name !== undefined) present.add(set.metadata.name);
 			const name = this.#nameOf(set);
 			if (name === undefined) continue;
 			let record = await this.ownership.get(name);
 			if (record && record.uid === undefined) record = await this.#settleProvisional(name, set, record);
+			if (record && record.uid !== undefined && record.claimUid === undefined && this.#matches(set, name, record))
+				record = await this.#reconcileClaim(name, record);
 			if (!record || record.uid === undefined || !this.#matches(set, name, record)) continue;
 			gajaes.push({
 				name,
-				state: stateOf(set),
+				state: record.deleting ? "broken" : stateOf(set),
 				identity: `uid:${record.uid}`,
+			});
+		}
+		for (const [name, record] of await this.ownership.entries()) {
+			if (!record.deleting || present.has(`${PREFIX}${name}`)) continue;
+			try {
+				assertGajaeName(name);
+			} catch {
+				continue;
+			}
+			gajaes.push({
+				name,
+				state: "broken",
+				...(record.uid === undefined ? {} : { identity: `uid:${record.uid}` }),
 			});
 		}
 		return gajaes;
@@ -408,6 +433,15 @@ export class KubeRuntime implements GajaeRuntime {
 
 	async create(name: string, size: GajaeSize): Promise<string> {
 		await this.#reconcileProvisionalByName(name);
+		const orphan = await this.ownership.get(name);
+		if (orphan?.deleting) {
+			await this.delete(name);
+			if ((await this.ownership.get(name))?.deleting) throw new Error(`${name} still has unfinished deletion`);
+		} else if (orphan?.uid !== undefined && (await this.#getStatefulSet(name))) {
+			// Never replace the record of a live gajae: an ambiguous failure below keeps
+			// the new attempt marker, which would leave the existing one unowned.
+			throw new Error(`${name} already exists`);
+		}
 		const attempt = randomUUID();
 		const manifest = this.manifest(name, size, attempt);
 		// Remember the attempt and image before the API server can accept the object,
@@ -438,7 +472,6 @@ export class KubeRuntime implements GajaeRuntime {
 			try {
 				set = await this.#getStatefulSet(name);
 			} catch (error) {
-				await this.#restoreOwnership(name, prior, attempt);
 				throw new LeftoverGajaeError(
 					`${name} was created but its identity could not be verified: ${(error as Error).message}`,
 					`${ATTEMPT_IDENTITY}${attempt}`,
@@ -451,8 +484,10 @@ export class KubeRuntime implements GajaeRuntime {
 			set.metadata.labels[ATTEMPT_LABEL] !== attempt ||
 			set.metadata.uid === undefined
 		) {
-			await this.#restoreOwnership(name, prior, attempt);
-			throw new LeftoverGajaeError(`${name} was created but did not match its creation attempt`);
+			throw new LeftoverGajaeError(
+				`${name} was created but did not match its creation attempt`,
+				`${ATTEMPT_IDENTITY}${attempt}`,
+			);
 		}
 		const uid = set.metadata.uid;
 		const base: OwnedGajae = { attempt, uid, image: this.options.image };
@@ -563,7 +598,14 @@ export class KubeRuntime implements GajaeRuntime {
 			if (expected !== undefined && setUid !== undefined) {
 				// The StatefulSet is proven to be ours, but its volume is not: remove
 				// only the owned StatefulSet and leave the unproven claim untouched.
+				await this.#markDeleting(name, verified);
 				await this.#deleteStatefulSet(name, setUid);
+				await this.#forgetVerified(name, verified);
+				return;
+			}
+			if (setUid === undefined && verified.deleting) {
+				// A previous deletion already removed the set; leave the foreign volume
+				// untouched and forget only our finished deletion record.
 				await this.#forgetVerified(name, verified);
 				return;
 			}
@@ -574,6 +616,7 @@ export class KubeRuntime implements GajaeRuntime {
 			claimUid = claim.metadata.uid;
 			if (claimUid === undefined) throw new Error(`${name}'s volume identity could not be verified`);
 		}
+		await this.#markDeleting(name, verified, claimUid);
 		if (setUid !== undefined) await this.#deleteStatefulSet(name, setUid);
 		if (claimUid !== undefined) await this.#deleteClaim(name, verified.attempt, claimUid);
 		await this.#forgetVerified(name, verified);
@@ -691,15 +734,17 @@ export class KubeRuntime implements GajaeRuntime {
 		}
 		if (!set) {
 			if (lookupError) {
-				await this.#restoreOwnership(name, prior, attempt);
+				// The outcome is unresolved, so keep the attempt marker for a later reconciliation.
 				throw new LeftoverGajaeError(
 					`${cause.message}\n${name} could not be verified after an ambiguous create failure: ${lookupError.message}`,
 					`${ATTEMPT_IDENTITY}${attempt}`,
 				);
 			}
-			// No object appeared after bounded retries, so nothing was created.
-			await this.#restoreOwnership(name, prior, attempt);
-			throw cause;
+			// Even repeated NotFound can lose to a late commit; keep the marker durable.
+			throw new LeftoverGajaeError(
+				`${cause.message}\n${name} could not be verified after an ambiguous create failure: no object appeared`,
+				`${ATTEMPT_IDENTITY}${attempt}`,
+			);
 		}
 		if (!this.#validSet(set, name) || set.metadata.labels[ATTEMPT_LABEL] !== attempt || !set.metadata.uid) {
 			// A different existing object owns the name: definite conflict, never touched.
@@ -734,6 +779,31 @@ export class KubeRuntime implements GajaeRuntime {
 		});
 	}
 
+	/** Persists deletion progress before removing resources so failures stay retryable. */
+	async #markDeleting(name: string, verified: OwnedGajae, claimUid?: string): Promise<void> {
+		await this.ownership.update(name, (current) => {
+			const nextClaimUid = claimUid ?? current?.claimUid ?? verified.claimUid;
+			if (current === undefined) {
+				if (verified.attempt === "") return current;
+				return {
+					attempt: verified.attempt,
+					...(verified.uid === undefined ? {} : { uid: verified.uid }),
+					...(verified.image === undefined ? {} : { image: verified.image }),
+					...(nextClaimUid === undefined ? {} : { claimUid: nextClaimUid }),
+					deleting: true,
+				};
+			}
+			if (current.attempt !== verified.attempt) return current;
+			if (verified.uid !== undefined && current.uid !== undefined && current.uid !== verified.uid) return current;
+			return {
+				...current,
+				...(current.uid === undefined && verified.uid !== undefined ? { uid: verified.uid } : {}),
+				...(nextClaimUid === undefined ? {} : { claimUid: nextClaimUid }),
+				deleting: true,
+			};
+		});
+	}
+
 	/** Removes ownership only if it still refers to the creation deletion verified. */
 	async #forgetVerified(name: string, verified: OwnedGajae): Promise<void> {
 		await this.ownership.update(name, (current) => {
@@ -750,9 +820,27 @@ export class KubeRuntime implements GajaeRuntime {
 		if (!set) throw new Error(`${name} does not exist`);
 		let record = await this.ownership.get(name);
 		if (record && record.uid === undefined) record = await this.#settleProvisional(name, set, record);
+		if (record && record.uid !== undefined && record.claimUid === undefined && this.#matches(set, name, record))
+			record = await this.#reconcileClaim(name, record);
 		if (!record || record.uid === undefined || !this.#matches(set, name, record))
 			throw new Error(`${name} is not owned by this fleet`);
+		if (record.deleting) throw new Error(`${name} is being deleted`);
 		return { set, record };
+	}
+
+	/** Persists the PVC uid for a record that crashed between the set and claim saves. */
+	async #reconcileClaim(name: string, record: OwnedGajae): Promise<OwnedGajae | undefined> {
+		if (record.uid === undefined || record.claimUid !== undefined) return record;
+		const claim = await this.#readClaim(name, record.attempt);
+		if (!claim?.metadata || claim.metadata.uid === undefined || !this.#claimMatches(claim, name, record, false))
+			return record;
+		const claimUid = claim.metadata.uid;
+		await this.ownership.update(name, (current) => {
+			if (current?.attempt !== record.attempt || current.uid !== record.uid) return current;
+			if (current.claimUid !== undefined) return current;
+			return { ...current, claimUid };
+		});
+		return await this.ownership.get(name);
 	}
 
 	/** Settles a provisional record only when the live StatefulSet proves the same attempt. */
@@ -773,6 +861,7 @@ export class KubeRuntime implements GajaeRuntime {
 				uid,
 				...(record.image === undefined ? {} : { image: record.image }),
 				...(claimUid === undefined ? {} : { claimUid }),
+				...(current.deleting ? { deleting: true } : {}),
 			};
 		});
 		return await this.ownership.get(name);

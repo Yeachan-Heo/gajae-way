@@ -36,16 +36,30 @@ test("lima lists only the VMs this app owns", async () => {
 		{ name: "gajae-red", status: "Running" },
 		{ name: "gajae-blue", status: "Stopped" },
 		{ name: "gajae-odd", status: "Broken" },
+		{ name: "gajae-foreign", status: "Running" },
 		{ name: "docker", status: "Running" },
 		{ name: "gajaebase", status: "Stopped" },
 	];
+	const ownership = new MemoryOwnership();
+	for (const name of ["red", "blue", "odd"]) await ownership.set(name, { attempt: `attempt-${name}` });
 	const { run } = recorder(`${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
-	expect(await new LimaRuntime("gajaebase", run).list()).toEqual([
+	expect(await new LimaRuntime("gajaebase", run, "limactl", ownership).list()).toEqual([
 		{ name: "red", state: "running" },
 		{ name: "blue", state: "stopped" },
 		{ name: "odd", state: "broken" },
 	]);
-	expect(await new LimaRuntime("gajaebase", recorder("").run).list()).toEqual([]);
+	expect(await new LimaRuntime("gajaebase", recorder("").run, "limactl", ownership).list()).toEqual([]);
+});
+
+test("lima refuses to operate on an unmarked prefix collision", async () => {
+	const { calls, run } = recorder();
+	const lima = new LimaRuntime("gajaebase", run, "limactl", new MemoryOwnership());
+	await expect(lima.delete("red")).rejects.toThrow("not owned");
+	await expect(lima.verify("red")).rejects.toThrow("not owned");
+	await expect(lima.start("red")).rejects.toThrow("not owned");
+	await expect(lima.stop("red")).rejects.toThrow("not owned");
+	await expect(lima.exec("red", ["id"])).rejects.toThrow("not owned");
+	expect(calls).toEqual([]);
 });
 
 test("a name that could become a flag or another object is refused before any command runs", async () => {
@@ -104,9 +118,97 @@ test("two local gajaes created at once share one base build", async () => {
 	expect(calls.some((call) => call[1] === "delete" && call.includes("gajaebase-building"))).toBe(false);
 });
 
+test("a failed base start removes only its own staging VM", async () => {
+	const instances = new Set<string>(["gajaebase-building"]);
+	const calls: (readonly string[])[] = [];
+	const run: CommandRunner = async (command) => {
+		calls.push(command);
+		const verb = command[1];
+		if (verb === "list") return { exitCode: 0, stdout: [...instances].join("\n"), stderr: "" };
+		const named = command.find((argument) => argument.startsWith("--name="))?.slice("--name=".length);
+		if (verb === "start" && named !== undefined) {
+			// limactl creates the instance before booting it, so a failed start leaves one behind.
+			instances.add(named);
+			return { exitCode: 1, stdout: "", stderr: "boot failed" };
+		}
+		if (verb === "delete") instances.delete(command.at(-1) ?? "");
+		return { exitCode: 0, stdout: "", stderr: "" };
+	};
+	const lima = new LimaRuntime("gajaebase", run);
+	await expect(lima.create("red", SIZE)).rejects.toThrow("boot failed");
+	const staging = calls
+		.find((call) => call[1] === "start")
+		?.find((arg) => arg.startsWith("--name="))
+		?.slice(7);
+	expect(staging).toStartWith("gajaebase-building-");
+	expect(staging).not.toBe("gajaebase-building");
+	expect([...instances]).toEqual(["gajaebase-building"]);
+	expect(calls.filter((call) => call[1] === "delete")).toEqual([["limactl", "delete", "--force", staging ?? ""]]);
+});
+
+test("a partial lima clone stays listed and deletable", async () => {
+	const instances = new Set<string>(["gajaebase"]);
+	let partial = true;
+	const run: CommandRunner = async (command) => {
+		const verb = command[1];
+		if (verb === "list") {
+			const names = [...instances];
+			const json = command.at(-1) === "json";
+			const lines = json ? names.map((name) => JSON.stringify({ name, status: "Stopped" })) : names;
+			return { exitCode: 0, stdout: lines.join("\n"), stderr: "" };
+		}
+		if (verb === "clone") {
+			if (partial) instances.add(command.at(-1) ?? "");
+			return { exitCode: 1, stdout: "", stderr: "disk full" };
+		}
+		if (verb === "delete") instances.delete(command.at(-1) ?? "");
+		return { exitCode: 0, stdout: "", stderr: "" };
+	};
+	const ownership = new MemoryOwnership();
+	const lima = new LimaRuntime("gajaebase", run, "limactl", ownership);
+	await expect(lima.create("red", SIZE)).rejects.toThrow("disk full");
+	expect(await lima.list()).toEqual([{ name: "red", state: "stopped" }]);
+	await lima.delete("red");
+	expect([...instances]).toEqual(["gajaebase"]);
+
+	partial = false;
+	await expect(lima.create("red", SIZE)).rejects.toThrow("disk full");
+	expect(await ownership.get("red")).toBeUndefined();
+});
+
+test("base preparation builds under a unique staging name", async () => {
+	const instances = new Set<string>(["gajaebase-building"]);
+	const calls: (readonly string[])[] = [];
+	const run: CommandRunner = async (command) => {
+		calls.push(command);
+		const verb = command[1];
+		if (verb === "list") return { exitCode: 0, stdout: [...instances].join("\n"), stderr: "" };
+		const named = command.find((argument) => argument.startsWith("--name="))?.slice("--name=".length);
+		if (verb === "start" && named !== undefined) instances.add(named);
+		if (verb === "rename") {
+			instances.delete(command.at(-2) ?? "");
+			instances.add(command.at(-1) ?? "");
+		}
+		return { exitCode: 0, stdout: "", stderr: "" };
+	};
+	const lima = new LimaRuntime("gajaebase", run);
+	await lima.prepare();
+	const staging = calls
+		.find((call) => call[1] === "start")
+		?.find((arg) => arg.startsWith("--name="))
+		?.slice(7);
+	expect(staging).toStartWith("gajaebase-building-");
+	expect(staging).not.toBe("gajaebase-building");
+	expect(instances.has("gajaebase-building")).toBe(true);
+	expect(instances.has("gajaebase")).toBe(true);
+	expect(calls.some((call) => call[1] === "delete")).toBe(false);
+});
+
 test("secrets reach a gajae through stdin only", async () => {
 	const lima = recorder();
-	await new LimaRuntime("gajaebase", lima.run).exec("red", ["cat"], "s3cret");
+	const ownership = new MemoryOwnership();
+	await ownership.set("red", { attempt: "a" });
+	await new LimaRuntime("gajaebase", lima.run, "limactl", ownership).exec("red", ["cat"], "s3cret");
 	expect(lima.calls[0]?.stdin).toBe("s3cret");
 	expect(lima.calls[0]?.command.join(" ")).not.toContain("s3cret");
 
@@ -124,7 +226,11 @@ test("secrets reach a gajae through stdin only", async () => {
 });
 
 test("a failed management command surfaces its stderr", async () => {
-	await expect(new LimaRuntime("gajaebase", recorder("", 1).run).start("red")).rejects.toThrow("boom");
+	const ownership = new MemoryOwnership();
+	await ownership.set("red", { attempt: "a" });
+	await expect(new LimaRuntime("gajaebase", recorder("", 1).run, "limactl", ownership).start("red")).rejects.toThrow(
+		"boom",
+	);
 });
 
 test("kubernetes state follows replicas and readiness", async () => {
@@ -286,8 +392,7 @@ test("a same-name retry restores a reconciled provisional identity instead of fo
 	const runtime = kube(fake.run, ownership);
 	fake.store(runtime.manifest("red", SIZE, "interrupted"));
 	await ownership.set("red", { attempt: "interrupted", image: "gajae:test" });
-	fake.failCreate = 'Error from server (AlreadyExists): statefulsets.apps "gajae-red" already exists';
-	await expect(runtime.create("red", SIZE)).rejects.toThrow("AlreadyExists");
+	await expect(runtime.create("red", SIZE)).rejects.toThrow("red already exists");
 	expect(await ownership.get("red")).toMatchObject({ attempt: "interrupted", uid: "uid-1" });
 	expect(await runtime.list()).toEqual([{ name: "red", state: "running", identity: "uid:uid-1" }]);
 });
@@ -439,6 +544,57 @@ test("concurrent ownership updates from separate instances are not lost", async 
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("an interrupted create reconciles its volume identity after a restart", async () => {
+	const fake = new FakeKube();
+	const ownership = new MemoryOwnership();
+	const runtime = kube(fake.run, ownership);
+	await runtime.create("red", SIZE);
+	const saved = await ownership.get("red");
+	const stripped = { attempt: saved?.attempt ?? "", uid: saved?.uid ?? "", image: saved?.image ?? "gajae:test" };
+	await ownership.set("red", stripped);
+	expect((await ownership.get("red"))?.claimUid).toBeUndefined();
+
+	const restarted = kube(fake.run, ownership);
+	await expect(restarted.verify("red")).resolves.toBeUndefined();
+	expect((await ownership.get("red"))?.claimUid).toBe("claim-1");
+
+	await ownership.set("red", stripped);
+	const restartedAgain = kube(fake.run, ownership);
+	expect(await restartedAgain.list()).toEqual([{ name: "red", state: "running", identity: `uid:${saved?.uid}` }]);
+	expect((await ownership.get("red"))?.claimUid).toBe("claim-1");
+	await expect(restartedAgain.start("red")).resolves.toBeUndefined();
+});
+
+test("failed volume deletion stays visible and is reconciled before a new create", async () => {
+	const fake = new FakeKube();
+	const ownership = new MemoryOwnership();
+	const runtime = kube(fake.run, ownership);
+	await runtime.create("red", SIZE);
+	const oldClaim = [...fake.claims.keys()][0] ?? "";
+	const oldAttempt = (await ownership.get("red"))?.attempt;
+	fake.failDeleteClaim = "claim delete refused";
+	await expect(runtime.delete("red")).rejects.toThrow("claim delete refused");
+	expect(fake.sets.size).toBe(0);
+	expect(fake.claims.size).toBe(1);
+
+	const restarted = kube(fake.run, ownership);
+	const listed = await restarted.list();
+	expect(listed).toMatchObject([{ name: "red", state: "broken" }]);
+	expect(listed[0]?.identity).toBeString();
+
+	await expect(restarted.create("red", SIZE)).rejects.toThrow("claim delete refused");
+	expect((await ownership.get("red"))?.attempt).toBe(oldAttempt);
+	expect(fake.sets.size).toBe(0);
+	expect(fake.claims.size).toBe(1);
+
+	fake.failDeleteClaim = undefined;
+	const identity = await restarted.create("red", SIZE);
+	expect(identity).toMatch(/^uid:/);
+	expect(fake.sets.size).toBe(1);
+	expect(fake.claims.size).toBe(1);
+	expect(fake.claims.has(oldClaim)).toBe(false);
 });
 
 test("runCommand passes stdin and reports the exit code", async () => {

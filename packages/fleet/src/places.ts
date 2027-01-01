@@ -3,7 +3,7 @@ import { version } from "../../cli/package.json";
 import { Fleet } from "./fleet";
 import { contextKubectl, type KubeOwnershipStore, KubeRuntime } from "./kube";
 import { FileOwnership } from "./ownership";
-import { readJson, writeJson } from "./private-file";
+import { readJson, withFileLock, writeJson } from "./private-file";
 import { type CommandRunner, type GajaeRuntime, mustRun, runCommand } from "./runtime";
 import setupServerScript from "./setup-server.sh" with { type: "text" };
 import { assertSshTarget, hostKeyFailure, serverKubectl, sshCommand } from "./ssh";
@@ -74,6 +74,7 @@ export class Places {
 	readonly #fleets = new Map<string, Fleet>();
 	readonly #pending = new Map<string, { readonly spec: PlaceSpec; readonly error?: string }>();
 	readonly #ownership: FileOwnership;
+	readonly #lockPath: string;
 	#queue: Promise<unknown> = Promise.resolve();
 
 	constructor(
@@ -83,6 +84,7 @@ export class Places {
 		readonly run: CommandRunner = runCommand,
 	) {
 		this.#ownership = new FileOwnership(path);
+		this.#lockPath = `${path}.lock`;
 		if (local) this.#fleets.set(LOCAL, new Fleet(local));
 	}
 
@@ -171,9 +173,11 @@ export class Places {
 		return parsed;
 	}
 
-	/** Serializes read-modify-write cycles on the places file within this process. */
+	/** Serializes read-modify-write cycles on the places file across processes. */
 	#exclusive<T>(operation: () => Promise<T>): Promise<T> {
-		const run = this.#queue.then(operation);
+		const run = this.#queue.then(() =>
+			withFileLock(this.#lockPath, operation, "the places file is locked by another process"),
+		);
 		this.#queue = run.catch(() => undefined);
 		return run;
 	}

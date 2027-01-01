@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { tryLockFile } from "@gajae-gateway/home";
 import { Places } from "../src/places";
 import { type CommandRunner, runCommand } from "../src/runtime";
 import { assertSshTarget, sshCommand } from "../src/ssh";
@@ -71,6 +72,21 @@ test("ssh refuses unknown host keys and explains how to trust them first", async
 	await places.remove(failed?.id ?? "");
 });
 
+test("host-key guidance uses OpenSSH syntax for custom ports", async () => {
+	const { places } = fixture(() => ({
+		exitCode: 255,
+		stderr:
+			"No ED25519 host key is known for vm and you have requested strict checking.\nHost key verification failed.",
+	}));
+	await places.add({ kind: "server", target: "root@vm:2222" });
+	await Bun.sleep(20);
+	const [failed] = await places.list();
+	expect(failed?.state).toBe("failed");
+	expect(failed?.error).toContain("ssh -p 2222 root@vm");
+	expect(failed?.error).not.toContain("ssh root@vm:2222");
+	await places.remove(failed?.id ?? "");
+});
+
 test("a server that refuses the key is not saved and says what to run", async () => {
 	const { places } = fixture(() => ({ exitCode: 255, stderr: "ubuntu@vm: Permission denied (publickey)." }));
 	await places.add({ kind: "server", target: "ubuntu@vm" });
@@ -88,6 +104,55 @@ test("a cluster gets its namespace only when it is missing", async () => {
 	await Bun.sleep(20);
 	expect(calls.at(-1)).toEqual(["kubectl", "--context=prod", "create", "namespace", "gajaes"]);
 	expect((await places.list())[0]?.state).toBe("ready");
+});
+
+test("places updates wait on the cross-process file lock", async () => {
+	const { path, places, run } = fixture((command) => ({ exitCode: command.includes("get") ? 1 : 0 }));
+	const lock = await tryLockFile(`${path}.lock`);
+	expect(lock).toBeDefined();
+	let settled = false;
+	const adding = places.add({ kind: "kube", target: "alpha" }).then(() => {
+		settled = true;
+	});
+	await Bun.sleep(30);
+	expect(settled).toBe(false);
+	await lock?.release();
+	await adding;
+	for (let attempt = 0; attempt < 100; attempt += 1) {
+		if ((await places.list()).some((place) => place.target === "alpha" && place.state === "ready")) break;
+		await Bun.sleep(10);
+	}
+	expect(await new Places(path, undefined, run).list()).toMatchObject([
+		{ kind: "kube", target: "alpha", state: "ready" },
+	]);
+});
+
+test("updates from separate Places instances are all kept", async () => {
+	let creating = 0;
+	let release!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const { path, run } = fixture(async (command) => {
+		if (command.includes("get")) return { exitCode: 1 };
+		if (command.includes("create")) {
+			creating += 1;
+			if (creating === 2) release();
+			await gate;
+		}
+		return { exitCode: 0 };
+	});
+	const first = new Places(path, undefined, run);
+	const second = new Places(path, undefined, run);
+	await Promise.all([first.add({ kind: "kube", target: "alpha" }), second.add({ kind: "kube", target: "beta" })]);
+	let listed = await new Places(path, undefined, run).list();
+	for (let attempt = 0; attempt < 100; attempt += 1) {
+		if (listed.length === 2 && listed.every((place) => place.state === "ready")) break;
+		await Bun.sleep(10);
+		listed = await new Places(path, undefined, run).list();
+	}
+	expect(listed.map((place) => place.target).sort()).toEqual(["alpha", "beta"]);
+	expect(listed.every((place) => place.state === "ready")).toBe(true);
 });
 
 test("places added at the same time are all kept", async () => {

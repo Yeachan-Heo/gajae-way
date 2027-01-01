@@ -45,6 +45,7 @@ export class FakeKube {
 	failRollout: string | undefined;
 	failExec: string | undefined;
 	failDelete: string | undefined;
+	failDeleteClaim: string | undefined;
 	failGetStatefulSet: string | undefined;
 	failGetStatefulSetTimes = Number.POSITIVE_INFINITY;
 	#nextUid = 0;
@@ -118,6 +119,8 @@ export class FakeKube {
 			const collection =
 				resource === "statefulsets" ? this.sets : resource === "persistentvolumeclaims" ? this.claims : undefined;
 			if (!collection) return { exitCode: 1, stdout: "", stderr: `unexpected raw delete ${path}` };
+			if (resource === "persistentvolumeclaims" && this.failDeleteClaim !== undefined)
+				return { exitCode: 1, stdout: "", stderr: this.failDeleteClaim };
 			const object = collection.get(name);
 			if (!object) {
 				const kind = resource === "statefulsets" ? "statefulsets.apps" : "persistentvolumeclaims";

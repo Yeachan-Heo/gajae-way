@@ -91,7 +91,7 @@ test("an ambiguous create failure that cannot be cleaned up stays leftover until
 	expect(fake.sets.size).toBe(0);
 });
 
-test("an ambiguous create failure whose lookup fails stays unproven and is never trusted by labels", async () => {
+test("an ambiguous create failure whose lookup fails keeps its marker until later reconciliation", async () => {
 	const fake = new FakeKube();
 	fake.failCreate = "connection reset by peer";
 	fake.storeOnFailedCreate = true;
@@ -106,9 +106,8 @@ test("an ambiguous create failure whose lookup fails stays unproven and is never
 	await expect(runtime.delete("red", identity)).rejects.toThrow("apiserver unavailable");
 
 	fake.failGetStatefulSet = undefined;
-	expect(await runtime.list()).toEqual([]);
-	await expect(runtime.exec("red", ["cat"], "s3cret")).rejects.toThrow("not owned");
-	expect(fake.calls.some((call) => call[3] === "exec")).toBe(false);
+	expect(await runtime.list()).toEqual([{ name: "red", state: "running", identity: "uid:uid-1" }]);
+	await expect(runtime.exec("red", ["cat"], "s3cret")).resolves.toMatchObject({ exitCode: 0 });
 	await expect(runtime.delete("red", "uid:forged")).rejects.toBeInstanceOf(IdentityMismatchError);
 	await expect(runtime.delete("red", "attempt:forged")).rejects.toBeInstanceOf(IdentityMismatchError);
 	expect(fake.sets.size).toBe(1);
@@ -118,6 +117,32 @@ test("an ambiguous create failure whose lookup fails stays unproven and is never
 	expect(fake.claims.size).toBe(0);
 	// Nothing is left to remove, so a repeated dismissal settles.
 	await runtime.delete("red", identity);
+});
+
+test("an ambiguous create keeps its marker for a commit after the last lookup", async () => {
+	const fake = new FakeKube();
+	fake.failCreate = "connection reset by peer";
+	const runtime = kube(fake);
+	const error = await runtime.create("red", SIZE).catch((reason: Error) => reason);
+	expect(error).toBeInstanceOf(LeftoverGajaeError);
+	const identity = (error as LeftoverGajaeError).identity;
+	expect(identity).toStartWith("attempt:");
+	const attempt = identity?.slice("attempt:".length) ?? "";
+	expect(await runtime.ownership.get("red")).toMatchObject({ attempt });
+	expect((await runtime.ownership.get("red"))?.uid).toBeUndefined();
+	expect(fake.sets.size).toBe(0);
+
+	// The API server accepts the create after the bounded lookups all returned NotFound.
+	fake.store(runtime.manifest("red", SIZE, attempt));
+	const restarted = new KubeRuntime(
+		{ image: "x", namespace: "gajaes", kubectl: contextKubectl("prod"), ownership: runtime.ownership },
+		fake.run,
+	);
+	expect(await restarted.list()).toEqual([{ name: "red", state: "running", identity: "uid:uid-1" }]);
+	expect((await runtime.ownership.get("red"))?.claimUid).toBe("claim-1");
+	await restarted.delete("red");
+	expect(fake.sets.size).toBe(0);
+	expect(fake.claims.size).toBe(0);
 });
 
 test("an ambiguous create failure rechecks a commit that lands after the first lookup", async () => {
@@ -141,8 +166,10 @@ test("creating over an existing owned name does not forget its identity", async 
 	const runtime = kube(fake);
 	await runtime.create("red", SIZE);
 	const before = (await runtime.list())[0]?.identity;
-	fake.failCreate = 'Error from server (AlreadyExists): statefulsets.apps "gajae-red" already exists';
-	await expect(runtime.create("red", SIZE)).rejects.toThrow("AlreadyExists");
+	// An ambiguous failure would leave only the new attempt's marker, so the live
+	// gajae has to be refused before the create is sent.
+	fake.failCreate = "error: the connection was reset";
+	await expect(runtime.create("red", SIZE)).rejects.toThrow("red already exists");
 	expect((await runtime.list())[0]?.identity).toBe(before);
 	expect(fake.sets.size).toBe(1);
 });
