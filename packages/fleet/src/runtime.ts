@@ -38,13 +38,18 @@ export interface GajaeRuntime {
 	hostCommand(name: string, command: readonly string[]): readonly string[];
 }
 
+/** Thrown when a failed issue left a machine behind because deleting it also failed. */
+export class LeftoverGajaeError extends Error {}
+
 /** Deletes a machine this process just made. The returned error also tells when that failed. */
 export async function discardFailed(runtime: GajaeRuntime, name: string, cause: Error): Promise<Error> {
 	try {
 		await runtime.delete(name);
 		return cause;
 	} catch (error) {
-		return new Error(`${cause.message}\n${name} could not be removed and still exists: ${(error as Error).message}`);
+		return new LeftoverGajaeError(
+			`${cause.message}\n${name} could not be removed and still exists: ${(error as Error).message}`,
+		);
 	}
 }
 

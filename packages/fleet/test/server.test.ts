@@ -85,6 +85,43 @@ test("a failed issue stays visible with its reason until it is dismissed", async
 	expect((await call("gajaes/local")).body.gajaes).toEqual([]);
 });
 
+test("dismissing a failed issue whose cleanup failed retries deletion before clearing it", async () => {
+	let deleteAttempts = 0;
+	let failDelete = true;
+	const { call, machines } = start({
+		exec: async () => ({ exitCode: 1, stdout: "", stderr: "bootstrap boom" }),
+		delete: async (name) => {
+			deleteAttempts += 1;
+			if (failDelete) throw new Error("delete refused");
+			machines.delete(name);
+		},
+	});
+	await call("gajaes/local", { name: "red", engine: "codex" });
+	await Bun.sleep(10);
+	expect(deleteAttempts).toBe(1);
+	expect(machines.has("red")).toBe(true);
+	const listed = (await call("gajaes/local")).body.gajaes as { name: string; state: string; error?: string }[];
+	expect(listed).toHaveLength(1);
+	expect(listed[0]?.state).toBe("failed");
+	expect(listed[0]?.error).toContain("still exists");
+
+	// Re-issuing before the leftover machine is removed is refused.
+	expect((await call("gajaes/local", { name: "red", engine: "codex" })).status).toBe(400);
+
+	// Dismissing retries deletion; if deletion still fails, the failed record stays visible.
+	expect((await call("gajaes/local/red/delete", {})).status).toBe(500);
+	expect(deleteAttempts).toBe(2);
+	expect(machines.has("red")).toBe(true);
+	expect(((await call("gajaes/local")).body.gajaes as unknown[]).length).toBe(1);
+
+	// Once deletion succeeds, the machine and the failed record are both gone.
+	failDelete = false;
+	expect((await call("gajaes/local/red/delete", {})).status).toBe(200);
+	expect(deleteAttempts).toBe(3);
+	expect(machines.has("red")).toBe(false);
+	expect((await call("gajaes/local")).body.gajaes).toEqual([]);
+});
+
 test("vault secrets go to the gajae on stdin and never back to the UI", async () => {
 	const { call, execs } = start();
 	const added = await call("vault", { kind: "slack", label: "work", botToken: "xoxb-1", appToken: "xapp-2" });

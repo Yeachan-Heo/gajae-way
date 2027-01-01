@@ -7,7 +7,7 @@ import { COPY_ENGINES, type CopyEngine, installLogin, readLocalLogin } from "./c
 import type { ChatCredential, Fleet } from "./fleet";
 import { ENGINES, LOGIN_METHODS, type LoginSession, startLogin } from "./login";
 import type { Places } from "./places";
-import { assertGajaeName } from "./runtime";
+import { assertGajaeName, LeftoverGajaeError } from "./runtime";
 import page from "./ui.html" with { type: "text" };
 import { CREDENTIAL_KINDS, type CredentialKind, type Vault } from "./vault";
 
@@ -77,7 +77,7 @@ export function startFleetServer(options: FleetServerOptions) {
 	const readLocal = options.readLocal ?? ((engine) => readLocalLogin(engine));
 	const token = randomBytes(32).toString("base64url");
 	/** Gajaes being issued, or whose issue failed and has not been dismissed. Keys are `place/name`. */
-	const issuing = new Map<string, { readonly error?: string }>();
+	const issuing = new Map<string, { readonly error?: string; readonly leftover?: boolean }>();
 	const logins = new Map<string, LoginSession>();
 
 	function authorized(request: Request): boolean {
@@ -103,12 +103,18 @@ export function startFleetServer(options: FleetServerOptions) {
 		const name = gajaeName(text(body, "name"));
 		const engine = oneOf(ENGINES, body, "engine");
 		const key = `${place}/${name}`;
-		if (issuing.has(key) && issuing.get(key)?.error === undefined) throw new BadRequest(`${name} is being issued`);
+		const existing = issuing.get(key);
+		if (existing && existing.error === undefined) throw new BadRequest(`${name} is being issued`);
+		if (existing?.leftover) throw new BadRequest(`${name} still exists from a failed issue; delete it first`);
 		issuing.set(key, {});
 		// The first issue also builds the base VM, which outlasts a request; the UI polls instead.
 		void fleet.issue(name, engine).then(
 			() => issuing.delete(key),
-			(error: Error) => issuing.set(key, { error: error.message }),
+			(error: Error) =>
+				issuing.set(key, {
+					error: error.message,
+					...(error instanceof LeftoverGajaeError ? { leftover: true } : {}),
+				}),
 		);
 		return {};
 	}
@@ -132,15 +138,18 @@ export function startFleetServer(options: FleetServerOptions) {
 			case "stop":
 				await fleet.runtime.stop(name);
 				return {};
-			case "delete":
-				if (issuing.get(key)?.error !== undefined) {
+			case "delete": {
+				const pending = issuing.get(key);
+				if (pending?.error !== undefined) {
+					if (pending.leftover) await fleet.runtime.delete(name);
 					issuing.delete(key);
 					return {};
 				}
-				if (issuing.has(key)) throw new BadRequest(`${name} is being issued`);
+				if (pending) throw new BadRequest(`${name} is being issued`);
 				logins.get(key)?.cancel();
 				await fleet.runtime.delete(name);
 				return {};
+			}
 			case "login": {
 				logins.get(key)?.cancel();
 				const session = await startLogin(fleet.runtime, name, oneOf(LOGIN_METHODS, body, "method"));
