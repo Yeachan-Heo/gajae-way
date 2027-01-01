@@ -1251,7 +1251,7 @@ export class MonitorPropagator {
 				// live authoring turn still completes and fences on its own lease.
 				if (output !== undefined) {
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
-					const deliver = this.#database.monitors.authoredDeliver(row.event_id) === true;
+					const deliver = this.#database.monitors.authoredDeliver(row.event_id) === true && !isSilentOutput(output);
 					const settleNoDelivery = row.stage === "authored_no_delivery" || !deliver;
 					this.#author(row.event_id, output, deliver, row);
 					if (settleNoDelivery) this.deliveryExpired([row.event_id]);
@@ -1266,6 +1266,7 @@ export class MonitorPropagator {
 					this.#database.transaction((tx) =>
 						this.#database.monitors.eventUpdate(tx, row.event_id, "authored_no_delivery"),
 					);
+					console.info(`monitor note suppressed event=${row.event_id} monitor=${row.monitor_id} reason=silent`);
 					this.#emitStage(row, "authored_no_delivery");
 					this.deliveryExpired([row.event_id]);
 				}
@@ -3477,6 +3478,10 @@ export class MonitorPropagator {
 							// processed in the same run (no restart needed).
 							this.#memory.enqueueExistingId(intentId);
 							if (reportInserted && monitor.reportTo) this.#notifyMonitorReport(monitor.reportTo);
+							if (!entry.deliver)
+								console.info(
+									`monitor note suppressed event=${entry.eventId} monitor=${monitor.monitorId} reason=silent`,
+								);
 							this.#emit({
 								eventId: entry.eventId,
 								monitorId: monitor.monitorId,
@@ -5503,6 +5508,9 @@ export class MonitorPropagator {
 	): void {
 		const eventRow = row ?? this.#database.monitors.eventGet(eventId);
 		if (!eventRow) return;
+		// Recovered persisted output predates the current leading-marker rule;
+		// reclassify it before this recovery route can admit a delivery.
+		deliver &&= !isSilentOutput(note);
 		const monitor = this.#registry.get(eventRow.monitor_id);
 		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note, deliver));
 		const intentId = `monitor-event-intent:${eventId}`;
@@ -5541,7 +5549,8 @@ export class MonitorPropagator {
 				// settles immediately for silence or report-only delivery.
 				const storedOutput = this.#database.monitors.authoredOutput(eventId);
 				if (storedOutput === undefined) return false;
-				const storedDeliver = this.#database.monitors.authoredDeliver(eventId) === true;
+				const storedDeliver =
+					this.#database.monitors.authoredDeliver(eventId) === true && !isSilentOutput(storedOutput);
 				// The stored output is authoritative and immutable, so this event no
 				// longer needs its authoring-turn pointer for recovery. Retire only this
 				// event's captured pointer; unfinished batch siblings keep theirs (and
@@ -5569,6 +5578,7 @@ export class MonitorPropagator {
 				if (!regressed && current.stage !== "authored") return false;
 				if (!storedDeliver) {
 					terminalStage = "authored_no_delivery";
+					console.info(`monitor note suppressed event=${eventId} monitor=${eventRow.monitor_id} reason=silent`);
 					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 					return false;
 				}
@@ -5653,13 +5663,17 @@ export class MonitorPropagator {
 		if (intentInserted) this.#memory.enqueueExistingId(intentId);
 		if (reportInserted && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
 		if (terminalStage) this.#emitStage(eventRow, terminalStage);
-		if (result) this.#emitStage(eventRow, deliver ? "authored" : "authored_no_delivery");
+		if (result) {
+			if (!deliver)
+				console.info(`monitor note suppressed event=${eventId} monitor=${eventRow.monitor_id} reason=silent`);
+			this.#emitStage(eventRow, deliver ? "authored" : "authored_no_delivery");
+		}
 	}
 	/**
 	 * A legacy intent without a stored `deliver` decision keeps the exact pre-decision
-	 * silence rule: structured `replyText` uses `isSilentNote`, while a bare string
-	 * payload counts only when it is itself a silence token. New intents carry the
-	 * explicit decision and never re-derive it from note text.
+	 * silence rule: structured `replyText` is silent when blank or `isSilentOutput(replyText)`,
+	 * while a bare string payload counts only when it is itself a silence token. New intents
+	 * carry the explicit decision and never re-derive it from note text.
 	 */
 	#sweptIntentWasSilent(eventId: string): boolean {
 		const intent = this.#database.memory.get(`monitor-event-intent:${eventId}`);

@@ -62,9 +62,10 @@ import {
 	sanitizeDiagnosticDetail,
 } from "./rebind";
 import {
+	isDeliverableReply,
 	isPermanentBindFailure,
 	isPermanentRefusal,
-	isSilentReply,
+	isSpeechGatedDeliverableReply,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
 	modelRefusalCode,
@@ -158,6 +159,16 @@ function isLegacyDiscordThreadRoot(row: InboundMessageRow): boolean {
 		engagement !== null &&
 		(engagement as { readonly mentioned?: unknown }).mentioned === true
 	);
+}
+
+/** True when intake marked this trigger as speech-gated (#260). */
+function isSpeechGated(row: { readonly engagement_json: string | null } | null | undefined): boolean {
+	if (!row?.engagement_json) return false;
+	try {
+		return (JSON.parse(row.engagement_json) as { readonly speechGated?: unknown } | null)?.speechGated === true;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -5471,8 +5482,16 @@ class OriginActor {
 			return;
 		}
 		await this.#resolveStaleHolds();
-		const trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
+		let trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
 		if (!trigger) return;
+		if (trigger.source === "lane_report") {
+			// A legacy lane report may be reclassified before it is rendered into
+			// the turn prompt; cancellation removes it and advances the queue.
+			this.#manager.database.reconcileLaneReportSources();
+			const refreshed = this.#manager.database.inbox.pendingOldest(this.originKey);
+			if (!refreshed) return;
+			trigger = refreshed;
+		}
 		const breakerUntil = this.#turnFailureBreakerUntilMs;
 		if (breakerUntil !== undefined) {
 			const remaining = breakerUntil - this.#manager.now();
@@ -6499,6 +6518,14 @@ class OriginActor {
 
 	async #steerRow(current: BoundTurn, row: InboundMessageRow): Promise<boolean> {
 		if (this.#manager.port.supportsLiveSteer === false) return false;
+		if (row.source === "lane_report" && row.turn_state === null) {
+			// Revalidate a legacy lane report before rendering its steer frame; a
+			// suppressed row is already terminal and the loop can advance.
+			this.#manager.database.reconcileLaneReportSources();
+			const refreshed = this.#manager.database.inbox.messageRow(row.message_id, this.originKey);
+			if (!refreshed || refreshed.state !== "pending" || refreshed.turn_state !== null) return true;
+			row = refreshed;
+		}
 		// turn.steer is text-only; uncertain persisted image data stays queued as well.
 		if (hasPersistedImages(row.images_json)) return false;
 		if (
@@ -7877,6 +7904,9 @@ class OriginActor {
 			input.notAfterMs <= 0
 		)
 			return undefined;
+		// A row that delivery would drop must not hide an earlier answer.
+		const trigger = this.#manager.database.inbox.turnRow(input.opRef);
+		const deliverable = isSpeechGated(trigger) ? isSpeechGatedDeliverableReply : isDeliverableReply;
 		try {
 			const found = await port.fetchAssistantSince({
 				sessionId: input.sessionId,
@@ -7885,10 +7915,11 @@ class OriginActor {
 				notAfterMs: input.notAfterMs,
 				preferSpoken: true,
 				strictLowerBound: true,
+				deliverable,
 				...(input.relay ? { relay: input.relay } : {}),
 			});
 			const text = found?.text;
-			if (typeof text !== "string" || isSilentReply(text)) return undefined;
+			if (typeof text !== "string" || !deliverable(text)) return undefined;
 			this.#manager.log(
 				`terminal_text_transcript_recovered origin=${this.originKey} epoch=${input.epoch} opRef=${input.opRef} chars=${text.length}`,
 			);
@@ -10498,8 +10529,9 @@ function isRetryableError(status: StatusReport, openTool?: boolean): boolean {
  * A steer that did not address the persona (`directed: false`) is therefore
  * framed as conversation it may answer only when it is meant for it, with the
  * same [SILENT] convention as a normal turn; otherwise the model just continues.
- * The token is offered only as the WHOLE reply: delivery drops any part that
- * contains it, so [SILENT] next to real progress text would swallow that text.
+ * The token is offered as the WHOLE reply: delivery drops any part that begins
+ * or ends with it, so [SILENT] next to real progress text would swallow that
+ * text.
  * The header stays one bracketed line followed by the body in both shapes.
  */
 export function renderSteer(body: string, directed = true): string {

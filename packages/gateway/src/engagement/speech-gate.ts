@@ -3,8 +3,8 @@
  *
  * A persona told in its prompt to output only `[SILENT]` when it will not speak
  * still posts its reasoning instead ("기술 질문이라 채널에는 안 올리고, 오늘
- * 기록만 남깁니다."), and the delivery filter only drops parts that carry the
- * silence token. Two gates close that:
+ * 기록만 남깁니다."), and the delivery filter only drops parts that begin or
+ * end with the silence token. Two gates close that:
  *
  *   1. Before the turn: an unaddressed message the kev value score would skip
  *      opens no turn at all. The message is still recorded as context.

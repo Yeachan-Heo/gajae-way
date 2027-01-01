@@ -66,7 +66,7 @@ function eventsFromPrompt(text: string): Array<{ eventId: string }> {
 
 const stage = (db: Store, id: string) => db.monitors.eventRows().find((row) => row.event_id === id)?.stage;
 
-describe("isSilentOutput integration (issue #338: propagate.ts must use the closing-marker grammar)", () => {
+describe("isSilentOutput integration (issue #338: propagate.ts must use the leading/closing silence-marker grammar and reject markers under explicit deliver)", () => {
 	test("deliver true with a reasoning preamble closed by [SILENT] is rejected, never delivered", async () => {
 		const {
 			propagator,
@@ -158,6 +158,27 @@ describe("isSilentOutput integration (issue #338: propagate.ts must use the clos
 		expect(stage(db!, eventId)).toBe("failed_no_retry");
 		expect(db!.monitors.failure(eventId)?.code).toStartWith("authoring_response_invalid");
 		expect(db!.monitors.eventSettlement(eventId)).toBeDefined();
+		expect(db!.outbox.rows()).toHaveLength(0);
+	});
+
+	test("deliver true with a note beginning with [SILENT] and prose is rejected, never delivered", async () => {
+		const note = "[SILENT] PR #8551 재확인: 상태 MERGED (merged) — 상태 변화 없음, 보고할 차단 사유 없음.";
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(
+			async (_id, text) =>
+				JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note, deliver: true }))),
+			{ ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" } } },
+		);
+		const eventId = propagator.submit(monitor.monitorId, "memory.canonicalize", { at: "now" });
+		for (let attempt = 0; attempt < 100 && db!.monitors.eventGet(eventId)?.stage !== "failed_no_retry"; attempt++)
+			await Bun.sleep(10);
+		await propagator.drain();
+		expect(db!.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(stage(db!, eventId)).toBe("failed_no_retry");
+		expect(db!.monitors.failure(eventId)?.code).toStartWith("authoring_response_invalid");
 		expect(db!.outbox.rows()).toHaveLength(0);
 	});
 });
