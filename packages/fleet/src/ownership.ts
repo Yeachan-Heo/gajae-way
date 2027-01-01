@@ -1,14 +1,12 @@
-import { randomUUID } from "node:crypto";
-import type { Stats } from "node:fs";
-import { type FileHandle, mkdir, open, readFile, rm, stat } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { type FileLock, tryLockFile } from "@gajae-gateway/home";
 import type { KubeOwnershipStore, OwnedGajae } from "./kube";
 import { readJson, writeJson } from "./private-file";
 
 type PlaceRecords = Readonly<Record<string, OwnedGajae>>;
 type OwnershipRecords = Readonly<Record<string, PlaceRecords>>;
 
-const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 10;
 const LOCK_ATTEMPTS = 500;
 
@@ -41,13 +39,11 @@ function validFile(value: unknown, path: string): OwnershipRecords {
 export class FileOwnership {
 	readonly #path: string;
 	readonly #lockPath: string;
-	readonly #breakPath: string;
 	#queue: Promise<unknown> = Promise.resolve();
 
 	constructor(placesPath: string) {
 		this.#path = join(dirname(placesPath), "ownership.json");
 		this.#lockPath = `${this.#path}.lock`;
-		this.#breakPath = `${this.#lockPath}.breaking`;
 	}
 
 	forPlace(place: string): KubeOwnershipStore {
@@ -73,79 +69,23 @@ export class FileOwnership {
 	}
 
 	async #withLock<T>(operation: () => Promise<T>): Promise<T> {
-		const token = await this.#acquire();
+		const lock = await this.#acquire();
 		try {
 			return await operation();
 		} finally {
-			await this.#release(token);
+			await lock.release();
 		}
 	}
 
-	async #acquire(): Promise<string> {
+	/** A kernel lock, so a crashed process never leaves the file locked. */
+	async #acquire(): Promise<FileLock> {
 		await mkdir(dirname(this.#lockPath), { recursive: true, mode: 0o700 });
-		const token = randomUUID();
 		for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt++) {
-			let breaking = false;
-			try {
-				await stat(this.#breakPath);
-				breaking = true;
-			} catch {
-				breaking = false;
-			}
-			if (!breaking) {
-				try {
-					const handle = await open(this.#lockPath, "wx", 0o600);
-					try {
-						await handle.writeFile(token);
-					} finally {
-						await handle.close();
-					}
-					return token;
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-				}
-			}
-			await this.#maybeBreakStaleLock();
+			const lock = await tryLockFile(this.#lockPath);
+			if (lock) return lock;
 			await Bun.sleep(LOCK_WAIT_MS);
 		}
 		throw new Error("the ownership file is locked by another process");
-	}
-
-	async #maybeBreakStaleLock(): Promise<void> {
-		let info: Stats;
-		try {
-			info = await stat(this.#lockPath);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-			throw error;
-		}
-		if (Date.now() - info.mtimeMs <= LOCK_STALE_MS) return;
-		let breaker: FileHandle;
-		try {
-			breaker = await open(this.#breakPath, "wx", 0o600);
-		} catch {
-			return;
-		}
-		try {
-			const again = await stat(this.#lockPath).catch(() => undefined);
-			if (!again || Date.now() - again.mtimeMs <= LOCK_STALE_MS) return;
-			const owner = await readFile(this.#lockPath, "utf8").catch(() => undefined);
-			const current = await stat(this.#lockPath).catch(() => undefined);
-			if (owner !== undefined && current && Date.now() - current.mtimeMs > LOCK_STALE_MS)
-				await rm(this.#lockPath, { force: true });
-		} finally {
-			await breaker.close();
-			await rm(this.#breakPath, { force: true });
-		}
-	}
-
-	async #release(token: string): Promise<void> {
-		try {
-			const owner = await readFile(this.#lockPath, "utf8");
-			if (owner === token) await rm(this.#lockPath, { force: true });
-		} catch {
-			// The lock is already gone or unreadable; never remove someone else's.
-		}
 	}
 
 	async #read(): Promise<OwnershipRecords> {

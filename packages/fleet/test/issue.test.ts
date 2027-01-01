@@ -99,16 +99,25 @@ test("an ambiguous create failure whose lookup fails stays unproven and is never
 	const runtime = kube(fake);
 	const error = await runtime.create("red", SIZE).catch((reason: Error) => reason);
 	expect(error).toBeInstanceOf(LeftoverGajaeError);
-	// No server-assigned UID was established, so no identity can be trusted.
-	expect((error as LeftoverGajaeError).identity).toBeUndefined();
+	const identity = (error as LeftoverGajaeError).identity;
+	expect(identity).toStartWith("attempt:");
 	expect(fake.sets.size).toBe(1);
+	// Dismissing it fails while the cluster cannot be asked, so the row stays.
+	await expect(runtime.delete("red", identity)).rejects.toThrow("apiserver unavailable");
 
 	fake.failGetStatefulSet = undefined;
 	expect(await runtime.list()).toEqual([]);
 	await expect(runtime.exec("red", ["cat"], "s3cret")).rejects.toThrow("not owned");
 	expect(fake.calls.some((call) => call[3] === "exec")).toBe(false);
 	await expect(runtime.delete("red", "uid:forged")).rejects.toBeInstanceOf(IdentityMismatchError);
+	await expect(runtime.delete("red", "attempt:forged")).rejects.toBeInstanceOf(IdentityMismatchError);
 	expect(fake.sets.size).toBe(1);
+
+	await runtime.delete("red", identity);
+	expect(fake.sets.size).toBe(0);
+	expect(fake.claims.size).toBe(0);
+	// Nothing is left to remove, so a repeated dismissal settles.
+	await runtime.delete("red", identity);
 });
 
 test("an ambiguous create failure rechecks a commit that lands after the first lookup", async () => {

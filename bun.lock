@@ -89,6 +89,7 @@
       "name": "@gajae-gateway/fleet",
       "version": "0.1.0",
       "dependencies": {
+        "@gajae-gateway/home": "workspace:*",
         "@gajae-gateway/sdk": "workspace:*",
       },
     },

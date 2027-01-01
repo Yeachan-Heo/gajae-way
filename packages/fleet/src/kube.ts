@@ -216,6 +216,9 @@ function expectedUid(name: string, identity: string): string {
 	return identity.slice(4);
 }
 
+/** Names a create whose server-assigned uid is still unknown. */
+const ATTEMPT_IDENTITY = "attempt:";
+
 function claimNameOf(name: string): string {
 	return `${CLAIM}-${PREFIX}${name}-0`;
 }
@@ -421,6 +424,7 @@ export class KubeRuntime implements GajaeRuntime {
 				await this.#restoreOwnership(name, prior, attempt);
 				throw new LeftoverGajaeError(
 					`${name} was created but its identity could not be verified: ${(error as Error).message}`,
+					`${ATTEMPT_IDENTITY}${attempt}`,
 				);
 			}
 		}
@@ -494,6 +498,10 @@ export class KubeRuntime implements GajaeRuntime {
 
 	async delete(name: string, identity?: string): Promise<void> {
 		assertGajaeName(name);
+		if (identity?.startsWith(ATTEMPT_IDENTITY)) {
+			const settled = await this.#settleAttempt(name, identity.slice(ATTEMPT_IDENTITY.length));
+			return settled === undefined ? undefined : this.delete(name, settled);
+		}
 		const expected = identity === undefined ? undefined : expectedUid(name, identity);
 		const set = await this.#getStatefulSet(name);
 		const record = await this.ownership.get(name);
@@ -621,6 +629,17 @@ export class KubeRuntime implements GajaeRuntime {
 		};
 	}
 
+	/** Looks up the uid of an unverified create, or returns undefined when it made nothing. */
+	async #settleAttempt(name: string, attempt: string): Promise<string | undefined> {
+		const set = await this.#getStatefulSet(name);
+		if (!set) return undefined;
+		const uid = set.metadata.uid;
+		if (!this.#validSet(set, name) || set.metadata.labels[ATTEMPT_LABEL] !== attempt || uid === undefined)
+			throw new IdentityMismatchError(`${name} is not the issue that failed`);
+		await this.ownership.set(name, { attempt, uid, image: this.options.image });
+		return `uid:${uid}`;
+	}
+
 	/** Reconciles a non-conflict create failure against the per-attempt marker. */
 	async #reconcileCreate(
 		name: string,
@@ -648,6 +667,7 @@ export class KubeRuntime implements GajaeRuntime {
 				await this.#restoreOwnership(name, prior, attempt);
 				throw new LeftoverGajaeError(
 					`${cause.message}\n${name} could not be verified after an ambiguous create failure: ${lookupError.message}`,
+					`${ATTEMPT_IDENTITY}${attempt}`,
 				);
 			}
 			// No object appeared after bounded retries, so nothing was created.
