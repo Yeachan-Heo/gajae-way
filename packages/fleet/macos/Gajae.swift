@@ -53,13 +53,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 		view.uiDelegate = self
 		view.navigationDelegate = self
 		let created = NSWindow(
-			contentRect: NSRect(x: 0, y: 0, width: 940, height: 660),
+			contentRect: NSRect(x: 0, y: 0, width: 660, height: 760),
 			styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered,
 			defer: false)
 		created.title = "가재"
 		created.titleVisibility = .hidden
 		created.titlebarAppearsTransparent = true
-		created.minSize = NSSize(width: 720, height: 480)
+		created.minSize = NSSize(width: 520, height: 480)
 		created.isReleasedWhenClosed = false
 		created.contentView = view
 		created.center()

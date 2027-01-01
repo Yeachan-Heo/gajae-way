@@ -9,8 +9,12 @@ import { COPY_ENGINES, type CopyEngine, installLogin, readLocalLogin } from "./c
 import type { ChatCredential, Fleet } from "./fleet";
 import { ENGINES, LOGIN_METHODS, type LoginSession, startLogin } from "./login";
 import agy from "./marks/agy.png" with { type: "file" };
+import aside from "./marks/aside.png" with { type: "file" };
 import claude from "./marks/claude.png" with { type: "file" };
 import codex from "./marks/codex.png" with { type: "file" };
+import discord from "./marks/discord.svg" with { type: "file" };
+import slack from "./marks/slack.svg" with { type: "file" };
+import telegram from "./marks/telegram.svg" with { type: "file" };
 import {
 	createSlackApp,
 	type Fetcher,
@@ -39,8 +43,12 @@ export interface FleetServerOptions {
 const PICTURES: Readonly<Record<string, string>> = {
 	...Object.fromEntries(Object.entries(AVATARS).map(([color, path]) => [`/mascot/${color}.jpg`, path])),
 	"/mark/agy.png": agy,
+	"/mark/aside.png": aside,
 	"/mark/claude.png": claude,
 	"/mark/codex.png": codex,
+	"/mark/discord.svg": discord,
+	"/mark/slack.svg": slack,
+	"/mark/telegram.svg": telegram,
 };
 
 class BadRequest extends Error {}

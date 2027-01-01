@@ -73,15 +73,15 @@ This installs the app from the latest release and opens it; run it again to upda
 
 When the [Aside](https://aside.com) CLI is installed on the Mac, every running local gajae is connected to the Aside browser that is already open, without any setup. The app forwards one socket into each VM over ssh and starts `aside mcp` on the Mac for each connection. Claude, Codex, and agy get it as the `aside` MCP server; `gjc` uses its Aside browser mode through an `aside` command in the VM that offers only `repl` and `exec`. Cookies and profiles stay on the Mac.
 
-This gives a gajae your logged-in browser, so anyone who can talk to that gajae can have it act on the web as you. Turn it off with **내 Aside 브라우저 연결** in the window. The connection works only while the app and Aside are open. Gajaes on a server or a cluster are never connected.
+This gives a gajae your logged-in browser, so anyone who can talk to that gajae can have it act on the web as you. Turn it off with **내 Aside → 끄기** in the window. The connection works only while the app and Aside are open. Gajaes on a server or a cluster are never connected.
 
 ### Your own server
 
-Choose **서버·클러스터 추가** and enter `user@host` (or `user@host:port`, or an ssh config alias). The app connects with this computer's ssh keys and installs a single-node [k3s](https://k3s.io) when the server has none. The server must run Linux, accept the key without a prompt, and give that user passwordless `sudo`. An existing k3s is used unchanged. k3s listens on port 6443 and other node ports, so keep everything except ssh closed in the server's firewall. Removing the server from the list leaves k3s and its gajaes running.
+Choose **서버 · 저장된 키 → 서버 · 클러스터 추가** and enter `user@host` (or `user@host:port`, or an ssh config alias). The app connects with this computer's ssh keys and installs a single-node [k3s](https://k3s.io) when the server has none. The server must run Linux, accept the key without a prompt, and give that user passwordless `sudo`. An existing k3s is used unchanged. k3s listens on port 6443 and other node ports, so keep everything except ssh closed in the server's firewall. Removing the server from the list leaves k3s and its gajaes running.
 
 ### Kubernetes
 
-Choose **서버·클러스터 추가**, then a context from this computer's kubeconfig. The app creates the `gajaes` namespace when it is missing and uses the cluster's default storage class. Releases publish the image as `ghcr.io/yeachan-heo/gajae:<version>`; enter another image for a cluster that pulls from its own registry (`docker build -t registry.example.com/gajae packages/fleet`).
+Choose **서버 · 저장된 키 → 서버 · 클러스터 추가**, then a context from this computer's kubeconfig. The app creates the `gajaes` namespace when it is missing and uses the cluster's default storage class. Releases publish the image as `ghcr.io/yeachan-heo/gajae:<version>`; enter another image for a cluster that pulls from its own registry (`docker build -t registry.example.com/gajae packages/fleet`).
 
 The control plane runs on the operator's machine with that machine's kubeconfig and needs `create`, `get`, `list`, `watch`, `patch`, and `delete` on StatefulSets and their scale, `delete` on PersistentVolumeClaims, `create` on `pods/exec`, and `get` on the namespace (`create` if it is missing). Pods run as uid 1001 without capabilities, privilege escalation, or a service account token. Deleting a gajae deletes its volume.
 
