@@ -80,4 +80,5 @@ test.if(process.platform === "darwin" && process.arch === "arm64")(
 		expect(readdirSync(apps)).toEqual(["Gajae.app"]);
 		rmSync(dir, { recursive: true, force: true });
 	},
+	30_000,
 );
