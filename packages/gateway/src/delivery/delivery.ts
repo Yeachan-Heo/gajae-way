@@ -1,9 +1,11 @@
+import { basename } from "node:path";
 import {
 	type ChatMessagePayload,
 	type FileRef,
 	fileFallbackText,
 	isSilentOutput,
 	type OriginRef,
+	OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP,
 	originKey,
 	parseFileReply,
 	platformSupportsFiles,
@@ -109,6 +111,27 @@ export interface PreparedPost {
  * them from the text. Returns undefined when nothing speakable or attachable
  * remains, and the original text when nothing was dropped.
  */
+function countStandaloneMediaDirectives(text: string): number {
+	let count = 0;
+	let fence: { character: string; length: number } | undefined;
+	for (const line of text.split(/\r?\n/)) {
+		const fenceLine = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+		const delimiter = fenceLine?.[1];
+		const suffix = fenceLine?.[2] ?? "";
+		if (fence) {
+			if (delimiter?.charAt(0) === fence.character && delimiter.length >= fence.length && /^[ \t]*$/.test(suffix))
+				fence = undefined;
+			continue;
+		}
+		if (delimiter && (delimiter.charAt(0) !== "`" || !suffix.includes("`"))) {
+			fence = { character: delimiter.charAt(0), length: delimiter.length };
+			continue;
+		}
+		if (line.startsWith("MEDIA:") && line.slice("MEDIA:".length).trim().length > 0) count++;
+	}
+	return count;
+}
+
 export function visibleReplyText(text: string, platform: OriginRef["platform"] | undefined): string | undefined {
 	const parts = splitBreakParts(text)
 		.map((part) => part.trim())
@@ -128,10 +151,23 @@ export function visibleReplyText(text: string, platform: OriginRef["platform"] |
 		for (const path of parsed?.paths ?? []) visibleMedia.add(path);
 	}
 	if (visible.length === parts.length) return text;
-	const mediaLines = [...new Set(silentMedia.filter((path) => !visibleMedia.has(path)))]
+	const visibleText = visible.join("\n[BREAK]\n");
+	const preserved = [...new Set(silentMedia.filter((path) => !visibleMedia.has(path)))];
+	const capacity =
+		platform === "discord"
+			? Math.max(0, OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP - countStandaloneMediaDirectives(visibleText))
+			: preserved.length;
+	const mediaLines = preserved
+		.slice(0, capacity)
 		.map((path) => `MEDIA:${path}`)
 		.join("\n");
-	return [visible.join("\n[BREAK]\n"), mediaLines].filter((block) => block !== "").join("\n") || undefined;
+	const overflowNotices = preserved
+		.slice(capacity)
+		.map(
+			(path) =>
+				`(file not sent: ${basename(path)} - at most ${OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP} files per message)`,
+		);
+	return [visibleText, mediaLines, ...overflowNotices].filter((block) => block !== "").join("\n") || undefined;
 }
 
 /** Revalidates a persisted legacy payload, leaving an unchanged one untouched. */
@@ -506,7 +542,11 @@ export class DeliveryService {
 	#revalidateLegacy(rows: readonly DeliveryRow[]): RevalidatedDelivery[] {
 		const deliverable: RevalidatedDelivery[] = [];
 		const silent: DeliveryRow[] = [];
-		const rewrites: { readonly row: DeliveryRow; readonly payloadJson: string }[] = [];
+		const rewrites: {
+			readonly row: DeliveryRow;
+			readonly payloadJson: string;
+			readonly preservePostProjection: boolean;
+		}[] = [];
 		const postProjections: PostProjectionInput[] = [];
 		let captures: PostProjectionInput["captures"] | undefined;
 		for (const row of rows) {
@@ -549,8 +589,14 @@ export class DeliveryService {
 			if (revalidated !== payload) changed = true;
 			deliverable.push({ row, payload: revalidated });
 			if (!changed) continue;
-			rewrites.push({ row, payloadJson: JSON.stringify(revalidated) });
-			if (!isPostDeliveryId(row.deliveryId) || !this.#store.outbox.neverHandedOff(row.deliveryId)) continue;
+			const postRow = isPostDeliveryId(row.deliveryId);
+			const neverHandedOff = postRow && this.#store.outbox.neverHandedOff(row.deliveryId);
+			rewrites.push({
+				row,
+				payloadJson: JSON.stringify(revalidated),
+				preservePostProjection: postRow && !neverHandedOff,
+			});
+			if (!neverHandedOff) continue;
 			captures ??= this.#store.memory.postCaptures();
 			postProjections.push(this.#postProjection(row, revalidated, previousText, captures));
 		}
@@ -558,8 +604,11 @@ export class DeliveryService {
 			const revokedPosts: string[] = [];
 			const suppressedPosts: string[] = [];
 			this.#store.transaction((tx) => {
-				for (const rewrite of rewrites)
-					this.#store.outbox.updateRevalidatedPayload(tx, rewrite.row.deliveryId, rewrite.payloadJson);
+				for (const rewrite of rewrites) {
+					const updated = this.#store.outbox.updateRevalidatedPayload(tx, rewrite.row.deliveryId, rewrite.payloadJson);
+					if (updated && rewrite.preservePostProjection)
+						this.#store.outbox.markPostProjectionPreserved(rewrite.row.deliveryId);
+				}
 				for (const projection of postProjections) {
 					if (this.#store.reconcilePostProjection(tx, projection)) revokedPosts.push(projection.deliveryId);
 				}
@@ -593,10 +642,18 @@ export class DeliveryService {
 				continue;
 			}
 			if (typeof payload.text !== "string") continue;
+			if (this.#store.outbox.postProjectionPreserved(row.deliveryId)) continue;
 			const revalidated = revalidateLegacyPayload(payload);
 			let projectedPayload: ChatMessagePayload;
 			let previousText: string | undefined;
 			if (revalidated === payload) {
+				// An already-sanitized payload still has handoff provenance when the
+				// adapter may have received the pre-sanitization projection.
+				if (
+					this.#store.outbox.handedOff(row.deliveryId) ||
+					(row.state !== "confirmed" && !this.#store.outbox.neverHandedOff(row.deliveryId))
+				)
+					continue;
 				projectedPayload = payload;
 				previousText = undefined;
 			} else if (row.state === "expired" && this.#store.outbox.neverHandedOff(row.deliveryId)) {

@@ -30,6 +30,11 @@ const LEGACY_TERMINAL_DELIVERY_ID = /^gw-t-[0-9a-f]{32}$/;
 export function failureNoticeDeliveryKey(deliveryId: string): string {
 	return `${FAILURE_NOTICE_DELIVERY_PREFIX}${deliveryId}`;
 }
+const POST_PROJECTION_PRESERVED_PREFIX = "post-projection-preserved:";
+
+function postProjectionPreservedKey(deliveryId: string): string {
+	return `${POST_PROJECTION_PRESERVED_PREFIX}${deliveryId}`;
+}
 const UNLINKED_REQUESTER_ANSWER =
 	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
 const LINKED_REQUESTER_ANSWER =
@@ -301,6 +306,14 @@ export class OutboxGroup {
 		return "transitioned";
 	}
 
+	/** True when durable state records that this delivery crossed an adapter handoff. */
+	handedOff(deliveryId: string): boolean {
+		const row = this.#db.prepare("SELECT handed_off FROM deliveries WHERE delivery_id = ?").get(deliveryId) as {
+			handed_off: number;
+		} | null;
+		return row?.handed_off === 1;
+	}
+
 	/** True only when durable state proves no adapter could have received this delivery. */
 	neverHandedOff(deliveryId: string): boolean {
 		const row = this.#db
@@ -335,6 +348,19 @@ export class OutboxGroup {
 		// does not revert the revalidated payload.
 		if (changed) this.#journal.record(tx, "delivery", deliveryId, "delivery_requeued");
 		return changed;
+	}
+
+	/**
+	 * Durable provenance for a handed-off cross-post whose payload was revalidated
+	 * while its original context and capture projections were deliberately kept.
+	 * Startup projection repair must not erase that uncertain delivery record.
+	 */
+	markPostProjectionPreserved(deliveryId: string): void {
+		this.#core.metaSet(postProjectionPreservedKey(deliveryId), "1");
+	}
+
+	postProjectionPreserved(deliveryId: string): boolean {
+		return this.#core.metaGet(postProjectionPreservedKey(deliveryId)) !== undefined;
 	}
 
 	#releaseFacts(tx: WriteTx, deliveryId: string): void {
@@ -736,7 +762,10 @@ export class OutboxGroup {
 						row.updated_at,
 						row.last_error,
 					);
-			else this.#core.metaDelete(failureNoticeDeliveryKey(deliveryId));
+			else {
+				this.#core.metaDelete(failureNoticeDeliveryKey(deliveryId));
+				this.#core.metaDelete(postProjectionPreservedKey(deliveryId));
+			}
 		}
 		return stale.length;
 	}
@@ -787,6 +816,7 @@ export class OutboxGroup {
 			removeFacts.run(tx, row.delivery_id);
 			remove.run(tx, row.delivery_id);
 			this.#core.metaDelete(failureNoticeDeliveryKey(row.delivery_id));
+			this.#core.metaDelete(postProjectionPreservedKey(row.delivery_id));
 			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_deleted");
 		}
 		return rows.length;

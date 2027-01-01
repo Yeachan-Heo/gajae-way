@@ -223,6 +223,19 @@ test("a repeated MEDIA path across silent parts is delivered once", async () => 
 	expect(delivered).toEqual([`MEDIA:${attachment}`]);
 });
 
+test("preserved silent MEDIA paths are partitioned to the adapter per-message limit", async () => {
+	const paths = Array.from({ length: 11 }, (_, index) => `/absolute/report-${index}.txt`);
+	const reply = `[SILENT] batch\n${paths.map((path) => `MEDIA:${path}`).join("\n")}`;
+	const { frames } = await openChannelGateway(reply);
+	const delivered = frames
+		.filter((frame) => frame.type === "event" && frame.event === "chat.message")
+		.map((frame) => frame.payload.text as string);
+	expect(delivered).toHaveLength(2);
+	expect(delivered[0]!.split("\n").filter((line) => line.startsWith("MEDIA:"))).toHaveLength(10);
+	expect(delivered[1]!.split("\n").filter((line) => line.startsWith("MEDIA:"))).toHaveLength(1);
+	expect(delivered.join("\n")).not.toContain("[SILENT]");
+});
+
 test("a [SHUTUP] reply preserves a native MEDIA attachment", async () => {
 	const attachment = "/absolute/report.txt";
 	const { frames } = await openChannelGateway(`[SHUTUP]\nMEDIA:${attachment}`);
@@ -1168,7 +1181,7 @@ test("batched closure does not let suppression during commit overwrite quarantin
 	}
 });
 
-test("ambiguous legacy silent-suppression revokes every matching unlinked capture", async () => {
+test("ambiguous legacy silent-suppression preserves every matching unlinked capture", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-ambiguous-legacy-"));
 	const database = await Store.open(join(directory, "gateway.db"));
 	try {
@@ -1190,10 +1203,49 @@ test("ambiguous legacy silent-suppression revokes every matching unlinked captur
 				text,
 			});
 		});
-		expect(linked.sort()).toEqual(["legacy-ambiguous-a", "legacy-ambiguous-b"]);
-		for (const id of linked) {
-			expect(database.memory.get(id)?.state).toBe("quarantined");
-			expect(database.memory.get(id)?.quarantine_reason).toContain("delivery_suppressed:gw-po-ambiguous-legacy");
+		expect(linked).toEqual([]);
+		for (const id of ["legacy-ambiguous-a", "legacy-ambiguous-b"]) {
+			const row = database.memory.get(id);
+			expect(row?.state).toBe("queued");
+			expect(row?.quarantine_reason).toBeNull();
+			expect(JSON.parse(row?.payload_json ?? "{}")).not.toHaveProperty("deliveryId");
+		}
+	} finally {
+		database.close();
+	}
+});
+
+test("ambiguous legacy capture reconciliation preserves every unlinked candidate", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-ambiguous-reconcile-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "ambiguous-reconcile-target" } as const;
+		const text = "[SILENT] ambiguousreconcileprivatepostmarker prose";
+		const payloadJson = JSON.stringify({
+			kind: "daily_capture",
+			originRefJson: JSON.stringify(origin),
+			userText: "(posted here from elsewhere)",
+			replyText: text,
+		});
+		database.transaction((tx) => {
+			for (const id of ["legacy-reconcile-a", "legacy-reconcile-b"])
+				database.memory.createIntent(tx, { id, kind: "daily_capture", payloadJson });
+		});
+		const input = {
+			deliveryId: "gw-po-ambiguous-reconcile",
+			primaryIntentId: "missing-primary",
+			originKey: "discord/channel/ambiguous-reconcile-target",
+			captures: database.memory.postCaptures(),
+			isStale: () => true,
+			matchesPost: () => true,
+		};
+		expect(database.memory.deliveryCapturesNeedReconciliation(input)).toBe(false);
+		expect(database.transaction((tx) => database.memory.reconcileDeliveryCaptures(tx, input))).toBe(false);
+		for (const id of ["legacy-reconcile-a", "legacy-reconcile-b"]) {
+			const row = database.memory.get(id);
+			expect(row?.state).toBe("queued");
+			expect(row?.quarantine_reason).toBeNull();
+			expect(JSON.parse(row?.payload_json ?? "{}")).not.toHaveProperty("deliveryId");
 		}
 	} finally {
 		database.close();
@@ -1418,6 +1470,189 @@ test("replay preserves projections for a handed-off legacy mixed silent post", a
 		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)?.body).toBe(text);
 		expect(database.memory.get(intentId)?.state).toBe("queued");
 		expect(revoked).toEqual([]);
+	} finally {
+		database.close();
+	}
+});
+
+test("legacy Discord replay caps combined visible and preserved silent MEDIA lines", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-legacy-mixed-media-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "legacy-mixed-media" } as const;
+		const visiblePaths = Array.from({ length: 6 }, (_, index) => `/absolute/visible-${index}.txt`);
+		const silentPaths = Array.from({ length: 10 }, (_, index) => `/absolute/silent-${index}.txt`);
+		const rawText = [
+			`visible answer\n${visiblePaths.map((path) => `MEDIA:${path}`).join("\n")}`,
+			`[SILENT] legacy note\n${silentPaths.map((path) => `MEDIA:${path}`).join("\n")}`,
+		].join("\n[BREAK]\n");
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId: "legacy-mixed-media-delivery",
+				turnId: "legacy-mixed-media-turn",
+				originKey: "discord/channel/legacy-mixed-media",
+				payloadJson: JSON.stringify({
+					deliveryId: "legacy-mixed-media-delivery",
+					turnId: "legacy-mixed-media-turn",
+					origin,
+					role: "assistant",
+					text: rawText,
+					final: false,
+				}),
+			});
+		});
+		const delivery = new DeliveryService(database);
+		const swept = delivery.sweep(Date.now(), true, true);
+		expect(swept.payloads).toHaveLength(1);
+		const delivered = swept.payloads[0]!.text;
+		expect(delivered.split("\n").filter((line) => line.startsWith("MEDIA:"))).toHaveLength(10);
+		expect(delivered).toContain("(file not sent: silent-4.txt - at most 10 files per message)");
+		expect(delivered).toContain("(file not sent: silent-9.txt - at most 10 files per message)");
+	} finally {
+		database.close();
+	}
+});
+
+test("restart repair preserves projections of an already-sanitized handed-off post", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-already-sanitized-handed-off-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "already-sanitized-handed-off" } as const;
+		const originKey = "discord/channel/already-sanitized-handed-off";
+		const deliveryId = "gw-po-already-sanitized-handed-off";
+		const rawText = "[SILENT] alreadysanitizedprivatepostmarker note\nMEDIA:/tmp/report.txt";
+		const sanitized = "MEDIA:/tmp/report.txt";
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "already-sanitized-handed-off-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "already-sanitized-handed-off-turn",
+					origin,
+					role: "assistant",
+					text: sanitized,
+					final: false,
+				}),
+			});
+			database.outbox.markInflight(tx, deliveryId);
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here)",
+				body: rawText,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: rawText,
+				}),
+			});
+		});
+		const revoked: string[][] = [];
+		const delivery = new DeliveryService(database, undefined, (ids) => revoked.push([...ids]));
+		delivery.repairSettledPostProjections();
+		expect(revoked).toEqual([]);
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)?.body).toBe(rawText);
+		expect(database.memory.get(intentId)?.state).toBe("queued");
+	} finally {
+		database.close();
+	}
+});
+
+test("legacy Discord replay caps preserved silent MEDIA paths at the adapter limit", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-legacy-many-media-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "legacy-many-media" } as const;
+		const paths = Array.from({ length: 11 }, (_, index) => `/absolute/report-${index}.txt`);
+		const rawText = `[SILENT] legacy batch\n${paths.map((path) => `MEDIA:${path}`).join("\n")}`;
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId: "legacy-many-media-delivery",
+				turnId: "legacy-many-media-turn",
+				originKey: "discord/channel/legacy-many-media",
+				payloadJson: JSON.stringify({
+					deliveryId: "legacy-many-media-delivery",
+					turnId: "legacy-many-media-turn",
+					origin,
+					role: "assistant",
+					text: rawText,
+					final: false,
+				}),
+			});
+		});
+		const delivery = new DeliveryService(database);
+		const swept = delivery.sweep(Date.now(), true, true);
+		expect(swept.payloads).toHaveLength(1);
+		const delivered = swept.payloads[0]!.text;
+		expect(delivered.split("\n").filter((line) => line.startsWith("MEDIA:"))).toHaveLength(10);
+		expect(delivered).toContain("(file not sent: report-10.txt - at most 10 files per message)");
+	} finally {
+		database.close();
+	}
+});
+
+test("restart repair preserves projections of a handed-off post sanitized by an earlier replay", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-silence-mixed-restart-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	try {
+		const origin = { platform: "discord", kind: "channel", conversationId: "mixed-restart-target" } as const;
+		const originKey = "discord/channel/mixed-restart-target";
+		const deliveryId = "gw-po-mixed-restart";
+		const text = "[SILENT] mixedrestartprivatepostmarker note\nMEDIA:/tmp/report.txt";
+		const sanitized = "MEDIA:/tmp/report.txt";
+		const intentId = deterministicPostMemoryIntentId(deliveryId);
+		database.transaction((tx) => {
+			database.outbox.create(tx, {
+				deliveryId,
+				turnId: "mixed-restart-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					deliveryId,
+					turnId: "mixed-restart-turn",
+					origin,
+					role: "assistant",
+					text,
+					final: false,
+				}),
+			});
+			database.outbox.markInflight(tx, deliveryId);
+			database.inbox.contextRecord(tx, {
+				messageId: `post/${deliveryId}`,
+				originKey,
+				authorName: "you (posted here)",
+				body: text,
+			});
+			database.memory.createIntent(tx, {
+				id: intentId,
+				kind: "daily_capture",
+				payloadJson: JSON.stringify({
+					kind: "daily_capture",
+					originRefJson: JSON.stringify(origin),
+					userText: "(posted here from elsewhere)",
+					replyText: text,
+				}),
+			});
+		});
+		const firstRevoked: string[][] = [];
+		const first = new DeliveryService(database, undefined, (ids) => firstRevoked.push([...ids]));
+		expect(first.sweep(Date.now(), true, true).payloads.map((payload) => payload.text)).toEqual([sanitized]);
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)?.body).toBe(text);
+		expect(database.memory.get(intentId)?.state).toBe("queued");
+		expect(firstRevoked).toEqual([]);
+		const restartRevoked: string[][] = [];
+		const restarted = new DeliveryService(database, undefined, (ids) => restartRevoked.push([...ids]));
+		expect(restarted.sweep(Date.now(), true, true).payloads.map((payload) => payload.text)).toEqual([sanitized]);
+		expect(database.inbox.contextRowByMessage(originKey, `post/${deliveryId}`)?.body).toBe(text);
+		expect(database.memory.get(intentId)?.state).toBe("queued");
+		expect(restartRevoked).toEqual([]);
 	} finally {
 		database.close();
 	}

@@ -102,7 +102,10 @@ test("a missing draft verdict reads as a response, never as narration", () => {
 	expect(draftScore([0.1, 0.2])).toBeCloseTo(0.15);
 });
 
-async function openChannel(reply: string): Promise<{ send(text: string, engagement: object): Promise<any[]> }> {
+async function openChannel(
+	reply: string,
+	platform: "discord" | "slack" = "discord",
+): Promise<{ send(text: string, engagement: object): Promise<any[]> }> {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-speech-gate-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -112,7 +115,9 @@ async function openChannel(reply: string): Promise<{ send(text: string, engageme
 		socketPath: join(directory, "gateway.sock"),
 		dbPath: join(directory, "gateway.db"),
 		logVerbosity: "info",
-		channels: { "chan-1": { engagement: "open" } },
+		channels: {
+			[platform === "discord" ? "chan-1" : `${platform}:chan-1`]: { engagement: "open" },
+		},
 		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "d-owner", peerId: OWNER } },
 	};
 	const database = await Store.open(config.dbPath);
@@ -148,7 +153,7 @@ async function openChannel(reply: string): Promise<{ send(text: string, engageme
 					id,
 					verb: "chat.send",
 					params: {
-						origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
+						origin: { platform, kind: "channel", conversationId: "chan-1" },
 						text,
 						messageId: `m${sequence}`,
 						engagement: { group: true, mentioned: false, ...engagement },
@@ -169,6 +174,54 @@ test("abstention narration on ambient traffic never reaches the channel, and the
 	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
 	expect(messages(frames)).toEqual([]);
 	expect(logs.some((line) => line.includes("speech-gate drop") && line.includes(NARRATION))).toBe(true);
+});
+
+test("a gated ambient turn drops MEDIA from a suppressed part after spoken parts are rejected", async () => {
+	const room = await openChannel(`${NARRATION}\n[BREAK]\n[SILENT] internal note\nMEDIA:/tmp/report.txt`);
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([]);
+});
+
+test("a gated ambient turn does not deliver a media-only suppressed part", async () => {
+	const room = await openChannel("[SILENT] internal note\nMEDIA:/tmp/report.txt");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([]);
+});
+
+test("a gated ambient turn does not deliver a bare media-only part", async () => {
+	const room = await openChannel("MEDIA:/tmp/report.txt");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([]);
+});
+
+test("a gated ambient turn drops ledger files from a rejected spoken part", async () => {
+	const room = await openChannel(`${NARRATION}\nMEDIA:/tmp/report.txt`, "slack");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([]);
+});
+
+test("a gated ambient turn drops ledger files from a suppressed part", async () => {
+	const room = await openChannel("[SILENT] internal note\nMEDIA:/tmp/report.txt", "slack");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([]);
+});
+
+test("a gated ambient turn keeps authorized prose but drops silent-part MEDIA", async () => {
+	const room = await openChannel(`${ANSWER}\n[BREAK]\n[SILENT] internal note\nMEDIA:/tmp/report.txt`);
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([ANSWER]);
+});
+
+test("a gated ambient turn keeps authorized prose but drops a bare MEDIA part", async () => {
+	const room = await openChannel(`${ANSWER}\n[BREAK]\nMEDIA:/tmp/report.txt`);
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([ANSWER]);
+});
+
+test("a gated ambient turn keeps authorized prose but drops a suppressed ledger file", async () => {
+	const room = await openChannel(`${ANSWER}\n[BREAK]\n[SILENT] internal note\nMEDIA:/tmp/report.txt`, "slack");
+	const frames = await room.send("GJC 모델 설정 어디서 바꿈?", { authorId: "human-1" });
+	expect(messages(frames)).toEqual([ANSWER]);
 });
 
 test("a real reply on ambient traffic is judged and delivered", async () => {

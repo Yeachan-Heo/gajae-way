@@ -37,6 +37,8 @@ export interface FileReply {
 export const OUTBOUND_FILE_MAX_BYTES = 50 * 1024 * 1024;
 /** At most this many files per turn; extra directives are refused with a notice. */
 export const OUTBOUND_FILES_PER_TURN_CAP = 5;
+/** At most this many MEDIA files in one native-media message (Discord's attachment cap). */
+export const OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP = 10;
 
 const MEDIA_PREFIX = "MEDIA:";
 

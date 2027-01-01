@@ -135,20 +135,20 @@ export class MemoryGroup {
 			if (captureOriginKey(payload.originRefJson) !== input.originKey) continue;
 			legacyMatches.push({ row, payload });
 		}
-		// A delivery with its own capture must not claim an identical one from another post.
-		if (linked.size === 0 && legacyMatches.length > 0) {
-			if (legacyMatches.length === 1) {
-				const match = legacyMatches[0]!;
-				this.#db
-					.prepare("UPDATE memory_intents SET payload_json = ?, updated_at = ? WHERE id = ?")
-					.run(
-						tx,
-						JSON.stringify({ ...match.payload.raw, deliveryId: input.deliveryId }),
-						new Date().toISOString(),
-						match.row.id,
-					);
-			}
-			for (const match of legacyMatches) linked.add(match.row.id);
+		// Only a uniquely attributable legacy capture can be linked. Multiple
+		// matching unlinked captures may belong to distinct source posts with
+		// identical text, so leave every ambiguous candidate untouched.
+		if (linked.size === 0 && legacyMatches.length === 1) {
+			const match = legacyMatches[0]!;
+			this.#db
+				.prepare("UPDATE memory_intents SET payload_json = ?, updated_at = ? WHERE id = ?")
+				.run(
+					tx,
+					JSON.stringify({ ...match.payload.raw, deliveryId: input.deliveryId }),
+					new Date().toISOString(),
+					match.row.id,
+				);
+			linked.add(match.row.id);
 		}
 		return [...linked];
 	}
@@ -213,7 +213,11 @@ export class MemoryGroup {
 			if (payload.replyText === undefined || !input.matchesPost(payload.replyText)) continue;
 			legacyMatches.push(row);
 		}
-		if (linked.size === 0) return { rows: legacyMatches, legacy: true };
+		if (linked.size === 0) {
+			// Ambiguous legacy candidates are preserved: destination, author prefix,
+			// and reply text do not establish which source post produced this capture.
+			return legacyMatches.length === 1 ? { rows: legacyMatches, legacy: true } : { rows: [], legacy: true };
+		}
 		return {
 			rows: [...linked.values()].filter((row) => {
 				const replyText = parseCapturePayload(row.payload_json)?.replyText;

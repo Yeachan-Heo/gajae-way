@@ -227,6 +227,7 @@ export {
 	fileFallbackText,
 	OUTBOUND_FILE_MAX_BYTES,
 	OUTBOUND_FILES_PER_TURN_CAP,
+	OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP,
 	parseFileReply,
 	platformSupportsFiles,
 } from "./files";
