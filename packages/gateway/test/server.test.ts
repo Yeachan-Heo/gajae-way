@@ -6940,6 +6940,56 @@ test("socket work.quarantine.lift rejects hosted session principals and accepts 
 		});
 		expect(f.database.bindings.isQuarantined("work", identity.jobId)).toBe(false);
 		hosted.close();
+
+		// Adapter connections are rejected even with a valid operator token, while a local
+		// operator connection can pass acceptUnprovenExit for a disowned session.
+		const disownedName = "lift-socket-disowned";
+		const disownedId = laneJobIdentity(disownedName);
+		const disownedOp = `op-${crypto.randomUUID()}`;
+		const disownedClosed = closeAttempt({
+			record: appendAttempt(
+				createLaneJobRecord({ jobId: disownedId.jobId, branch: "work/lift-socket-disowned", worktreePath: directory }),
+				{ opRef: disownedOp, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+			),
+			opRef: disownedOp,
+			endState: "terminal_uncertain",
+			endedAt: new Date().toISOString(),
+		});
+		const disownedRecord = { ...disownedClosed, state: "awaiting_operator" as const };
+		f.database.transaction((tx) => {
+			f.database.work.putLaneJob(tx, {
+				...disownedRecord,
+				laneKey: disownedId.laneKey,
+				json: JSON.stringify(disownedRecord),
+			});
+			f.database.bindings.quarantineInvalidWork(tx, disownedId.jobId);
+		});
+		f.port.liveness = async () => ({ live: undefined, disowned: true });
+		const disownedParams = {
+			name: disownedName,
+			reason: "historical disowned lane settled",
+			evidence: "https://example.test/review/socket-lift-disowned",
+			key: "lift-socket-disowned-1",
+			acceptUnprovenExit: true,
+			operatorToken,
+		};
+		const adapter = await connect(f.config.socketPath);
+		adapter.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], adapter: "discord" } });
+		await waitFor(adapter.frames, 1);
+		const adapterLift = await request(adapter, disownedParams);
+		expect(adapterLift.error.code).toBe("unauthorized");
+		expect(f.database.bindings.isQuarantined("work", disownedId.jobId)).toBe(true);
+		adapter.close();
+
+		const disownedAccepted = await request(f.client, disownedParams);
+		expect(disownedAccepted.error).toBeUndefined();
+		expect(disownedAccepted.result).toMatchObject({
+			jobId: disownedId.jobId,
+			eligible: true,
+			dryRun: false,
+			lift: { actor: "local-operator", executionEndUnproven: true },
+		});
+		expect(f.database.bindings.isQuarantined("work", disownedId.jobId)).toBe(false);
 	} finally {
 		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
 		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
