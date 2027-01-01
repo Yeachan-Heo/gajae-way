@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CompletionCheckInput, commandCompletionCheck, descendantsOf } from "../src/orchestrator/completion-check";
@@ -36,6 +36,14 @@ function lane(worktree: string, signal?: AbortSignal): CompletionCheckInput {
 		opRef: "work-a-1",
 		...(signal ? { signal } : {}),
 	};
+}
+
+/** A sleep in its own session; macOS has no setsid binary, so detach through perl. */
+function detachedSleep(): string | undefined {
+	const setsid = Bun.which("setsid");
+	if (setsid) return `${setsid} sleep 30`;
+	if (Bun.which("perl")) return `perl -MPOSIX -e 'POSIX::setsid(); exec "sleep", "30"'`;
+	return undefined;
 }
 
 test("completion check maps exit 0 to passed", async () => {
@@ -154,11 +162,11 @@ test("completion check inherits only its allowlisted environment, never gateway 
 });
 
 test("completion check kills a descendant that left the command's process group", async () => {
-	const setsid = Bun.which("setsid");
-	if (!setsid) return; // macOS has no setsid; the Linux CI matrix covers this case.
+	const detached = detachedSleep();
+	if (!detached) return;
 	const directory = await scratch();
 	const pidFile = join(directory, "escaped.pid");
-	const body = `${setsid} sleep 30 &\n${recordPid("$!", pidFile)}\nwait`;
+	const body = `${detached} &\n${recordPid("$!", pidFile)}\nwait`;
 	const pending = commandCompletionCheck([await script(directory, body)], 3_000).check(lane(directory));
 	const escaped = await hookPid(pidFile);
 	expect(await pending).toEqual({ kind: "unavailable", cause: "timeout" });
@@ -166,14 +174,14 @@ test("completion check kills a descendant that left the command's process group"
 });
 
 test("completion check kills a detached descendant even when the process listing times out", async () => {
-	const setsid = Bun.which("setsid");
-	if (!setsid) return; // macOS has no setsid; the Linux CI matrix covers this case.
+	const detached = detachedSleep();
+	if (!detached) return;
 	const directory = await scratch();
 	const listingDirectory = await scratch();
 	const hungPidFile = join(listingDirectory, "hung-ps.pid");
 	const hungPs = await script(listingDirectory, `${recordPid("$$", hungPidFile)}\nsleep 30`);
 	const pidFile = join(directory, "escaped.pid");
-	const body = `${setsid} sleep 30 &\n${recordPid("$!", pidFile)}\nwait`;
+	const body = `${detached} &\n${recordPid("$!", pidFile)}\nwait`;
 	const pending = commandCompletionCheck([await script(directory, body)], 3_000, {
 		processListing: { argv: [hungPs], timeoutMs: 150 },
 	}).check(lane(directory));
@@ -193,6 +201,37 @@ test("completion check kills a running command when its signal aborts", async ()
 	abort.abort();
 	expect(await pending).toEqual({ kind: "unavailable", cause: "aborted" });
 	expect(await untilGone(pid)).toBe(true);
+});
+
+test("procfs fallback bounds a thread read at its deadline and keeps partial descendants", async () => {
+	if (process.platform !== "linux") return;
+	const directory = await scratch();
+	const procRoot = join(directory, "proc");
+	const taskRoot = join(procRoot, "100", "task");
+	await mkdir(join(taskRoot, "1"), { recursive: true });
+	await writeFile(join(taskRoot, "1", "children"), "101\n");
+	await mkdir(join(taskRoot, "2"), { recursive: true });
+	const blocked = join(taskRoot, "2", "children");
+	expect(Bun.spawnSync(["mkfifo", blocked]).exitCode).toBe(0);
+	cleanups.push(async () => {
+		// Pair with any abandoned FIFO read so its threadpool open can finish.
+		const writer = Bun.spawn(["sh", "-c", 'exec 3>"$1"', "sh", blocked], {
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		await Promise.race([writer.exited, new Promise((resolve) => setTimeout(resolve, 500))]);
+		writer.kill();
+	});
+	const failedPs = await script(directory, "exit 1");
+	const startedAt = Date.now();
+	const found = await descendantsOf(100, {
+		argv: [failedPs],
+		timeoutMs: 1_000,
+		procRoot,
+		procTimeoutMs: 100,
+	});
+	expect(found).toEqual([101]);
+	expect(Date.now() - startedAt).toBeLessThan(1_000);
 });
 
 test("descendantsOf runs asynchronously without blocking timers and bounds a hung listing (#1047)", async () => {

@@ -1,4 +1,5 @@
 import { readdir, readFile } from "node:fs/promises";
+import { listDarwinChildPids } from "@gajae-gateway/home";
 import { killGroup } from "./git-command";
 
 /** Bytes of a completion-check command's stdout kept as its unmet-conditions output. */
@@ -48,6 +49,10 @@ export interface CompletionCheckClient {
 export interface DescendantListOptions {
 	readonly argv?: readonly string[];
 	readonly timeoutMs?: number;
+	/** Root of Linux procfs used by the fallback; production uses `/proc`. */
+	readonly procRoot?: string;
+	/** Bound on the fallback walk when the async listing is incomplete. */
+	readonly procTimeoutMs?: number;
 }
 
 export interface CompletionCheckOptions {
@@ -176,11 +181,10 @@ function checkEnvironment(input: CompletionCheckInput): Record<string, string> {
  * escapes; closing that needs the containment scope in the PR discussion.
  */
 async function terminate(child: { readonly pid: number }, listing: DescendantListOptions = {}): Promise<void> {
-	const snapshot = await snapshotDescendants(child.pid, listing);
-	// A timed-out listing is not an empty tree: fall back to a bounded procfs walk
-	// so a detached descendant outside the command's process group is still killed.
-	// Without procfs (macOS) only the process group can still be killed.
-	const descendants = snapshot.complete ? snapshot.pids : await procDescendants(child.pid);
+	const descendants = await allDescendants(child.pid, listing);
+	// An undetermined tree is not an empty tree: refuse to report containment
+	// instead of letting settlement proceed while an escaped child may still run.
+	if (descendants === undefined) throw new Error("completion-check descendant enumeration failed");
 	killGroup(child.pid);
 	for (const pid of descendants) {
 		try {
@@ -189,6 +193,22 @@ async function terminate(child: { readonly pid: number }, listing: DescendantLis
 			/* Already gone. */
 		}
 	}
+}
+
+/**
+ * Complete descendant list, or undefined when neither the process listing nor
+ * a platform fallback can determine it.
+ */
+async function allDescendants(
+	root: number,
+	options: DescendantListOptions = {},
+): Promise<readonly number[] | undefined> {
+	const snapshot = await snapshotDescendants(root, options);
+	if (snapshot.complete) return snapshot.pids;
+	const deadline = Date.now() + (options.procTimeoutMs ?? PROC_LIST_TIMEOUT_MS);
+	if (process.platform === "linux") return procDescendants(root, deadline, options.procRoot ?? "/proc");
+	if (process.platform === "darwin") return darwinDescendants(root, deadline);
+	return undefined;
 }
 
 interface DescendantSnapshot {
@@ -263,14 +283,12 @@ async function snapshotDescendants(root: number, options: DescendantListOptions 
  * process's direct children avoids scanning the whole uncontended process
  * table. At the deadline the descendants found so far are returned.
  */
-async function procDescendants(root: number): Promise<number[]> {
-	if (process.platform !== "linux") return [];
-	const deadline = Date.now() + PROC_LIST_TIMEOUT_MS;
+async function procDescendants(root: number, deadline: number, procRoot: string): Promise<number[]> {
 	const seen = new Set<number>([root]);
 	const queue = [root];
 	const found: number[] = [];
 	for (let next = queue.shift(); next !== undefined && Date.now() < deadline; next = queue.shift()) {
-		for (const pid of await procChildrenOf(next)) {
+		for (const pid of await procChildrenOf(next, deadline, procRoot)) {
 			if (seen.has(pid)) continue;
 			seen.add(pid);
 			found.push(pid);
@@ -280,31 +298,75 @@ async function procDescendants(root: number): Promise<number[]> {
 	return found;
 }
 
-async function procChildrenOf(pid: number): Promise<readonly number[]> {
-	let tids: string[];
+/** Runs one filesystem read, abandoning it at `deadline` so one slow read cannot exceed the walk. */
+async function readBeforeDeadline<T>(operation: Promise<T>, deadline: number): Promise<DeadlineRead<T>> {
+	const remaining = deadline - Date.now();
+	if (remaining <= 0) return { kind: "timeout" };
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<DeadlineRead<T>>((resolve) => {
+		timer = setTimeout(() => resolve({ kind: "timeout" }), remaining);
+	});
 	try {
-		tids = await readdir(`/proc/${pid}/task`);
-	} catch {
-		return [];
+		return await Promise.race([
+			operation.then(
+				(value): DeadlineRead<T> => ({ kind: "value", value }),
+				(): DeadlineRead<T> => ({ kind: "failed" }),
+			),
+			expired,
+		]);
+	} finally {
+		clearTimeout(timer);
 	}
+}
+
+type DeadlineRead<T> =
+	| { readonly kind: "value"; readonly value: T }
+	| { readonly kind: "failed" }
+	| { readonly kind: "timeout" };
+
+async function procChildrenOf(pid: number, deadline: number, procRoot: string): Promise<readonly number[]> {
+	const tasks = await readBeforeDeadline(readdir(`${procRoot}/${pid}/task`), deadline);
+	if (tasks.kind !== "value") return [];
 	const children = new Set<number>();
-	for (const tid of tids) {
-		try {
-			const content = await readFile(`/proc/${pid}/task/${tid}/children`, "utf8");
-			for (const token of content.trim().split(/\s+/)) {
-				if (!token) continue;
-				const child = Number(token);
-				if (Number.isSafeInteger(child) && child > 0) children.add(child);
-			}
-		} catch {
+	for (const tid of [...tasks.value].sort()) {
+		if (Date.now() >= deadline) break;
+		const read = await readBeforeDeadline(readFile(`${procRoot}/${pid}/task/${tid}/children`, "utf8"), deadline);
+		if (read.kind === "timeout") break;
+		if (read.kind === "failed") {
 			/* The task exited mid-scan; sibling threads may still list children. */
+			continue;
+		}
+		for (const token of read.value.trim().split(/\s+/)) {
+			if (!token) continue;
+			const child = Number(token);
+			if (Number.isSafeInteger(child) && child > 0) children.add(child);
 		}
 	}
 	return [...children];
 }
 
+/** Darwin fallback: libproc direct children, returning undefined when it cannot answer. */
+function darwinDescendants(root: number, deadline: number): readonly number[] | undefined {
+	const seen = new Set<number>([root]);
+	const queue = [root];
+	const found: number[] = [];
+	for (let next = queue.shift(); next !== undefined && Date.now() < deadline; next = queue.shift()) {
+		const children = listDarwinChildPids(next);
+		if (children === undefined) return undefined;
+		for (const pid of children) {
+			if (seen.has(pid)) continue;
+			seen.add(pid);
+			found.push(pid);
+			queue.push(pid);
+		}
+	}
+	return found;
+}
+
 export async function descendantsOf(root: number, options: DescendantListOptions = {}): Promise<number[]> {
-	return [...(await snapshotDescendants(root, options)).pids];
+	const descendants = await allDescendants(root, options);
+	if (descendants === undefined) throw new Error("cannot determine descendant processes");
+	return [...descendants];
 }
 
 function errorMessage(error: unknown): string {

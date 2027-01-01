@@ -18906,6 +18906,51 @@ test("issue #480: source outside any checkout still resolves when git fails", as
 	}
 });
 
+test("issue #480: an embedded git timeout resolves the executable's nearest checkout root", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-embedded-"));
+	try {
+		const checkout = join(directory, "checkout");
+		const dist = join(checkout, "dist");
+		await mkdir(dist, { recursive: true });
+		await mkdir(join(checkout, ".git"));
+		const binary = join(dist, "gajaeway-gateway");
+		await writeFile(binary, "");
+		const installedAt = join(directory, "bin", "gajaeway-gateway");
+		await mkdir(dirname(installedAt), { recursive: true });
+		await symlink(binary, installedAt);
+		const serviceDirectory = resolveServiceDirectory("/$bunfs/root", {
+			execPath: installedAt,
+			gitTopLevel: () => {
+				throw new Error("git rev-parse timed out");
+			},
+		});
+		const root = await realpath(checkout);
+		expect(serviceDirectory).toBe(root);
+		expect(() => assertOutsideServiceDirectory(serviceDirectory, root, "probe")).toThrow();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("issue #480: an embedded binary outside any checkout still resolves its own directory", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-standalone-"));
+	try {
+		const binDir = join(directory, "bin");
+		await mkdir(binDir, { recursive: true });
+		const binary = join(binDir, "gajaeway-gateway");
+		await writeFile(binary, "");
+		const serviceDirectory = resolveServiceDirectory("/$bunfs/root", {
+			execPath: binary,
+			gitTopLevel: () => {
+				throw new Error("not a git repository");
+			},
+		});
+		expect(serviceDirectory).toBe(await realpath(binDir));
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("issue #579: a compiled binary resolves the service directory from its own path, not the virtual module root", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gw-579-"));
 	try {

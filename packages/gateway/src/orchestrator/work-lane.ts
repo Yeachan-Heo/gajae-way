@@ -746,6 +746,17 @@ function sourceCheckoutRoot(moduleDir: string): string | undefined {
 
 export interface ServiceDirectoryOptions {
 	readonly gitTopLevel?: (cwd: string) => string;
+	/** The running executable; production uses `process.execPath`. */
+	readonly execPath?: string;
+}
+
+/** The directory the executable really lives in, resolving install symlinks when possible. */
+function executableDirectory(execPath: string): string {
+	try {
+		return dirname(realpathSync(execPath));
+	} catch {
+		return dirname(execPath);
+	}
 }
 
 /**
@@ -755,19 +766,19 @@ export interface ServiceDirectoryOptions {
  * never the service checkout. `existsSync` reports the virtual root as present, but it
  * has no real path (issue #579).
  *
- * In source mode, a git timeout must never leave the nested module directory as the
- * authoritative service root: it is inside the checkout and would let an ancestor cwd
- * bypass the guard (#480). Fall back to the nearest `.git` ancestor. Without one there is
- * no checkout root to protect, as when running from an extracted source archive.
+ * When git cannot answer, never let a nested directory stand in for the checkout root:
+ * both source and embedded modes fall back to the nearest `.git` ancestor of the
+ * module or executable real directory (#480). Without one there is no checkout root to
+ * protect, as when running from an extracted source archive or a standalone install.
  */
 export function resolveServiceDirectory(moduleDir: string, options: ServiceDirectoryOptions = {}): string {
 	const embedded = isEmbeddedModuleDir(moduleDir);
-	const anchor = embedded ? dirname(process.execPath) : moduleDir;
+	const anchor = embedded ? executableDirectory(options.execPath ?? process.execPath) : moduleDir;
 	const readTopLevel = options.gitTopLevel ?? readGitToplevel;
 	try {
 		return readTopLevel(anchor);
 	} catch {
-		return embedded ? anchor : (sourceCheckoutRoot(moduleDir) ?? anchor);
+		return sourceCheckoutRoot(anchor) ?? anchor;
 	}
 }
 
