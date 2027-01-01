@@ -105,12 +105,7 @@ export interface PreparedPost {
 	readonly created: boolean;
 }
 
-/**
- * Drops the silent `[BREAK]` parts of a reply under the current silence policy.
- * Native MEDIA paths of a dropped part are kept on platforms whose adapter reads
- * them from the text. Returns undefined when nothing speakable or attachable
- * remains, and the original text when nothing was dropped.
- */
+/** Counts the MEDIA lines an adapter would attach; lines inside a fenced block are text. */
 function countStandaloneMediaDirectives(text: string): number {
 	let count = 0;
 	let fence: { character: string; length: number } | undefined;
@@ -132,6 +127,12 @@ function countStandaloneMediaDirectives(text: string): number {
 	return count;
 }
 
+/**
+ * Drops the silent `[BREAK]` parts of a reply under the current silence policy.
+ * Native MEDIA paths of a dropped part are kept on platforms whose adapter reads
+ * them from the text. Returns undefined when nothing speakable or attachable
+ * remains, and the original text when nothing was dropped.
+ */
 export function visibleReplyText(text: string, platform: OriginRef["platform"] | undefined): string | undefined {
 	const parts = splitBreakParts(text)
 		.map((part) => part.trim())

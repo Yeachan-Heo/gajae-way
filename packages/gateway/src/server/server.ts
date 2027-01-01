@@ -6159,7 +6159,7 @@ async function createInboundTurnLifecycle(
 		// still flush files held during the turn.
 		const flushHeldFilesAtTurnEnd = async () => {
 			if (source !== "terminal") return;
-			if (engagement?.speechGated !== true) await deliverFiles([...heldFiles], inboundThreadRoot);
+			await deliverFiles([...heldFiles], inboundThreadRoot);
 			heldFiles.clear();
 			writeMetaList(heldFilesMetaKey, []);
 		};
@@ -6170,12 +6170,7 @@ async function createInboundTurnLifecycle(
 		const carriedHeldHandoffs = source === "terminal" ? heldHandoffs.slice() : [];
 		const handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs, ...carriedHeldHandoffs] : [];
 		let message = routed.text;
-		if (
-			source === "terminal" &&
-			engagement?.speechGated !== true &&
-			!platformSupportsFiles(origin.platform) &&
-			heldNativeMedia.size > 0
-		) {
+		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
 			const parsed = parseFileReply(message);
 			const already = new Set(parsed?.paths ?? []);
 			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
@@ -6183,8 +6178,9 @@ async function createInboundTurnLifecycle(
 			if (missing.length > 0) {
 				// Silent and SHUTUP parts are judged one by one below, where each keeps its
 				// own files and [POST:]/[REPLY:] target. Files held earlier belong here, so
-				// they get their own part. Partition so no native-media part exceeds the
-				// adapter's per-message attachment limit.
+				// they get their own part. So do files on speech-gated traffic, where the gate
+				// judges prose alone, and files that would push a message past the adapter's
+				// attachment limit.
 				const silentPart = isWhollySilentText(body) || isShutupToken(body);
 				const blocks: string[] = [];
 				for (let offset = 0; offset < missing.length; offset += OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP) {
@@ -6195,7 +6191,10 @@ async function createInboundTurnLifecycle(
 							.join("\n"),
 					);
 				}
-				const separated = silentPart || blocks.length > 1 || already.size > 0;
+				const separated =
+					silentPart ||
+					engagement?.speechGated === true ||
+					already.size + missing.length > OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP;
 				message = `${message}${separated ? "\n[BREAK]\n" : "\n"}${blocks.join("\n[BREAK]\n")}`.trim();
 			}
 		}
@@ -6298,28 +6297,26 @@ async function createInboundTurnLifecycle(
 		// separately routed or suppressed part keeps its own reply target instead
 		// of inheriting the last surviving planned part's target.
 		const fileSourcePart = new Map<string, string>();
+		const rawParts = splitBreakParts(message)
+			.map((part) => part.trim())
+			.filter((part) => part.length > 0);
 		if (fileReply) {
-			for (const rawPart of splitBreakParts(message)
-				.map((part) => part.trim())
-				.filter((part) => part.length > 0)) {
+			for (const rawPart of rawParts) {
 				for (const path of parseFileReply(rawPart)?.paths ?? [])
 					if (!fileSourcePart.has(path)) fileSourcePart.set(path, rawPart);
 			}
 		}
 		if (fileReply) message = fileReply.body;
 		const heldNativeMediaBeforeFrame = source === "held" ? new Set(heldNativeMedia) : undefined;
-		if (source === "held") {
-			// Speech-gated held frames are suppressed; their attachments must not be
-			// replayed under a later authorized terminal reply.
-			if (engagement?.speechGated !== true) {
-				for (const path of fileReply?.paths ?? []) heldFiles.add(path);
-				if (heldFiles.size > 0) writeMetaList(heldFilesMetaKey, heldFiles);
-				if (!filesSupported) {
-					for (const path of parseFileReply(message)?.paths ?? []) heldNativeMedia.add(path);
-					if (heldNativeMedia.size > 0) writeMetaList(heldMediaMetaKey, heldNativeMedia);
-				}
-			}
-		}
+		const speechGated = engagement?.speechGated === true;
+		const holdFiles = (paths: readonly string[]) => {
+			const target = filesSupported ? heldFiles : heldNativeMedia;
+			for (const path of paths) target.add(path);
+			if (target.size > 0) writeMetaList(filesSupported ? heldFilesMetaKey : heldMediaMetaKey, target);
+		};
+		// Speech-gated frames hold their files only after the gate has judged them below.
+		if (source === "held" && !speechGated)
+			holdFiles(fileReply?.paths ?? (filesSupported ? [] : (parseFileReply(message)?.paths ?? [])));
 		// Control tokens are internal protocol, never user-visible. Models routinely
 		// wrap them in a "reasoning" preamble ("...nothing to add.\n\n[SILENT]"), so a
 		// part is dropped whole when it begins or ends with a silence token (or is
@@ -6339,7 +6336,6 @@ async function createInboundTurnLifecycle(
 			readonly route: string;
 			readonly routeKey: string;
 			readonly paths: readonly string[];
-			readonly part: string;
 		}[] = [];
 		const heldLocalNativeMedia = new Set<string>();
 		const partRouteKey = (rawPart: string): string => {
@@ -6406,7 +6402,13 @@ async function createInboundTurnLifecycle(
 				for (const path of paths) heldLocalNativeMedia.add(path);
 				return;
 			}
-			silentMediaParts.push({ route, routeKey, paths, part });
+			silentMediaParts.push({ route, routeKey, paths });
+		};
+		/** False for a part that holds only files and routing tokens. */
+		const hasProse = (part: string): boolean => {
+			const postMatch = part.match(POST_TOKEN);
+			const body = stripReplyControlTokens(postMatch ? part.slice(postMatch[0].length) : part).trim();
+			return (parseFileReply(body)?.body ?? body).trim().length > 0;
 		};
 		for (const part of splitBreakParts(message)
 			.map((part) => part.trim())
@@ -6422,34 +6424,48 @@ async function createInboundTurnLifecycle(
 				preserveNativeMedia(part);
 				continue;
 			}
-			if (spokenParts.length < 5) spokenParts.push(part);
+			// A part holding only files is not speech and never costs a spoken part its place.
+			if (spokenParts.filter(hasProse).length < 5 || !hasProse(part)) spokenParts.push(part);
 		}
 		// A persona that decided not to speak often says so instead of emitting
 		// the token (#260). On gated traffic, such a part is dropped like one.
-		const speechGated = engagement?.speechGated === true;
-		const visibleSpokenText = (part: string): string => {
-			const postMatch = part.match(POST_TOKEN);
-			const withoutPost = postMatch ? part.slice(postMatch[0].length) : part;
-			const body = stripReplyControlTokens(withoutPost).trim();
-			return (parseFileReply(body)?.body ?? body).trim();
-		};
-		let parts = speechGated
-			? (await Promise.all(spokenParts.map(async (part) => ((await isNarration(part)) ? undefined : part)))).filter(
-					(part): part is string => part !== undefined,
-				)
-			: spokenParts;
-		// On gated traffic a media-only part is not speech-gate authorized, even
-		// when another part carries prose.
-		if (speechGated) parts = parts.filter((part) => visibleSpokenText(part).length > 0);
-		const authorizedPartBodies = new Set(parts);
+		let parts = spokenParts;
 		let deliverableFilePaths: readonly string[] = fileReply?.paths ?? [];
-		if (speechGated && deliverableFilePaths.length > 0) {
-			deliverableFilePaths = deliverableFilePaths.filter((path) => {
-				const rawPart = fileSourcePart.get(path);
-				if (rawPart === undefined) return false;
-				const body = (parseFileReply(rawPart)?.body ?? rawPart).trim();
-				return body.length > 0 && authorizedPartBodies.has(body);
-			});
+		let looseFilesAllowed = true;
+		if (speechGated) {
+			// The files of a silent or narration part go with its prose. A part holding
+			// only files follows the reply's other prose; with none, it is judged itself
+			// and never stands in for a part that was dropped.
+			const dropped = await Promise.all(
+				rawParts.map(async (part) => {
+					const body = parseFileReply(part)?.body ?? part;
+					if ([part, body].some((text) => isSilentOutput(text) || isShutupToken(text))) return true;
+					return hasProse(part) && (await isNarration(filesSupported ? body.trim() : part));
+				}),
+			);
+			const kept = rawParts.filter((_, index) => !dropped[index]);
+			looseFilesAllowed =
+				kept.some(hasProse) ||
+				(!dropped.includes(true) && !(await Promise.all(kept.map((part) => isNarration(part)))).includes(true));
+			const allowed = kept.filter((part) => hasProse(part) || looseFilesAllowed);
+			if (filesSupported) {
+				parts = (
+					await Promise.all(spokenParts.map(async (part) => ((await isNarration(part)) ? undefined : part)))
+				).filter((part): part is string => part !== undefined);
+			} else parts = spokenParts.filter((part) => allowed.includes(part));
+			if (fileReply) {
+				fileSourcePart.clear();
+				for (const part of allowed)
+					for (const path of parseFileReply(part)?.paths ?? [])
+						if (!fileSourcePart.has(path)) fileSourcePart.set(path, part);
+				deliverableFilePaths = [...fileSourcePart.keys()];
+			}
+			if (source === "held")
+				holdFiles(
+					filesSupported
+						? deliverableFilePaths
+						: parts.filter((part) => partRouteKey(part) === key).flatMap((part) => parseFileReply(part)?.paths ?? []),
+				);
 		}
 		const seenMediaByRoute = new Map<string, Set<string>>();
 		const noteRouteMedia = (routeKey: string, paths: readonly string[]): readonly string[] => {
@@ -6463,12 +6479,8 @@ async function createInboundTurnLifecycle(
 			return kept;
 		};
 		for (const part of parts) noteRouteMedia(partRouteKey(part), parseFileReply(part)?.paths ?? []);
-		// Attachments from suppressed parts need the same speech-gate authorization as
-		// spoken text, and a gated turn whose spoken parts were all rejected must not
-		// deliver a media-only synthetic part. Partition native-media output so one
-		// message never exceeds the adapter's attachment limit.
-		// Explicitly silent/shutup parts are never resurrected by a fresh gate call
-		// on gated traffic, so their native media is dropped with their prose.
+		// Files of a silent part are sent without its prose, in batches the adapter
+		// accepts. On speech-gated traffic they stay unsent, like the prose.
 		const permittedSilentMedia = speechGated ? [] : silentMediaParts;
 		for (const { route, routeKey, paths } of permittedSilentMedia) {
 			const kept = noteRouteMedia(routeKey, paths);
@@ -6725,7 +6737,7 @@ async function createInboundTurnLifecycle(
 			}
 		}
 		if (source === "terminal") {
-			if (!speechGated) await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
+			if (looseFilesAllowed) await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
 			heldFiles.clear();
 			writeMetaList(heldFilesMetaKey, []);
 		}
