@@ -1,9 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type CompletionCheckInput, commandCompletionCheck } from "../src/orchestrator/completion-check";
+import {
+	type CompletionCheckInput,
+	commandCompletionCheck,
+	descendantSnapshot,
+	descendantsOf,
+} from "../src/orchestrator/completion-check";
 import { hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -27,6 +32,17 @@ async function script(directory: string, body: string): Promise<string> {
 function recordPid(pid: string, file: string): string {
 	return `echo ${pid} > ${JSON.stringify(`${file}.tmp`)} && mv ${JSON.stringify(`${file}.tmp`)} ${JSON.stringify(file)}`;
 }
+/** Unblocks an abandoned FIFO reader when the scratch directory is removed. */
+function unblockFifo(path: string): void {
+	cleanups.push(async () => {
+		const writer = Bun.spawn(["sh", "-c", 'exec 3>"$1"', "sh", path], {
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		await Promise.race([writer.exited, new Promise((resolve) => setTimeout(resolve, 500))]);
+		writer.kill();
+	});
+}
 function lane(worktree: string, signal?: AbortSignal): CompletionCheckInput {
 	return {
 		name: "a",
@@ -36,6 +52,14 @@ function lane(worktree: string, signal?: AbortSignal): CompletionCheckInput {
 		opRef: "work-a-1",
 		...(signal ? { signal } : {}),
 	};
+}
+
+/** A sleep in its own session; macOS has no setsid binary, so detach through perl. */
+function detachedSleep(): string | undefined {
+	const setsid = Bun.which("setsid");
+	if (setsid) return `${setsid} sleep 30`;
+	if (Bun.which("perl")) return `perl -MPOSIX -e 'POSIX::setsid(); exec "sleep", "30"'`;
+	return undefined;
 }
 
 test("completion check maps exit 0 to passed", async () => {
@@ -154,15 +178,497 @@ test("completion check inherits only its allowlisted environment, never gateway 
 });
 
 test("completion check kills a descendant that left the command's process group", async () => {
-	const setsid = Bun.which("setsid");
-	if (!setsid) return; // macOS has no setsid; the Linux CI matrix covers this case.
+	const detached = detachedSleep();
+	if (!detached) return;
 	const directory = await scratch();
 	const pidFile = join(directory, "escaped.pid");
-	const body = `${setsid} sleep 30 &\n${recordPid("$!", pidFile)}\nwait`;
+	const body = `${detached} &\n${recordPid("$!", pidFile)}\nwait`;
 	const pending = commandCompletionCheck([await script(directory, body)], 3_000).check(lane(directory));
 	const escaped = await hookPid(pidFile);
 	expect(await pending).toEqual({ kind: "unavailable", cause: "timeout" });
 	expect(await untilGone(escaped)).toBe(true);
+});
+
+test("completion check kills a detached descendant even when the process listing times out", async () => {
+	const detached = detachedSleep();
+	if (!detached) return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const hungPidFile = join(listingDirectory, "hung-ps.pid");
+	const hungPs = await script(listingDirectory, `${recordPid("$$", hungPidFile)}\nsleep 30`);
+	const pidFile = join(directory, "escaped.pid");
+	const body = `${detached} &\n${recordPid("$!", pidFile)}\nwait`;
+	const pending = commandCompletionCheck([await script(directory, body)], 3_000, {
+		processListing: { argv: [hungPs], timeoutMs: 150 },
+	}).check(lane(directory));
+	const escaped = await hookPid(pidFile);
+	expect(await pending).toEqual({ kind: "unavailable", cause: "timeout" });
+	expect(await untilGone(escaped)).toBe(true);
+});
+
+test("completion check keeps cleanup but reports an incomplete descendant snapshot during termination", async () => {
+	if (process.platform !== "linux") return;
+	const detached = detachedSleep();
+	if (!detached) return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const procRoot = join(directory, "proc");
+	const failedPs = await script(listingDirectory, "exit 1");
+	const pidFile = join(directory, "check.pid");
+	const escapedFile = join(directory, "escaped.pid");
+	const body = `${detached} &\n${recordPid("$!", escapedFile)}\n${recordPid("$$", pidFile)}\nsleep 30`;
+	const abort = new AbortController();
+	const pending = commandCompletionCheck([await script(directory, body)], 60_000, {
+		processListing: { argv: [failedPs], timeoutMs: 1_000, procRoot, procTimeoutMs: 200 },
+	}).check(lane(directory, abort.signal));
+	const checkPid = await hookPid(pidFile);
+	const escaped = await hookPid(escapedFile);
+	cleanups.push(async () => {
+		for (const pid of [escaped, checkPid]) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				/* Already gone. */
+			}
+		}
+	});
+	// A proc tree whose only incomplete read is the unreadable sibling task
+	// entry; the detached descendant's own task tree is readable.
+	const taskRoot = join(procRoot, String(checkPid), "task");
+	await mkdir(join(taskRoot, "1"), { recursive: true });
+	await writeFile(join(taskRoot, "1", "children"), `${escaped}\n`);
+	await mkdir(join(taskRoot, "2", "children"), { recursive: true });
+	const escapedTaskRoot = join(procRoot, String(escaped), "task", "1");
+	await mkdir(escapedTaskRoot, { recursive: true });
+	await writeFile(join(escapedTaskRoot, "children"), "");
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => void errors.push(values.map(String).join(" "));
+	let outcome: Awaited<typeof pending>;
+	try {
+		abort.abort();
+		outcome = await pending;
+	} finally {
+		console.error = originalError;
+	}
+	expect(outcome).toEqual({
+		kind: "unavailable",
+		cause: "aborted",
+		detail: "descendant containment incomplete found=1",
+		containment: "incomplete",
+	});
+	expect(await untilGone(escaped)).toBe(true);
+	expect(errors.some((line) => line.includes("completion_check_descendants_incomplete"))).toBe(true);
+});
+
+test("completion check reconciles an incomplete first scan within the termination budget", async () => {
+	if (process.platform !== "linux") return;
+	const detached = detachedSleep();
+	if (!detached) return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const procRoot = join(directory, "proc");
+	const pidFile = join(directory, "check.pid");
+	const escapedFile = join(directory, "escaped.pid");
+	const countFile = join(listingDirectory, "ps-count");
+	const ps = await script(
+		listingDirectory,
+		[
+			`n=$(cat ${JSON.stringify(countFile)} 2>/dev/null || echo 0)`,
+			"n=$((n+1))",
+			`echo "$n" > ${JSON.stringify(countFile)}`,
+			'if [ "$n" -eq 1 ]; then exit 1; fi',
+			`check=$(cat ${JSON.stringify(pidFile)})`,
+			`escaped=$(cat ${JSON.stringify(escapedFile)})`,
+			'printf "%s 1\\n%s %s\\n" "$check" "$escaped" "$check"',
+		].join("\n"),
+	);
+	const body = `${detached} &\n${recordPid("$!", escapedFile)}\n${recordPid("$$", pidFile)}\nsleep 30`;
+	const abort = new AbortController();
+	const pending = commandCompletionCheck([await script(directory, body)], 60_000, {
+		processListing: { argv: [ps], timeoutMs: 1_000, procRoot, procTimeoutMs: 200 },
+	}).check(lane(directory, abort.signal));
+	const checkPid = await hookPid(pidFile);
+	const escaped = await hookPid(escapedFile);
+	cleanups.push(async () => {
+		for (const pid of [escaped, checkPid]) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				/* Already gone. */
+			}
+		}
+	});
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => void errors.push(values.map(String).join(" "));
+	let outcome: Awaited<typeof pending>;
+	try {
+		abort.abort();
+		outcome = await pending;
+	} finally {
+		console.error = originalError;
+	}
+	expect(outcome).toEqual({
+		kind: "unavailable",
+		cause: "aborted",
+		detail: "descendant containment incomplete found=1",
+		containment: "incomplete",
+	});
+	expect(await untilGone(escaped)).toBe(true);
+	expect(await Bun.file(countFile).text()).toBe("2\n");
+	expect(errors.some((line) => line.includes("completion_check_descendants_incomplete"))).toBe(true);
+});
+
+test("completion check uses the reconciliation snapshot when both scans are incomplete", async () => {
+	if (process.platform !== "linux") return;
+	const detached = detachedSleep();
+	if (!detached) return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const procRoot = join(directory, "proc");
+	const pidFile = join(directory, "check.pid");
+	const escapedFile = join(directory, "escaped.pid");
+	const countFile = join(listingDirectory, "ps-count");
+	const ps = await script(
+		listingDirectory,
+		[
+			`n=$(cat ${JSON.stringify(countFile)} 2>/dev/null || echo 0)`,
+			"n=$((n+1))",
+			`echo "$n" > ${JSON.stringify(countFile)}`,
+			'if [ "$n" -eq 1 ]; then exit 1; fi',
+			`check=$(cat ${JSON.stringify(pidFile)})`,
+			`escaped=$(cat ${JSON.stringify(escapedFile)})`,
+			`mkdir -p ${procRoot}/"$check"/task/1`,
+			`echo "$escaped" > ${procRoot}/"$check"/task/1/children`,
+			"exit 1",
+		].join("\n"),
+	);
+	const body = `${detached} &\n${recordPid("$!", escapedFile)}\n${recordPid("$$", pidFile)}\nsleep 30`;
+	const abort = new AbortController();
+	const pending = commandCompletionCheck([await script(directory, body)], 60_000, {
+		processListing: { argv: [ps], timeoutMs: 1_000, procRoot, procTimeoutMs: 200 },
+	}).check(lane(directory, abort.signal));
+	const checkPid = await hookPid(pidFile);
+	const escaped = await hookPid(escapedFile);
+	cleanups.push(async () => {
+		for (const pid of [escaped, checkPid]) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				/* Already gone. */
+			}
+		}
+	});
+	const taskRoot = join(procRoot, String(checkPid), "task");
+	await mkdir(join(taskRoot, "1"), { recursive: true });
+	await writeFile(join(taskRoot, "1", "children"), "");
+	await mkdir(join(taskRoot, "2"), { recursive: true });
+	const blocked = join(taskRoot, "2", "children");
+	expect(Bun.spawnSync(["mkfifo", blocked]).exitCode).toBe(0);
+	unblockFifo(blocked);
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => void errors.push(values.map(String).join(" "));
+	let outcome: Awaited<typeof pending>;
+	try {
+		abort.abort();
+		outcome = await pending;
+	} finally {
+		console.error = originalError;
+	}
+	expect(outcome).toEqual({
+		kind: "unavailable",
+		cause: "aborted",
+		detail: "descendant containment incomplete found=1",
+		containment: "incomplete",
+	});
+	expect(await untilGone(escaped)).toBe(true);
+	expect(await Bun.file(countFile).text()).toBe("2\n");
+	expect(errors.some((line) => line.includes("completion_check_descendants_incomplete"))).toBe(true);
+});
+
+test("completion check still kills a descendant only the first incomplete scan found", async () => {
+	if (process.platform !== "linux") return;
+	const detached = detachedSleep();
+	if (!detached) return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const procRoot = join(directory, "proc");
+	const pidFile = join(directory, "check.pid");
+	const escapedFile = join(directory, "escaped.pid");
+	const countFile = join(listingDirectory, "ps-count");
+	const ps = await script(
+		listingDirectory,
+		[
+			`n=$(cat ${JSON.stringify(countFile)} 2>/dev/null || echo 0)`,
+			"n=$((n+1))",
+			`echo "$n" > ${JSON.stringify(countFile)}`,
+			'if [ "$n" -eq 1 ]; then exit 1; fi',
+			`check=$(cat ${JSON.stringify(pidFile)})`,
+			`rm -r ${procRoot}/"$check"/task/1`,
+			"exit 1",
+		].join("\n"),
+	);
+	const body = `${detached} &\n${recordPid("$!", escapedFile)}\n${recordPid("$$", pidFile)}\nsleep 30`;
+	const abort = new AbortController();
+	const pending = commandCompletionCheck([await script(directory, body)], 60_000, {
+		processListing: { argv: [ps], timeoutMs: 1_000, procRoot, procTimeoutMs: 200 },
+	}).check(lane(directory, abort.signal));
+	const checkPid = await hookPid(pidFile);
+	const escaped = await hookPid(escapedFile);
+	cleanups.push(async () => {
+		for (const pid of [escaped, checkPid]) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				/* Already gone. */
+			}
+		}
+	});
+	const taskRoot = join(procRoot, String(checkPid), "task");
+	await mkdir(join(taskRoot, "1"), { recursive: true });
+	await writeFile(join(taskRoot, "1", "children"), `${escaped}\n`);
+	await mkdir(join(taskRoot, "2", "children"), { recursive: true });
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => void errors.push(values.map(String).join(" "));
+	let outcome: Awaited<typeof pending>;
+	try {
+		abort.abort();
+		outcome = await pending;
+	} finally {
+		console.error = originalError;
+	}
+	expect(outcome).toEqual({
+		kind: "unavailable",
+		cause: "aborted",
+		detail: "descendant containment incomplete found=1",
+		containment: "incomplete",
+	});
+	expect(await untilGone(escaped)).toBe(true);
+	expect(await Bun.file(countFile).text()).toBe("2\n");
+	expect(errors.some((line) => line.includes("completion_check_descendants_incomplete"))).toBe(true);
+});
+
+test("completion check still kills a known descendant that a complete second scan omits", async () => {
+	if (process.platform !== "linux") return;
+	const detached = detachedSleep();
+	if (!detached) return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const procRoot = join(directory, "proc");
+	const pidFile = join(directory, "check.pid");
+	const escapedFile = join(directory, "escaped.pid");
+	const countFile = join(listingDirectory, "ps-count");
+	// The second listing is complete but no longer shows the descendant under the
+	// command, as when its intermediate parent exited between the scans.
+	const ps = await script(
+		listingDirectory,
+		[
+			`n=$(cat ${JSON.stringify(countFile)} 2>/dev/null || echo 0)`,
+			"n=$((n+1))",
+			`echo "$n" > ${JSON.stringify(countFile)}`,
+			'if [ "$n" -eq 1 ]; then exit 1; fi',
+			`printf '%s 1\\n%s 1\\n' "$(cat ${JSON.stringify(pidFile)})" "$(cat ${JSON.stringify(escapedFile)})"`,
+		].join("\n"),
+	);
+	const body = `${detached} &\n${recordPid("$!", escapedFile)}\n${recordPid("$$", pidFile)}\nsleep 30`;
+	const abort = new AbortController();
+	const pending = commandCompletionCheck([await script(directory, body)], 60_000, {
+		processListing: { argv: [ps], timeoutMs: 1_000, procRoot, procTimeoutMs: 200 },
+	}).check(lane(directory, abort.signal));
+	const checkPid = await hookPid(pidFile);
+	const escaped = await hookPid(escapedFile);
+	cleanups.push(async () => {
+		for (const pid of [escaped, checkPid]) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				/* Already gone. */
+			}
+		}
+	});
+	const taskRoot = join(procRoot, String(checkPid), "task");
+	await mkdir(join(taskRoot, "1"), { recursive: true });
+	await writeFile(join(taskRoot, "1", "children"), `${escaped}\n`);
+	await mkdir(join(taskRoot, "2", "children"), { recursive: true });
+	const originalError = console.error;
+	console.error = () => {};
+	let outcome: Awaited<typeof pending>;
+	try {
+		abort.abort();
+		outcome = await pending;
+	} finally {
+		console.error = originalError;
+	}
+	expect(await Bun.file(countFile).text()).toBe("2\n");
+	expect(outcome).toMatchObject({ containment: "incomplete" });
+	expect(await untilGone(escaped)).toBe(true);
+});
+
+test("completion check bounds termination to one shared deadline when the first scan exhausts it", async () => {
+	if (process.platform !== "linux") return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const procRoot = join(directory, "proc");
+	const pidFile = join(directory, "check.pid");
+	const countFile = join(listingDirectory, "ps-count");
+	const hungPs = await script(
+		listingDirectory,
+		[
+			`n=$(cat ${JSON.stringify(countFile)} 2>/dev/null || echo 0)`,
+			"n=$((n+1))",
+			`echo "$n" > ${JSON.stringify(countFile)}`,
+			"sleep 30",
+		].join("\n"),
+	);
+	const body = `${recordPid("$$", pidFile)}\nsleep 30`;
+	const abort = new AbortController();
+	const pending = commandCompletionCheck([await script(directory, body)], 60_000, {
+		processListing: { argv: [hungPs], timeoutMs: 150, procRoot, procTimeoutMs: 150 },
+	}).check(lane(directory, abort.signal));
+	const checkPid = await hookPid(pidFile);
+	cleanups.push(async () => {
+		try {
+			process.kill(checkPid, "SIGKILL");
+		} catch {
+			/* Already gone. */
+		}
+	});
+	const taskRoot = join(procRoot, String(checkPid), "task");
+	await mkdir(join(taskRoot, "1"), { recursive: true });
+	await writeFile(join(taskRoot, "1", "children"), "");
+	await mkdir(join(taskRoot, "2"), { recursive: true });
+	const blocked = join(taskRoot, "2", "children");
+	expect(Bun.spawnSync(["mkfifo", blocked]).exitCode).toBe(0);
+	unblockFifo(blocked);
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => void errors.push(values.map(String).join(" "));
+	const startedAt = Date.now();
+	let outcome: Awaited<typeof pending>;
+	try {
+		abort.abort();
+		outcome = await pending;
+	} finally {
+		console.error = originalError;
+	}
+	expect(Date.now() - startedAt).toBeLessThan(800);
+	expect(await Bun.file(countFile).text()).toBe("1\n");
+	expect(outcome).toEqual({
+		kind: "unavailable",
+		cause: "aborted",
+		detail: "descendant containment incomplete found=0",
+		containment: "incomplete",
+	});
+	expect(errors.some((line) => line.includes("completion_check_descendants_incomplete"))).toBe(true);
+});
+
+test("completion check caps a reconciliation retry at the shared termination deadline", async () => {
+	if (process.platform !== "linux") return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const procRoot = join(directory, "proc");
+	const pidFile = join(directory, "check.pid");
+	const countFile = join(listingDirectory, "ps-count");
+	const ps = await script(
+		listingDirectory,
+		[
+			`n=$(cat ${JSON.stringify(countFile)} 2>/dev/null || echo 0)`,
+			"n=$((n+1))",
+			`echo "$n" > ${JSON.stringify(countFile)}`,
+			'if [ "$n" -eq 1 ]; then exit 1; fi',
+			"sleep 30",
+		].join("\n"),
+	);
+	const body = `${recordPid("$$", pidFile)}\nsleep 30`;
+	const abort = new AbortController();
+	const pending = commandCompletionCheck([await script(directory, body)], 60_000, {
+		processListing: { argv: [ps], timeoutMs: 150, procRoot, procTimeoutMs: 300 },
+	}).check(lane(directory, abort.signal));
+	const checkPid = await hookPid(pidFile);
+	cleanups.push(async () => {
+		try {
+			process.kill(checkPid, "SIGKILL");
+		} catch {
+			/* Already gone. */
+		}
+	});
+	const taskRoot = join(procRoot, String(checkPid), "task");
+	await mkdir(join(taskRoot, "1"), { recursive: true });
+	await writeFile(join(taskRoot, "1", "children"), "");
+	await mkdir(join(taskRoot, "2"), { recursive: true });
+	const blocked = join(taskRoot, "2", "children");
+	expect(Bun.spawnSync(["mkfifo", blocked]).exitCode).toBe(0);
+	unblockFifo(blocked);
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => void errors.push(values.map(String).join(" "));
+	const startedAt = Date.now();
+	let outcome: Awaited<typeof pending>;
+	try {
+		abort.abort();
+		outcome = await pending;
+	} finally {
+		console.error = originalError;
+	}
+	expect(Date.now() - startedAt).toBeLessThan(650);
+	expect(await Bun.file(countFile).text()).toBe("2\n");
+	expect(outcome).toEqual({
+		kind: "unavailable",
+		cause: "aborted",
+		detail: "descendant containment incomplete found=0",
+		containment: "incomplete",
+	});
+	expect(errors.some((line) => line.includes("completion_check_descendants_incomplete"))).toBe(true);
+});
+
+test("completion check reports incomplete containment when a listing omits the root during termination", async () => {
+	if (process.platform !== "linux") return;
+	const directory = await scratch();
+	const listingDirectory = await scratch();
+	const procRoot = join(directory, "proc");
+	const ps = await script(listingDirectory, "printf '200 1\\n'");
+	const pidFile = join(directory, "check.pid");
+	const body = `${recordPid("$$", pidFile)}\nsleep 30`;
+	const abort = new AbortController();
+	const pending = commandCompletionCheck([await script(directory, body)], 60_000, {
+		processListing: { argv: [ps], timeoutMs: 1_000, procRoot, procTimeoutMs: 200 },
+	}).check(lane(directory, abort.signal));
+	const checkPid = await hookPid(pidFile);
+	cleanups.push(async () => {
+		try {
+			process.kill(checkPid, "SIGKILL");
+		} catch {
+			/* Already gone. */
+		}
+	});
+	const errors: string[] = [];
+	const originalError = console.error;
+	console.error = (...values: unknown[]) => void errors.push(values.map(String).join(" "));
+	let outcome: Awaited<typeof pending>;
+	try {
+		abort.abort();
+		outcome = await pending;
+	} finally {
+		console.error = originalError;
+	}
+	expect(outcome).toEqual({
+		kind: "unavailable",
+		cause: "aborted",
+		detail: "descendant containment incomplete found=0",
+		containment: "incomplete",
+	});
+	expect(await untilGone(checkPid)).toBe(true);
+	expect(errors.some((line) => line.includes("completion_check_descendants_incomplete"))).toBe(true);
+});
+
+test("a process listing without its root is not a complete descendant snapshot", async () => {
+	const directory = await scratch();
+	const ps = await script(directory, "printf '200 1\\n'");
+	const snapshot = await descendantSnapshot(100, { argv: [ps], timeoutMs: 1_000, procTimeoutMs: 0 });
+	expect(snapshot).toEqual({ pids: [], complete: false });
 });
 
 test("completion check kills a running command when its signal aborts", async () => {
@@ -176,4 +682,62 @@ test("completion check kills a running command when its signal aborts", async ()
 	abort.abort();
 	expect(await pending).toEqual({ kind: "unavailable", cause: "aborted" });
 	expect(await untilGone(pid)).toBe(true);
+});
+
+test("procfs fallback bounds a thread read at its deadline and keeps partial descendants", async () => {
+	if (process.platform !== "linux") return;
+	const directory = await scratch();
+	const procRoot = join(directory, "proc");
+	const taskRoot = join(procRoot, "100", "task");
+	await mkdir(join(taskRoot, "1"), { recursive: true });
+	await writeFile(join(taskRoot, "1", "children"), "101\n");
+	await mkdir(join(taskRoot, "2"), { recursive: true });
+	const blocked = join(taskRoot, "2", "children");
+	expect(Bun.spawnSync(["mkfifo", blocked]).exitCode).toBe(0);
+	cleanups.push(async () => {
+		// Pair with any abandoned FIFO read so its threadpool open can finish.
+		const writer = Bun.spawn(["sh", "-c", 'exec 3>"$1"', "sh", blocked], {
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		await Promise.race([writer.exited, new Promise((resolve) => setTimeout(resolve, 500))]);
+		writer.kill();
+	});
+	const failedPs = await script(directory, "exit 1");
+	const startedAt = Date.now();
+	const snapshot = await descendantSnapshot(100, {
+		argv: [failedPs],
+		timeoutMs: 1_000,
+		procRoot,
+		procTimeoutMs: 100,
+	});
+	expect(snapshot).toEqual({ pids: [101], complete: false });
+	expect(Date.now() - startedAt).toBeLessThan(1_000);
+});
+
+test("descendantsOf runs asynchronously without blocking timers and bounds a hung listing (#1047)", async () => {
+	const directory = await scratch();
+	const slowPs = await script(directory, "sleep 0.12\nprintf '100 1\\n101 100\\n102 101\\n200 1\\n'");
+	let ticks = 0;
+	const ticker = setInterval(() => {
+		ticks++;
+	}, 15);
+	try {
+		const found = await descendantsOf(100, { argv: [slowPs], timeoutMs: 5_000 });
+		expect(found).toEqual([101, 102]);
+		expect(ticks).toBeGreaterThanOrEqual(2);
+	} finally {
+		clearInterval(ticker);
+	}
+
+	const hungPidFile = join(directory, "hung-ps.pid");
+	const hungPs = await script(directory, `${recordPid("$$", hungPidFile)}\nsleep 30`);
+	const startedAt = Date.now();
+	const timedOut = await descendantsOf(100, { argv: [hungPs], timeoutMs: 150 });
+	expect(timedOut).toEqual([]);
+	expect(Date.now() - startedAt).toBeLessThan(3_000);
+	if (existsSync(hungPidFile)) {
+		const pid = await hookPid(hungPidFile);
+		expect(await untilGone(pid)).toBe(true);
+	}
 });

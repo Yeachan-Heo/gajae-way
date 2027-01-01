@@ -11,6 +11,7 @@ import { join, relative } from "node:path";
 const ROOT = join(import.meta.dir, "..", "..", "..");
 const LEASE = "packages/home/src/lease.ts";
 const SOCKET_CONNECT = "packages/home/src/socket-connect.ts";
+const PROCESS_TREE = "packages/home/src/process-tree.ts";
 
 interface Rule {
 	readonly id: string;
@@ -26,7 +27,7 @@ const RULES: readonly Rule[] = [
 		id: "R1",
 		description: "flock/dlopen outside approved kernel syscall helpers",
 		pattern: /\bflock\b|\bdlopen\(/,
-		allowed: [LEASE, SOCKET_CONNECT],
+		allowed: [LEASE, SOCKET_CONNECT, PROCESS_TREE],
 		positive: `const lib = dlopen("libc.so.6", { flock: {} });`,
 	},
 	{

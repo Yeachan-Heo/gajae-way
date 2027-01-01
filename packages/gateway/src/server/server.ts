@@ -2822,7 +2822,7 @@ async function handleRequest(
 			return;
 		}
 		case "work.quarantine.lift": {
-			const result = await runtime.work.quarantineLift(request.params, connection.sessionPrincipal);
+			const result = await runtime.work.quarantineLift(request.params, workDisposeConnection(connection));
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}

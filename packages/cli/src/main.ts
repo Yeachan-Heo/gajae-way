@@ -1821,15 +1821,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				if (command === "quarantine") {
 					const [action, name, ...flags] = args;
 					const quarantineUsage =
-						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run] (set GAJAEWAY_PROGRESS_TOKEN as the operator)";
+						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run] [--accept-unproven-exit] (set GAJAEWAY_PROGRESS_TOKEN as the operator)";
 					if (action !== "lift" || !name || name.startsWith("--") || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name))
 						throw new Error(quarantineUsage);
 					const values: Record<string, string> = {};
 					let dryRun = false;
+					let acceptUnprovenExit = false;
 					for (let i = 0; i < flags.length; i++) {
 						const flag = flags[i];
 						if (flag === "--dry-run" && !dryRun) {
 							dryRun = true;
+							continue;
+						}
+						if (flag === "--accept-unproven-exit" && !acceptUnprovenExit) {
+							acceptUnprovenExit = true;
 							continue;
 						}
 						const value = flags[i + 1];
@@ -1857,6 +1862,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							evidence,
 							key,
 							dryRun,
+							...(acceptUnprovenExit ? { acceptUnprovenExit: true } : {}),
 							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
 						});
 						console.log(JSON.stringify(result, null, 2));

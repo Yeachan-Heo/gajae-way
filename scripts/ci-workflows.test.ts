@@ -67,6 +67,35 @@ test("local CI reads the repository Bun pin from an active workflow", () => {
 	expect(`bun@${pin}`).toBe(JSON.parse(read("package.json")).packageManager);
 });
 
+test("release publishes the versioned image before the GitHub release and keeps the graph acyclic", () => {
+	const jobs = workflow("release").jobs;
+	const needs = (name: string) => {
+		const raw = jobs[name]?.needs as string | string[] | undefined;
+		return raw === undefined ? [] : Array.isArray(raw) ? raw : [raw];
+	};
+	expect(jobs["build-image"]?.if).toContain("github.ref_type == 'tag'");
+	expect(jobs["publish-image"]?.if).toContain("github.ref_type == 'tag'");
+	expect(needs("build-image")).toContain("build-binaries");
+	expect(needs("build-image")).not.toContain("github-release");
+	expect(needs("publish-image")).toContain("build-image");
+	expect(needs("github-release")).toEqual(
+		expect.arrayContaining(["publish-npm", "build-binaries", "build-app", "publish-image"]),
+	);
+	expect(jobs["github-release"]?.if).toContain("github.ref_type == 'tag'");
+	const visiting = new Set<string>();
+	const visited = new Set<string>();
+	const visit = (name: string) => {
+		if (visited.has(name)) return;
+		if (visiting.has(name)) throw new Error(`workflow job cycle at ${name}`);
+		if (!jobs[name]) throw new Error(`missing workflow job ${name}`);
+		visiting.add(name);
+		for (const need of needs(name)) visit(need);
+		visiting.delete(name);
+		visited.add(name);
+	};
+	for (const name of Object.keys(jobs)) visit(name);
+});
+
 test("READMEs link the active CI workflows and document their branch coverage", () => {
 	for (const file of ["README.md", "README.ko.md"]) {
 		const readme = read(file);

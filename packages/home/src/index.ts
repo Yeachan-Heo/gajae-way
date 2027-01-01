@@ -16,6 +16,7 @@ export {
 	readLeaseOwner,
 	tryLockFile,
 } from "./lease";
+export { listDarwinChildPids } from "./process-tree";
 export {
 	clearGatewayServingMarker,
 	type GatewayServingMarker,

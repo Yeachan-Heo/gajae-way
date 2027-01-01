@@ -23,7 +23,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 75;
+export const LATEST_SCHEMA_VERSION = 76;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -2386,6 +2386,25 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(75, new Date().toISOString());
+		});
+	}
+	if (current < 76) {
+		// Record when a local operator lifted a work quarantine without proven
+		// execution end (disowned or cutover-retired session via acceptUnprovenExit).
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(broker_quarantine_lifts)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (columns.size > 0 && !columns.has("execution_end_unproven"))
+				host.database.execute(
+					"ALTER TABLE broker_quarantine_lifts ADD COLUMN execution_end_unproven INTEGER NOT NULL DEFAULT 0 CHECK(execution_end_unproven IN (0, 1))",
+				);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(76, new Date().toISOString());
 		});
 	}
 }

@@ -201,7 +201,7 @@ const REPORT_FACT_TOKEN = [
 ].join("|");
 const REPORT_FACT_SUFFIX = new RegExp(`(^|\\s)(${REPORT_FACT_TOKEN})$`);
 const REPORT_COMPLETION_SUFFIX =
-	/(^|\s)(completion_check_(?:untrusted_worktree|waiting|error exit=(?:unknown|\d+)|exhausted retries=\d+|spawn_failed|timeout))$/;
+	/(^|\s)(completion_check_(?:untrusted_worktree|waiting|error exit=(?:unknown|\d+)|exhausted retries=\d+|spawn_failed|timeout)(?:_containment_incomplete)?)$/;
 const REPORT_NO_TEXT = "lane ended with no text";
 
 function splitReportFactsSuffix(body: string): { readonly content: string; readonly suffix: string } {

@@ -6,10 +6,8 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
-	readlinkSync,
 	realpathSync,
 	renameSync,
-	rmSync,
 	type Stats,
 	statfsSync,
 	statSync,
@@ -2565,9 +2563,9 @@ export class LaneGovernor {
 							`worktree cleanup failed: worktree path ${worktreePath} was recreated during retirement; kept it, fenced worktree ${fencedWorktree}, and repository ${repository}`,
 						);
 
-					rmSync(fencedWorktree, { recursive: true, force: true });
+					await rm(fencedWorktree, { recursive: true, force: true });
 					quarantinedWorktree = undefined;
-					if (existsSync(fencedAdmin)) rmSync(fencedAdmin, { recursive: true, force: true });
+					if (existsSync(fencedAdmin)) await rm(fencedAdmin, { recursive: true, force: true });
 					quarantinedAdmin = undefined;
 				} else {
 					const registered = await registeredWorktreeAdmin(repository, worktreePath);
@@ -2650,7 +2648,7 @@ export class LaneGovernor {
 					throw new Error(
 						`worktree cleanup failed: worktree path ${worktreePath} appeared during retirement; kept the repository`,
 					);
-				rmSync(repository, { recursive: true, force: true });
+				await rm(repository, { recursive: true, force: true });
 			} catch (error) {
 				const notes: string[] = [];
 				if (
@@ -5892,7 +5890,7 @@ async function removeGjcRuntimeState(root: CheckoutRoot, reportedPath = root.wor
 	for (const candidate of candidates) {
 		// Revalidate synchronously immediately before each removal; no writer can run between check and rm.
 		const target = resolveRuntimeRemovalTarget(root, candidate.node, candidate.path);
-		if (target !== undefined) rmSync(target, { recursive: true, force: true });
+		if (target !== undefined) await rm(target, { recursive: true, force: true });
 	}
 }
 
@@ -6174,6 +6172,80 @@ async function darwinLsofWriterScan(root: string, timeoutMs: number): Promise<Wo
 	}
 }
 
+/**
+ * Scans a Linux procfs tree asynchronously for processes holding cwd, open fds,
+ * or memory mappings under `normalizedRoots`, checking `deadlineAt` between I/O
+ * steps so the main event loop stays responsive (#1047).
+ */
+export async function scanLinuxProcWriters(
+	normalizedRoots: readonly string[],
+	deadlineAt: number,
+	procRoot = "/proc",
+	selfPid = process.pid,
+): Promise<WorktreeWriterScan> {
+	const affects = (candidate: string): boolean => {
+		const target = candidate.endsWith(" (deleted)") ? candidate.slice(0, -" (deleted)".length) : candidate;
+		return normalizedRoots.some((root) => pathWithin(target, root));
+	};
+	let entries: string[];
+	try {
+		entries = await readdir(procRoot);
+	} catch (error) {
+		return { ok: false, reason: `cannot read ${procRoot}: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	const matched = new Set<number>();
+	for (const name of entries) {
+		if (Date.now() >= deadlineAt) return { ok: false, reason: `writer scan timed out after ${TASK_WRITER_DRAIN_MS}ms` };
+		if (!/^\d+$/.test(name)) continue;
+		const pid = Number(name);
+		if (!Number.isSafeInteger(pid) || pid <= 0 || pid === selfPid) continue;
+		let found = false;
+		try {
+			if (affects(await readlink(join(procRoot, `${pid}`, "cwd")))) found = true;
+		} catch {
+			// The process exited or is not readable; neither is a writer we can fence.
+		}
+		if (!found) {
+			if (Date.now() >= deadlineAt)
+				return { ok: false, reason: `writer scan timed out after ${TASK_WRITER_DRAIN_MS}ms` };
+			try {
+				for (const fd of await readdir(join(procRoot, `${pid}`, "fd"))) {
+					if (Date.now() >= deadlineAt)
+						return { ok: false, reason: `writer scan timed out after ${TASK_WRITER_DRAIN_MS}ms` };
+					try {
+						if (affects(await readlink(join(procRoot, `${pid}`, "fd", fd)))) {
+							found = true;
+							break;
+						}
+					} catch {
+						// An fd that vanished during the scan cannot still be a writer.
+					}
+				}
+			} catch {
+				// Unreadable fd table; rely on the next scan or fail closed there.
+			}
+		}
+		if (!found) {
+			if (Date.now() >= deadlineAt)
+				return { ok: false, reason: `writer scan timed out after ${TASK_WRITER_DRAIN_MS}ms` };
+			try {
+				const maps = await readFile(join(procRoot, `${pid}`, "maps"), "utf8");
+				for (const line of maps.split(/\r?\n/)) {
+					const match = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*)$/.exec(line);
+					if (match?.[1] && affects(match[1].trim())) {
+						found = true;
+						break;
+					}
+				}
+			} catch {
+				// Maps are optional evidence; cwd and open files cover ordinary writers.
+			}
+		}
+		if (found) matched.add(pid);
+	}
+	return { ok: true, pids: [...matched] };
+}
+
 async function scanWorktreeWriters(roots: readonly string[], deadlineAt: number): Promise<WorktreeWriterScan> {
 	const normalizedRoots = roots.flatMap((root) => {
 		try {
@@ -6182,64 +6254,7 @@ async function scanWorktreeWriters(roots: readonly string[], deadlineAt: number)
 			return [resolve(root)];
 		}
 	});
-	const affects = (candidate: string): boolean => {
-		const target = candidate.endsWith(" (deleted)") ? candidate.slice(0, -" (deleted)".length) : candidate;
-		return normalizedRoots.some((root) => pathWithin(target, root));
-	};
-	if (process.platform === "linux") {
-		let entries: string[];
-		try {
-			entries = readdirSync("/proc");
-		} catch (error) {
-			return { ok: false, reason: `cannot read /proc: ${sanitizeDiagnostic(diagnostic(error))}` };
-		}
-		const matched = new Set<number>();
-		for (const name of entries) {
-			if (Date.now() >= deadlineAt)
-				return { ok: false, reason: `writer scan timed out after ${TASK_WRITER_DRAIN_MS}ms` };
-			if (!/^\d+$/.test(name)) continue;
-			const pid = Number(name);
-			if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
-			let found = false;
-			try {
-				if (affects(readlinkSync(`/proc/${pid}/cwd`))) found = true;
-			} catch {
-				// The process exited or is not readable; neither is a writer we can fence.
-			}
-			if (!found) {
-				try {
-					for (const fd of readdirSync(`/proc/${pid}/fd`)) {
-						try {
-							if (affects(readlinkSync(`/proc/${pid}/fd/${fd}`))) {
-								found = true;
-								break;
-							}
-						} catch {
-							// An fd that vanished during the scan cannot still be a writer.
-						}
-					}
-				} catch {
-					// Unreadable fd table; rely on the next scan or fail closed there.
-				}
-			}
-			if (!found) {
-				try {
-					const maps = readFileSync(`/proc/${pid}/maps`, "utf8");
-					for (const line of maps.split(/\r?\n/)) {
-						const match = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*)$/.exec(line);
-						if (match?.[1] && affects(match[1].trim())) {
-							found = true;
-							break;
-						}
-					}
-				} catch {
-					// Maps are optional evidence; cwd and open files cover ordinary writers.
-				}
-			}
-			if (found) matched.add(pid);
-		}
-		return { ok: true, pids: [...matched] };
-	}
+	if (process.platform === "linux") return await scanLinuxProcWriters(normalizedRoots, deadlineAt);
 	if (process.platform === "darwin") {
 		const matched = new Set<number>();
 		for (const root of normalizedRoots) {
