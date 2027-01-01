@@ -1449,8 +1449,9 @@ export interface WorkDisposition {
 	readonly at: string;
 	readonly priorState: "awaiting_operator";
 	/**
-	 * Present only when a local operator disposed a disowned session with
-	 * `acceptUnprovenExit`; execution end was not proven. Absent when proof exists.
+	 * Present only when a local operator disposed a disowned or cutover-retired
+	 * session with `acceptUnprovenExit`; execution end was not proven. Absent when
+	 * proof exists.
 	 */
 	readonly executionEndUnproven?: true;
 }
@@ -1474,9 +1475,10 @@ export interface WorkDisposeParams {
 	readonly callerSessionId?: string;
 	readonly dryRun?: boolean;
 	/**
-	 * Verified-local-operator-only explicit override for a disowned session with
-	 * unknown liveness. Records an unproven execution-end disposition instead of
-	 * refusing; session, adapter and token-less connections are rejected.
+	 * Verified-local-operator-only explicit override for a disowned or
+	 * cutover-retired session with unknown liveness. Records an unproven
+	 * execution-end disposition instead of refusing; session, adapter and
+	 * token-less connections are rejected.
 	 */
 	readonly acceptUnprovenExit?: boolean;
 }
@@ -1493,6 +1495,12 @@ export interface WorkQuarantineLiftParams {
 	readonly evidence: string;
 	readonly key: string;
 	readonly dryRun?: boolean;
+	/**
+	 * Local-operator-only explicit override for a disowned or cutover-retired
+	 * session with unknown liveness. Records `executionEndUnproven: true` on the
+	 * lift instead of refusing; session and adapter callers are rejected.
+	 */
+	readonly acceptUnprovenExit?: boolean;
 	/** Operator credential; session callers are rejected even when it is valid. */
 	readonly operatorToken: string;
 }
@@ -1507,6 +1515,12 @@ export interface WorkQuarantineLift {
 	readonly evidence: string;
 	readonly key: string;
 	readonly at: string;
+	/**
+	 * Present only when a local operator lifted a disowned or cutover-retired
+	 * lane with `acceptUnprovenExit`; execution end was not proven. Absent when
+	 * proof exists.
+	 */
+	readonly executionEndUnproven?: true;
 }
 
 export interface WorkQuarantineLiftResult {

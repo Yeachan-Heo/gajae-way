@@ -4476,6 +4476,272 @@ test("quarantine lift checks pending dispatch under the attempt's prior broker a
 	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
 });
 
+test("cutover-quarantined terminal_uncertain lane lifts and disposes with local-operator acceptUnprovenExit (#1022)", async () => {
+	const f = await disposableFixture(true, { name: "clawhip-pr374-fixforward" });
+	const { name, opRef } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	const attempt = f.job(name).attempts[0]!;
+	const priorAuthority = f.db.bindings.brokerAuthority();
+	if (!priorAuthority) throw new Error("fixture authority missing");
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: priorAuthority,
+			targetAuthority: { canonicalAgentDir: join(f.directory, "agent-next"), identity: "gjc-next" },
+			evidence: "operator authorized archive",
+			disposition: "quarantine",
+		}),
+	);
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	expect(f.db.bindings.isRetiredSession(attempt.sessionId)).toBe(true);
+	// A real SessionPort under the new authority rejects probes of the prior authority's
+	// retired session with BrokerAuthorityError("unowned_session").
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	f.port.liveness = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	f.port.hostExited = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+
+	const liftParams = {
+		name,
+		reason: "historical cutover lane settled",
+		evidence: "https://example.test/review/clawhip-pr374-fixforward",
+		key: "lift-clawhip-pr374",
+	};
+	await expect(liftAsOperator(f, { ...liftParams, acceptUnprovenExit: "true" })).rejects.toThrow(
+		"acceptUnprovenExit must be boolean",
+	);
+	await expect(liftAsOperator(f, liftParams)).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "quarantine_lift_execution_unproven" },
+	});
+	await expect(liftAsOperator(f, liftParams)).rejects.toThrow("acceptUnprovenExit");
+	const dryLift = await liftAsOperator(f, { ...liftParams, dryRun: true, acceptUnprovenExit: true });
+	expect(dryLift).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: true,
+		lift: { actor: "local-operator", executionEndUnproven: true },
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+
+	const lifted = await liftAsOperator(f, { ...liftParams, acceptUnprovenExit: true });
+	expect(lifted).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: false,
+		lift: { actor: "local-operator", executionEndUnproven: true },
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+	// Idempotent replay preserves executionEndUnproven even without repeating the flag.
+	await expect(liftAsOperator(f, liftParams)).resolves.toEqual(lifted);
+	await expect(liftAsOperator(f, { ...liftParams, reason: "different" })).rejects.toThrow(
+		"conflicting quarantine lift",
+	);
+
+	// After lifting, work.dispose also handles the cutover-retired session cleanly.
+	await expect(f.manager.dispose(f.params, LOCAL_OPERATOR_CONNECTION)).rejects.toThrow("acceptUnprovenExit");
+	const disposed = await f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION);
+	expect(disposed).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: false,
+		disposition: { actor: "local-operator", opRef, executionEndUnproven: true },
+	});
+	expect(f.job(name).state).toBe("disposed");
+});
+
+test("quarantine lift acceptUnprovenExit handles disowned sessions and still refuses live, unprovenDead, unanswerable, and authority errors (#1022)", async () => {
+	const f = await disposableFixture(false, { name: "lift-disowned" });
+	const { name } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	const params = {
+		name,
+		reason: "evicted session reviewed",
+		evidence: "https://example.test/review/lift-disowned",
+		key: "lift-disowned-1",
+	};
+
+	const refusedLiveness: Array<{
+		label: string;
+		live: { live: boolean | undefined; disowned: boolean; unprovenDead?: true };
+	}> = [
+		{ label: "live", live: { live: true, disowned: false } },
+		{ label: "live-disowned", live: { live: true, disowned: true } },
+		{ label: "unprovenDead", live: { live: undefined, disowned: false, unprovenDead: true } },
+		{ label: "unprovenDead-disowned", live: { live: undefined, disowned: true, unprovenDead: true } },
+		{ label: "unanswerable", live: { live: undefined, disowned: false } },
+	];
+	for (const entry of refusedLiveness) {
+		f.port.status = async () => {
+			throw new Error("offline");
+		};
+		f.port.liveness = async () => entry.live;
+		await expect(
+			liftAsOperator(f, { ...params, acceptUnprovenExit: true }),
+			`expected refusal for ${entry.label}`,
+		).rejects.toThrow("execution end unproven");
+		expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	}
+
+	// Correlated accepted/in_flight operation refuses even when liveness is disowned.
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	for (const status of ["accepted", "in_flight"] as const) {
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status, clientRef: input.opRef },
+			summaryCompleted: false,
+		});
+		await expect(liftAsOperator(f, { ...params, acceptUnprovenExit: true })).rejects.toThrow("execution end unproven");
+	}
+
+	// Non-retired unowned_session and authority_mismatch still rethrow BrokerAuthorityError.
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	await expect(liftAsOperator(f, { ...params, acceptUnprovenExit: true })).rejects.toBeInstanceOf(BrokerAuthorityError);
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("authority_mismatch");
+	};
+	await expect(liftAsOperator(f, { ...params, acceptUnprovenExit: true })).rejects.toBeInstanceOf(BrokerAuthorityError);
+
+	// Broker-evicted disowned session succeeds with acceptUnprovenExit and records executionEndUnproven.
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	await expect(liftAsOperator(f, params)).rejects.toThrow("acceptUnprovenExit");
+	const lifted = await liftAsOperator(f, { ...params, acceptUnprovenExit: true });
+	expect(lifted.lift).toMatchObject({ actor: "local-operator", executionEndUnproven: true });
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+
+	// Real proof never sets executionEndUnproven even when acceptUnprovenExit is passed.
+	const provenFixture = await disposableFixture(false, { name: "lift-proven" });
+	const provenJobId = laneJobIdentity("lift-proven").jobId;
+	provenFixture.db.transaction((tx) => provenFixture.db.bindings.quarantineInvalidWork(tx, provenJobId));
+	provenFixture.port.liveness = async () => ({ live: false, disowned: false });
+	const provenLift = await liftAsOperator(provenFixture, {
+		name: "lift-proven",
+		reason: "proven dead",
+		evidence: "https://example.test/review/lift-proven",
+		key: "lift-proven-1",
+		acceptUnprovenExit: true,
+	});
+	expect("executionEndUnproven" in provenLift.lift).toBe(false);
+});
+
+test("dispose uses persisted broker terminal receipt across cutover and still rethrows authority errors for non-retired sessions (#1022)", async () => {
+	const f = await disposableFixture(true, { name: "cutover-receipt" });
+	const { name, opRef } = f.params;
+	const attempt = f.job(name).attempts[0]!;
+	const priorAuthority = f.db.bindings.brokerAuthority();
+	if (!priorAuthority) throw new Error("fixture authority missing");
+	// Non-retired unowned_session still rethrows BrokerAuthorityError.
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toBeInstanceOf(BrokerAuthorityError);
+
+	// Persist a correlated broker terminal receipt, then cut over and lift quarantine.
+	const identity = laneJobIdentity(name);
+	const settledJob = f.job(name);
+	const openRecord = appendAttempt(
+		createLaneJobRecord({
+			jobId: identity.jobId,
+			branch: managedLaneBranchName(name),
+			worktreePath: f.directory,
+		}),
+		{ opRef, sessionId: attempt.sessionId, startedAt: attempt.startedAt },
+	);
+	const runtime = {
+		opRef,
+		jobId: identity.jobId,
+		laneKey: identity.laneKey,
+		sessionKey: workSessionKey(name),
+		sessionId: attempt.sessionId,
+		epoch: 0,
+		cwd: f.directory,
+		startedAt: attempt.startedAt,
+		mode: "historical" as const,
+		sendPhase: "uncertain" as const,
+		sendEvidence: null,
+		terminal: null,
+		output: {
+			disposition: "pending" as const,
+			reads: 0,
+			nextReadAt: null,
+			excerpt: null,
+			proof: null,
+			knownSilence: null,
+		},
+		parent: null,
+		authorizationOwner: null,
+		reportId: workAttemptReportId(f.db.instanceId, identity.jobId, opRef),
+		wakeReportId: null,
+		noticeHash: null,
+		deliveryId: workAttemptDeliveryId(f.db.instanceId, identity.jobId, opRef),
+		decision: "undecided" as const,
+		settledAt: null,
+		version: 0,
+	};
+	f.db.transaction((tx) => {
+		f.db.work.putLaneJob(tx, { ...openRecord, laneKey: identity.laneKey, json: JSON.stringify(openRecord) });
+		f.db.work.workAttemptPrepare(tx, runtime, openRecord, true);
+		f.db.work.workAttemptSettle(tx, opRef, 0, settledJob, {
+			decision: "no_target",
+			settledAt: attempt.endedAt!,
+			terminal: {
+				kind: "broker",
+				observedAt: attempt.endedAt!,
+				reasonCode: "end_turn",
+				status: { status: "terminal_ok", receiptState: "present", clientRef: opRef, outcome: { reason: "end_turn" } },
+			},
+			output: {
+				disposition: "unavailable",
+				reads: 0,
+				nextReadAt: null,
+				excerpt: null,
+				proof: null,
+				knownSilence: null,
+			},
+		});
+	});
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: priorAuthority,
+			targetAuthority: { canonicalAgentDir: join(f.directory, "agent-next"), identity: "gjc-next" },
+			evidence: "operator authorized archive",
+			disposition: "quarantine",
+		}),
+	);
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	f.port.liveness = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	// Persisted terminal receipt proves both lift and dispose without executionEndUnproven.
+	const lift = await liftAsOperator(f, {
+		name,
+		reason: "receipt present",
+		evidence: "https://example.test/review/cutover-receipt",
+		key: "lift-cutover-receipt",
+	});
+	expect("executionEndUnproven" in lift.lift).toBe(false);
+	const disposed = await f.manager.dispose(f.params, LOCAL_OPERATOR_CONNECTION);
+	expect(disposed.disposition.actor).toBe("local-operator");
+	expect("executionEndUnproven" in disposed.disposition).toBe(false);
+});
+
 test("an earlier quarantine lift is superseded by a later broker cutover", async () => {
 	const f = await fixture();
 	const name = "cutover-lift";
