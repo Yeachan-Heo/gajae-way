@@ -637,6 +637,17 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
 				: `agent_disk: ${path} free=${gib(freeBytes)}GiB total=${gib(totalBytes)}GiB`,
 		);
 	}
+	if (cycle.laneDisk === null) lines.push("lane_disk: not observed");
+	else if (cycle.laneDisk === undefined) {
+		// Gateway omits laneDisk during staged update with --no-restart; older gateway
+		// version does not yet support work-lane reclaim reporting. Restart to upgrade.
+		lines.push("lane_disk: unsupported (restart gateway to upgrade)");
+	} else {
+		const disk = cycle.laneDisk;
+		lines.push(
+			`lane_disk: path=${disk.path} used_bytes=${disk.totalBytes ?? "unknown"} reclaimable_bytes=${disk.reclaimableBytes ?? "unknown"} free_bytes=${disk.filesystemFreeBytes ?? "unknown"} filesystem_bytes=${disk.filesystemTotalBytes ?? "unknown"} dirty_attempt_ended=${disk.dirtyAttemptEnded} unproven_landing_attempt_ended=${disk.unprovenLandingAttemptEnded} low_free=${disk.lowFreeDisk}`,
+		);
+	}
 	if (cycle.brokerAgent !== null) {
 		lines.push(`broker_agent: ${cycle.brokerAgent.status}`);
 		for (const entry of cycle.brokerAgent.entries)
@@ -706,7 +717,9 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
  * healthy. Extracted so the automation-facing contract is pinned by tests.
  */
 export function cycleExitCode(cycle: OpsCycleResult): number {
-	return cycle.gates.length > 0 ? 1 : 0;
+	// A current gateway emits null until its first lane-disk observation; an
+	// older gateway omits the field (undefined) and is not judged on it.
+	return cycle.gates.length > 0 || cycle.laneDisk === null ? 1 : 0;
 }
 
 export function renderSlo(result: OpsSloResult): string[] {
@@ -1808,15 +1821,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				if (command === "quarantine") {
 					const [action, name, ...flags] = args;
 					const quarantineUsage =
-						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run] (set GAJAEWAY_PROGRESS_TOKEN as the operator)";
+						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run] [--accept-unproven-exit] (set GAJAEWAY_PROGRESS_TOKEN as the operator)";
 					if (action !== "lift" || !name || name.startsWith("--") || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name))
 						throw new Error(quarantineUsage);
 					const values: Record<string, string> = {};
 					let dryRun = false;
+					let acceptUnprovenExit = false;
 					for (let i = 0; i < flags.length; i++) {
 						const flag = flags[i];
 						if (flag === "--dry-run" && !dryRun) {
 							dryRun = true;
+							continue;
+						}
+						if (flag === "--accept-unproven-exit" && !acceptUnprovenExit) {
+							acceptUnprovenExit = true;
 							continue;
 						}
 						const value = flags[i + 1];
@@ -1844,6 +1862,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							evidence,
 							key,
 							dryRun,
+							...(acceptUnprovenExit ? { acceptUnprovenExit: true } : {}),
 							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
 						});
 						console.log(JSON.stringify(result, null, 2));

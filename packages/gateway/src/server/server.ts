@@ -120,6 +120,7 @@ import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { verifyOperatorToken } from "../operator-auth";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
+import { reconcileLaneDiskAlert } from "../ops/lane-disk-alert";
 import { type LegacyTerminalMirrorDelivery, OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import { validateCliModelSelection } from "../orchestrator/cli-profiles";
@@ -1538,8 +1539,13 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		sessionPort,
 		sweep,
 		laneRoot: options.config.home,
+		serviceDirectory: getServiceDirectory(),
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
+		doneReclaimGraceMs: options.config.work?.doneReclaimGraceMs,
+		attemptEndedReclaimAfterMs: options.config.work?.attemptEndedReclaimAfterMs,
+		lowDiskFreeBytes: options.config.work?.lowDiskFreeBytes,
+		lowDiskFreeRatio: options.config.work?.lowDiskFreeRatio,
 	});
 	const completionCheck = options.config.work?.completionCheck;
 	const work = new WorkLaneManager({
@@ -1577,6 +1583,15 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
 		ensureLegacyTerminalMirror: (tx, trigger) => ensureLegacySummonMirrorInTx(tx, options.database, trigger, runtime),
 	});
+	const alertLowLaneDisk = (): void => {
+		const ownerPayload = reconcileLaneDiskAlert({
+			database: options.database,
+			disk: lanes.laneDiskSnapshot,
+			owner: runtime.config.ownerTarget?.origin,
+			log: (line) => console.error(line),
+		});
+		if (ownerPayload) broadcastDelivery(runtime, ownerPayload);
+	};
 	// Each chain runs at most once at a time: a sweep still in flight when the
 	// next tick fires is not started a second time (the slow sweep is the load).
 	const personaReconcile = skipWhileInFlight(
@@ -1592,6 +1607,8 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			await work.recover();
 			await lanes.sweep();
 			await sweep.run(async () => await lanes.retireAllDead());
+			await lanes.reclaimTerminalWorktrees();
+			alertLowLaneDisk();
 		},
 		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
 	);
@@ -1782,6 +1799,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 				(isCliEngine(options.config.engine)
 					? (options.config[options.config.engine]?.stateDir ?? options.config.gjc.agentDir)
 					: options.config.gjc.agentDir),
+			laneDisk: () => lanes.laneDiskSnapshot,
 			home: options.config.home,
 			memoryRoot: memoryRoot(options.config.home),
 			gjcVersion: () => options.broker?.gjcVersion,
@@ -1806,7 +1824,13 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	} catch (error) {
 		console.error(`restart notice recovery failed: ${diagnostic(error)}`);
 	}
-	void work.recover().catch((error: unknown) => console.error(`work startup recovery failed: ${diagnostic(error)}`));
+	void work
+		.recover()
+		.then(async () => {
+			await lanes.reclaimTerminalWorktrees();
+			alertLowLaneDisk();
+		})
+		.catch((error: unknown) => console.error(`work startup recovery failed: ${diagnostic(error)}`));
 	void personaSessions
 		.recover()
 		.catch((error: unknown) => console.error(`persona startup recovery failed: ${diagnostic(error)}`));
@@ -2907,7 +2931,7 @@ async function handleRequest(
 			return;
 		}
 		case "work.quarantine.lift": {
-			const result = await runtime.work.quarantineLift(request.params, connection.sessionPrincipal);
+			const result = await runtime.work.quarantineLift(request.params, workDisposeConnection(connection));
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}

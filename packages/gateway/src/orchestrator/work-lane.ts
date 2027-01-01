@@ -45,6 +45,7 @@ import {
 	envelopeErrorCode,
 	GjcCliError,
 	hasNewCommit,
+	isValidIntegrationRef,
 	type LaneJobRecord,
 	newOpRef,
 	OpRefRejectedError,
@@ -98,7 +99,13 @@ import { type BrokerWaitOptions, isBrokerUnavailable, waitForBroker } from "./br
 import type { CompletionCheckClient } from "./completion-check";
 import { isEmbeddedModuleDir } from "./embedded-module";
 import { locateSavedTranscript, readFailedTransportCause } from "./failed-turn-evidence";
-import { GIT_COMMAND_TIMEOUT_MS, isGitRemoteUrl, runGit } from "./git-command";
+import {
+	credentialFreeIntegrationUrl,
+	GIT_COMMAND_TIMEOUT_MS,
+	integrationProofUrl,
+	isGitRemoteUrl,
+	runGit,
+} from "./git-command";
 import {
 	type LaneForceRetireReason,
 	type LaneGovernor,
@@ -714,20 +721,76 @@ type HelperJobsProbe =
  * Get the service directory where the gateway is running from.
  * This is the git root of the directory containing the running binary.
  */
-export function getServiceDirectory(): string {
-	// A source checkout runs this module from disk; a compiled binary embeds it under a
-	// virtual root, so fall back to the binary's own directory there. `process.execPath`
-	// alone is the bun runtime in a source checkout, never the service checkout.
-	// `existsSync` reports the virtual root as present, but it has no real path (issue #579).
-	const moduleDir = import.meta.dir;
-	const anchor = isEmbeddedModuleDir(moduleDir) ? dirname(process.execPath) : moduleDir;
+const SERVICE_DIRECTORY_GIT_TIMEOUT_MS = 5_000;
+
+function readGitToplevel(cwd: string): string {
+	return withMainThreadOperation("git.rev_parse_show_toplevel", () =>
+		execSync("git rev-parse --show-toplevel", {
+			cwd,
+			encoding: "utf-8",
+			timeout: SERVICE_DIRECTORY_GIT_TIMEOUT_MS,
+			killSignal: "SIGKILL",
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		}).trim(),
+	);
+}
+
+/** Walks from a source module directory to the nearest checkout root without invoking git. */
+function sourceCheckoutRoot(moduleDir: string): string | undefined {
+	let directory: string;
 	try {
-		return withMainThreadOperation("git.rev_parse_show_toplevel", () =>
-			execSync("git rev-parse --show-toplevel", { cwd: anchor, encoding: "utf-8" }).trim(),
-		);
+		directory = realpathSync(moduleDir);
 	} catch {
-		return anchor;
+		return undefined;
 	}
+	for (;;) {
+		if (existsSync(join(directory, ".git"))) return directory;
+		const parent = dirname(directory);
+		if (parent === directory) return undefined;
+		directory = parent;
+	}
+}
+
+export interface ServiceDirectoryOptions {
+	readonly gitTopLevel?: (cwd: string) => string;
+	/** The running executable; production uses `process.execPath`. */
+	readonly execPath?: string;
+}
+
+/** The directory the executable really lives in, resolving install symlinks when possible. */
+function executableDirectory(execPath: string): string {
+	try {
+		return dirname(realpathSync(execPath));
+	} catch {
+		return dirname(execPath);
+	}
+}
+
+/**
+ * Resolves the service checkout root. A source checkout runs this module from disk; a
+ * compiled binary embeds it under a virtual root, so fall back to the binary's own
+ * directory there. `process.execPath` alone is the bun runtime in a source checkout,
+ * never the service checkout. `existsSync` reports the virtual root as present, but it
+ * has no real path (issue #579).
+ *
+ * When git cannot answer, never let a nested directory stand in for the checkout root:
+ * both source and embedded modes fall back to the nearest `.git` ancestor of the
+ * module or executable real directory (#480). Without one there is no checkout root to
+ * protect, as when running from an extracted source archive or a standalone install.
+ */
+export function resolveServiceDirectory(moduleDir: string, options: ServiceDirectoryOptions = {}): string {
+	const embedded = isEmbeddedModuleDir(moduleDir);
+	const anchor = embedded ? executableDirectory(options.execPath ?? process.execPath) : moduleDir;
+	const readTopLevel = options.gitTopLevel ?? readGitToplevel;
+	try {
+		return readTopLevel(anchor);
+	} catch {
+		return sourceCheckoutRoot(anchor) ?? anchor;
+	}
+}
+
+export function getServiceDirectory(): string {
+	return resolveServiceDirectory(import.meta.dir);
 }
 
 /** Nearest existing ancestor's realpath with the missing tail re-appended. */
@@ -759,6 +822,22 @@ export function assertOutsideServiceDirectory(serviceDirectory: string, path: st
 }
 
 /**
+ * Fail closed while a lane's worktree deletion is still durably in flight: the
+ * quarantined checkout may be partially deleted, and the deletion marker only
+ * parses with the reclaim intent that authorized it. Until reclamation settles
+ * (or an operator repairs the whole reclamation state), the lane must not bind
+ * a new session or open an attempt.
+ */
+function assertLaneReclaimSettled(name: string, record: LaneJobRecord | undefined): void {
+	if (record?.reclaimDeletingAt === undefined) return;
+	throw new ProtocolError(
+		"invalid_params",
+		"work lane worktree deletion is in progress; reclamation must settle before the lane can resume",
+		{ reasonCode: "lane_reclaim_incomplete", name, reclaimDeletingAt: record.reclaimDeletingAt },
+	);
+}
+
+/**
  * Server-verified connection identity for `work.dispose`. The RPC dispatch
  * derives this from the negotiated connection; request params never supply it.
  */
@@ -784,6 +863,8 @@ export class WorkLaneManager {
 	readonly #observerDisposals = new Set<Promise<void>>();
 	/** Consecutive reconciliation failures per open attempt; cleared by a successful tick or settlement. */
 	readonly #failures = new Map<string, { failures: number; reason: string }>();
+	/** Folded directive-recovery diagnostics per open attempt; they outlive observer re-adoption. */
+	readonly #directiveRecoveryLogs = new Map<string, DirectiveRecoveryLogState>();
 	readonly #waiters = new Map<string, Set<Waiter>>();
 	/** Exact output belongs to an interested invocation, not its observer or later waiter. */
 	readonly #runCalls = new Map<string, RunCall>();
@@ -1965,7 +2046,15 @@ export class WorkLaneManager {
 			relatedCommons: true,
 			...(queuedOpRef ? { opRef: queuedOpRef } : {}),
 		};
-		if (this.#job(input.name)) return await this.#startAdmitted(input, mode, context);
+		const existing = this.#job(input.name);
+		if (existing?.reclaimedAt !== undefined)
+			throw new ProtocolError("invalid_params", "work lane worktree was reclaimed; use a new lane name", {
+				reasonCode: "lane_reclaimed",
+				name: input.name,
+				reclaimedAt: existing.reclaimedAt,
+			});
+		assertLaneReclaimSettled(input.name, existing);
+		if (existing) return await this.#startAdmitted(input, mode, context);
 		const admitting = this.#admissions.get(input.name);
 		// Do not queue another admission behind an in-flight start of this name.
 		if (admitting && admitting.failedAt === undefined)
@@ -2072,6 +2161,16 @@ export class WorkLaneManager {
 	#commonsInFlight = 0;
 	async #startLocked(input: WorkInput, mode: "start" | "run", context: StartContext): Promise<WorkStartResult> {
 		this.#live();
+		// Admission precedes recovery and lock acquisition; reclamation may have won
+		// the mutation lock meanwhile. Reject before binding or appending an attempt.
+		const currentRecord = this.#job(input.name);
+		if (currentRecord?.reclaimedAt !== undefined)
+			throw new ProtocolError("invalid_params", "work lane worktree was reclaimed; use a new lane name", {
+				reasonCode: "lane_reclaimed",
+				name: input.name,
+				reclaimedAt: currentRecord.reclaimedAt,
+			});
+		assertLaneReclaimSettled(input.name, currentRecord);
 		if (input.successorOf) {
 			const expected = input.successorOf;
 			this.#job(expected.name, true);
@@ -2185,6 +2284,27 @@ export class WorkLaneManager {
 		const candidateWorktreePath =
 			job?.lane.worktreePath ?? (input.repo !== undefined ? managedLaneWorktreePath(laneRoot, input.name) : input.cwd);
 		if (candidateWorktreePath === undefined) throw new Error("work lane path was not resolved");
+		// A crash between persisting the reclaim intent and the deletion marker can
+		// leave the checkout renamed to quarantine with no marker yet. Refuse to
+		// resume that lane before binding: the missing path must be finalized by
+		// reclamation, not consumed by a new start that could invalidate its intent.
+		const pendingReclaimIntent =
+			job !== undefined &&
+			job.reclaimIntentAt !== undefined &&
+			job.reclaimHeadSha !== undefined &&
+			job.reclaimIntentState === job.state &&
+			job.reclaimIntentUpdatedAt === job.updatedAt;
+		if (pendingReclaimIntent && job !== undefined && !existsSync(candidateWorktreePath)) {
+			throw new ProtocolError(
+				"invalid_params",
+				"work lane worktree reclamation is in progress; reclamation must settle before the lane can resume",
+				{
+					reasonCode: "lane_reclaim_incomplete",
+					name: input.name,
+					reclaimIntentAt: job.reclaimIntentAt,
+				},
+			);
+		}
 		const gate = this.#options.completionCheck;
 		if (
 			mode === "start" &&
@@ -2352,6 +2472,10 @@ export class WorkLaneManager {
 				branch: facts?.branch ?? managedLaneBranchName(input.name),
 				worktreePath,
 				baselineSha: createdWorktree?.baseSha ?? facts?.headSha,
+				// Persist the lane's selected integration branch so reclamation can
+				// prove landing against exactly that remote ref (issue #834 review).
+				...(createdWorktree?.baseBranchRef !== undefined ? { integrationRef: createdWorktree.baseBranchRef } : {}),
+				...(createdWorktree?.integrationUrl !== undefined ? { integrationUrl: createdWorktree.integrationUrl } : {}),
 				...(context.opRef ? { creationOpRef: context.opRef } : {}),
 				...(input.repo !== undefined ? { repository: input.repo } : {}),
 				...(repositoryPath !== undefined ? { repositoryPath } : {}),
@@ -3039,49 +3163,71 @@ export class WorkLaneManager {
 		});
 		return result;
 	}
-	async #provenExecutionEnd(job: LaneJobRecord): Promise<boolean> {
-		const attempt = job.attempts.at(-1);
-		if (!attempt) return false;
-		const runtime = this.#db.work.workAttemptGet(attempt.opRef);
-		// A correlated broker terminal receipt persisted with the attempt is proof.
-		if (
+	#hasPersistedBrokerTerminalReceipt(opRef: string): boolean {
+		const runtime = this.#db.work.workAttemptGet(opRef);
+		return (
 			runtime?.terminal?.kind === "broker" &&
 			hasTerminalReceipt(runtime.terminal.status) &&
-			(runtime.terminal.status?.clientRef === undefined || runtime.terminal.status.clientRef === attempt.opRef)
-		)
-			return true;
+			(runtime.terminal.status?.clientRef === undefined || runtime.terminal.status.clientRef === opRef)
+		);
+	}
+	#isRetiredSessionAuthorityError(error: unknown, sessionId: string): boolean {
+		return (
+			error instanceof BrokerAuthorityError &&
+			error.code === "unowned_session" &&
+			this.#db.bindings.isRetiredSession(sessionId)
+		);
+	}
+	async #probeExecutionEndForLift(job: LaneJobRecord): Promise<{
+		readonly proven: boolean;
+		readonly operationLive: boolean;
+		readonly disowned: boolean;
+		readonly cutoverRetired: boolean;
+	}> {
+		const attempt = job.attempts.at(-1);
+		if (!attempt) return { proven: false, operationLive: false, disowned: false, cutoverRetired: false };
+		// A correlated broker terminal receipt persisted with the attempt is proof.
+		if (this.#hasPersistedBrokerTerminalReceipt(attempt.opRef))
+			return { proven: true, operationLive: false, disowned: false, cutoverRetired: false };
+		let operationLive = false;
+		let retiredByCutover = false;
 		try {
 			const result = await this.#port.status({
 				sessionId: attempt.sessionId,
 				repo: job.lane.worktreePath,
 				opRef: attempt.opRef,
 			});
-			if (
+			const correlated =
 				result.operationRef === attempt.opRef &&
-				(result.status.clientRef === undefined || result.status.clientRef === attempt.opRef) &&
-				hasTerminalReceipt(result.status)
-			)
-				return true;
+				(result.status.clientRef === undefined || result.status.clientRef === attempt.opRef);
+			if (correlated && hasTerminalReceipt(result.status))
+				return { proven: true, operationLive: false, disowned: false, cutoverRetired: false };
+			operationLive = correlated && (result.status.status === "accepted" || result.status.status === "in_flight");
 		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
+			if (this.#isRetiredSessionAuthorityError(error, attempt.sessionId)) retiredByCutover = true;
+			else if (error instanceof BrokerAuthorityError) throw error;
 			/* unavailable status is not execution-end proof */
 		}
+		let live: SessionLiveness | undefined;
 		try {
-			const live = await this.#port.liveness?.({
+			live = await this.#port.liveness?.({
 				sessionId: attempt.sessionId,
 				repo: job.lane.worktreePath,
 			});
-			if (
-				live !== undefined &&
-				!live.disowned &&
-				live.unprovenDead !== true &&
-				(live.live === false || (live.live === undefined && live.deleted === true))
-			)
-				return true;
 		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
+			if (this.#isRetiredSessionAuthorityError(error, attempt.sessionId)) retiredByCutover = true;
+			else if (error instanceof BrokerAuthorityError) throw error;
 			/* unavailable liveness is not execution-end proof */
 		}
+		if (operationLive || live?.live === true)
+			return { proven: false, operationLive: true, disowned: false, cutoverRetired: false };
+		if (
+			live !== undefined &&
+			!live.disowned &&
+			live.unprovenDead !== true &&
+			(live.live === false || (live.live === undefined && live.deleted === true))
+		)
+			return { proven: true, operationLive: false, disowned: false, cutoverRetired: false };
 		try {
 			if (
 				(await this.#port.hostExited?.({
@@ -3089,17 +3235,33 @@ export class WorkLaneManager {
 					repo: job.lane.worktreePath,
 				})) === true
 			)
-				return true;
+				return { proven: true, operationLive: false, disowned: false, cutoverRetired: false };
 		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
+			if (this.#isRetiredSessionAuthorityError(error, attempt.sessionId)) retiredByCutover = true;
+			else if (error instanceof BrokerAuthorityError) throw error;
 			/* process-exit probe failure is not proof */
 		}
-		return false;
+		const disowned =
+			live !== undefined && live.live === undefined && live.disowned === true && live.unprovenDead !== true;
+		const cutoverRetired = retiredByCutover && live === undefined;
+		return { proven: false, operationLive: false, disowned, cutoverRetired };
 	}
-	async quarantineLift(params: unknown, principal?: SessionPrincipal): Promise<WorkQuarantineLiftResult> {
+	async quarantineLift(
+		params: unknown,
+		principalOrConnection?: SessionPrincipal | WorkDisposeConnection,
+	): Promise<WorkQuarantineLiftResult> {
 		const name = parseName(params);
 		const input = params as Record<string, unknown>;
-		const usageFields = ["name", "reason", "evidence", "key", "dryRun", "callerSessionId", "operatorToken"];
+		const usageFields = [
+			"name",
+			"reason",
+			"evidence",
+			"key",
+			"dryRun",
+			"acceptUnprovenExit",
+			"callerSessionId",
+			"operatorToken",
+		];
 		for (const field of Object.keys(input)) if (!usageFields.includes(field)) invalid(field);
 		for (const field of ["reason", "evidence", "key"])
 			if (
@@ -3110,15 +3272,25 @@ export class WorkLaneManager {
 				throw new ProtocolError("invalid_params", `work quarantine lift requires ${field} (1-2048 UTF-8 bytes)`);
 		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
 			throw new ProtocolError("invalid_params", "dryRun must be boolean");
+		if (input.acceptUnprovenExit !== undefined && typeof input.acceptUnprovenExit !== "boolean")
+			throw new ProtocolError("invalid_params", "acceptUnprovenExit must be boolean");
+		const acceptUnprovenExit = input.acceptUnprovenExit === true;
+		const connection =
+			principalOrConnection !== undefined && "sessionTokenDeclared" in principalOrConnection
+				? principalOrConnection
+				: undefined;
+		const principal = connection ? connection.principal : (principalOrConnection as SessionPrincipal | undefined);
 		// Lifting undoes quarantine fencing, so authority never comes from a routing hint.
-		// A connection that authenticated a hosted session principal is a session caller
-		// even when it omits callerSessionId; only the local operator holding the operator
-		// credential may lift.
+		// A connection that authenticated a hosted session principal or declared a session
+		// token or adapter is never the local operator even when it omits callerSessionId;
+		// only the local operator holding the operator credential may lift.
 		const authorize = () => {
 			if (principal) {
 				this.#requireCurrentSessionPrincipal(principal);
 				throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
 			}
+			if (connection?.sessionTokenDeclared || connection?.adapterDeclared)
+				throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
 			if (input.callerSessionId !== undefined)
 				throw new ProtocolError("unauthorized", "work quarantine lift requires exclusive operator authority");
 			if (!verifyOperatorToken(input.operatorToken))
@@ -3177,19 +3349,34 @@ export class WorkLaneManager {
 			};
 			let state = validate();
 			let provenOpRef: string | undefined;
+			let unprovenExit = false;
 			if (!state.active) {
 				const attempt = state.job.attempts.at(-1)!;
 				const runtime = this.#db.work.workAttemptGet(attempt.opRef);
 				// Completed is the only terminal ledger end state recorded from a broker
 				// receipt. Terminal-uncertain/recovery-indeterminate history needs fresh
-				// terminal or host-exit proof before this checkout can be reused.
-				const proven =
-					attempt.endState === "completed" && runtime === undefined ? true : await this.#provenExecutionEnd(state.job);
-				if (!proven)
-					throw new ProtocolError("invalid_params", "quarantine lift execution end unproven", {
-						reasonCode: "quarantine_lift_execution_unproven",
-						name,
-					});
+				// terminal or host-exit proof before this checkout can be reused, unless
+				// the local operator explicitly overrides a disowned or cutover-retired
+				// session with acceptUnprovenExit.
+				if (!(attempt.endState === "completed" && runtime === undefined)) {
+					const probe = await this.#probeExecutionEndForLift(state.job);
+					if (!probe.proven) {
+						const overrideAccepted =
+							acceptUnprovenExit && !probe.operationLive && (probe.disowned || probe.cutoverRetired);
+						if (!overrideAccepted) {
+							const message = probe.disowned
+								? "quarantine lift execution end unproven: session is disowned by the broker; local operator may retry with acceptUnprovenExit"
+								: probe.cutoverRetired
+									? "quarantine lift execution end unproven: session was retired by a broker cutover; local operator may retry with acceptUnprovenExit"
+									: "quarantine lift execution end unproven";
+							throw new ProtocolError("invalid_params", message, {
+								reasonCode: "quarantine_lift_execution_unproven",
+								name,
+							});
+						}
+						unprovenExit = true;
+					}
+				}
 				provenOpRef = attempt.opRef;
 			}
 			const publicLift = (lift: {
@@ -3202,6 +3389,7 @@ export class WorkLaneManager {
 				readonly key: string;
 				readonly actor: string;
 				readonly at: string;
+				readonly executionEndUnproven?: true;
 			}) => ({
 				liftId: lift.liftId,
 				subjectId: lift.subjectId,
@@ -3212,6 +3400,7 @@ export class WorkLaneManager {
 				evidence: lift.evidence,
 				key: lift.key,
 				at: lift.at,
+				...(lift.executionEndUnproven ? { executionEndUnproven: true as const } : {}),
 			});
 			return this.#db.transaction((tx) => {
 				this.#live();
@@ -3235,6 +3424,7 @@ export class WorkLaneManager {
 						key,
 						actor,
 						at,
+						...(unprovenExit ? { executionEndUnproven: true as const } : {}),
 					};
 					return { jobId, eligible: true as const, dryRun, lift: publicLift(lift) };
 				}
@@ -3248,6 +3438,7 @@ export class WorkLaneManager {
 					key,
 					actor,
 					at,
+					executionEndUnproven: unprovenExit,
 				});
 				return { jobId, eligible: true as const, dryRun, lift: publicLift(lift) };
 			});
@@ -3341,37 +3532,54 @@ export class WorkLaneManager {
 				if (monitorCaller) {
 					for (const prior of job.attempts.slice(0, -1)) {
 						if (prior.endState !== undefined && !UNPROVEN_ATTEMPT_END_STATES.has(prior.endState)) continue;
-						let terminalReceipt = false;
-						try {
-							const result = await this.#port.status({
-								sessionId: prior.sessionId,
-								repo: job.lane.worktreePath,
-								opRef: prior.opRef,
-							});
-							const correlated =
-								result.operationRef === prior.opRef &&
-								(result.status.clientRef === undefined || result.status.clientRef === prior.opRef);
-							terminalReceipt = correlated && hasTerminalReceipt(result.status);
-						} catch {
-							/* Absence of terminal proof rejects monitor disposal below. */
+						let terminalReceipt = this.#hasPersistedBrokerTerminalReceipt(prior.opRef);
+						if (!terminalReceipt) {
+							try {
+								const result = await this.#port.status({
+									sessionId: prior.sessionId,
+									repo: job.lane.worktreePath,
+									opRef: prior.opRef,
+								});
+								const correlated =
+									result.operationRef === prior.opRef &&
+									(result.status.clientRef === undefined || result.status.clientRef === prior.opRef);
+								terminalReceipt = correlated && hasTerminalReceipt(result.status);
+							} catch {
+								/* Absence of terminal proof rejects monitor disposal below. */
+							}
 						}
 						if (!terminalReceipt) throw new ProtocolError("invalid_params", "dispose execution end unproven");
 					}
 				}
-				let terminal = false;
+				let terminal = this.#hasPersistedBrokerTerminalReceipt(opRef);
 				let operationLive = false;
-				try {
-					const result = await this.#port.status({ sessionId: attempt.sessionId, repo: job.lane.worktreePath, opRef });
-					const correlated =
-						result.operationRef === opRef &&
-						(result.status.clientRef === undefined || result.status.clientRef === opRef);
-					terminal = correlated && hasTerminalReceipt(result.status);
-					operationLive = correlated && (result.status.status === "accepted" || result.status.status === "in_flight");
-				} catch {
-					/* Liveness must independently prove absence below. */
+				let retiredByCutover = false;
+				if (!terminal) {
+					try {
+						const result = await this.#port.status({
+							sessionId: attempt.sessionId,
+							repo: job.lane.worktreePath,
+							opRef,
+						});
+						const correlated =
+							result.operationRef === opRef &&
+							(result.status.clientRef === undefined || result.status.clientRef === opRef);
+						terminal = correlated && hasTerminalReceipt(result.status);
+						operationLive = correlated && (result.status.status === "accepted" || result.status.status === "in_flight");
+					} catch (error) {
+						if (this.#isRetiredSessionAuthorityError(error, attempt.sessionId)) retiredByCutover = true;
+						else if (error instanceof BrokerAuthorityError) throw error;
+						/* Liveness must independently prove absence below. */
+					}
 				}
 				if (!terminal) {
-					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
+					let live: SessionLiveness | undefined;
+					try {
+						live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
+					} catch (error) {
+						if (this.#isRetiredSessionAuthorityError(error, attempt.sessionId)) retiredByCutover = true;
+						else throw error;
+					}
 					const genuinelyLive = operationLive || live?.live === true;
 					if (genuinelyLive) throw new ProtocolError("invalid_params", "dispose execution end unproven");
 					const hostExited = async (): Promise<boolean> => {
@@ -3380,6 +3588,10 @@ export class WorkLaneManager {
 								(await this.#port.hostExited?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath })) === true
 							);
 						} catch (error) {
+							if (this.#isRetiredSessionAuthorityError(error, attempt.sessionId)) {
+								retiredByCutover = true;
+								return false;
+							}
 							if (error instanceof BrokerAuthorityError) throw error;
 							return false;
 						}
@@ -3400,21 +3612,19 @@ export class WorkLaneManager {
 					// host-exit evidence when no correlated terminal receipt exists.
 					const processExited = monitorCaller ? await hostExited() : proven || (await hostExited());
 					if (!processExited) {
+						const disowned =
+							live !== undefined && live.live === undefined && live.disowned === true && live.unprovenDead !== true;
+						const cutoverRetired = retiredByCutover && live === undefined;
 						const disownedOverride =
-							acceptUnprovenExit &&
-							actor === "local-operator" &&
-							!operationLive &&
-							live !== undefined &&
-							live.live === undefined &&
-							live.disowned === true &&
-							live.unprovenDead !== true;
+							acceptUnprovenExit && actor === "local-operator" && !operationLive && (disowned || cutoverRetired);
 						if (!disownedOverride) {
-							const disowned = live?.live === undefined && live?.disowned === true && live.unprovenDead !== true;
 							throw new ProtocolError(
 								"invalid_params",
 								disowned
 									? "dispose execution end unproven: session is disowned by the broker; local operator may retry with acceptUnprovenExit"
-									: "dispose execution end unproven",
+									: cutoverRetired
+										? "dispose execution end unproven: session was retired by a broker cutover; local operator may retry with acceptUnprovenExit"
+										: "dispose execution end unproven",
 							);
 						}
 						unprovenExit = true;
@@ -3507,6 +3717,12 @@ export class WorkLaneManager {
 				admission: { ...admission },
 			};
 		const job = this.#job(name, true)!;
+		if (job?.reclaimedAt !== undefined)
+			throw new ProtocolError("invalid_params", "work lane worktree was reclaimed; use a new lane name", {
+				reasonCode: "lane_reclaimed",
+				name,
+				reclaimedAt: job.reclaimedAt,
+			});
 		const key = workSessionKey(name);
 		const binding = this.#db.bindings.getSessionRecord(key);
 		const attempt = job.attempts.at(-1);
@@ -3931,21 +4147,63 @@ export class WorkLaneManager {
 		}
 		return reason ? ({ steered: false, reason } as const) : last;
 	}
+	#emitDirectiveRecoveryFold(state: DirectiveRecoveryLogState): void {
+		console.error(
+			`${state.message} x${state.count - 1} (identical, first=${new Date(state.firstAt).toISOString()} last=${new Date(state.lastAt).toISOString()})`,
+		);
+	}
+	#noteDirectiveRecoveryUnconfirmed(opRef: string, message: string): void {
+		const now = this.#now();
+		const state = this.#directiveRecoveryLogs.get(opRef);
+		if (!state) {
+			console.error(message);
+			this.#directiveRecoveryLogs.set(opRef, {
+				message,
+				count: 1,
+				emitted: 1,
+				firstAt: now,
+				lastAt: now,
+				lastEmitAt: now,
+			});
+			return;
+		}
+		state.count += 1;
+		state.lastAt = now;
+		if (now - state.lastEmitAt < DIRECTIVE_RECOVERY_LOG_INTERVAL_MS) return;
+		this.#emitDirectiveRecoveryFold(state);
+		state.emitted = state.count;
+		state.lastEmitAt = now;
+	}
+	#flushDirectiveRecoveryLog(opRef: string): void {
+		const state = this.#directiveRecoveryLogs.get(opRef);
+		if (!state) return;
+		this.#directiveRecoveryLogs.delete(opRef);
+		if (state.count > state.emitted) this.#emitDirectiveRecoveryFold(state);
+	}
 	async #reconcileDirectivesForAttempt(
 		runtime: WorkAttemptRuntime,
 		accepted = hasAcceptanceEvidence(runtime),
 	): Promise<void> {
 		const active = this.#activeDirectives(runtime);
-		if (!active.length) return;
+		if (!active.length) {
+			this.#flushDirectiveRecoveryLog(runtime.opRef);
+			return;
+		}
 		const name = runtime.sessionKey.slice(WORK_SESSION_PREFIX.length);
 		// Public steer waits on this recovery. Target only the attempt we adopted.
 		try {
 			const result = await this.#deliverDirectives(name, runtime.opRef, active, "recovery_reconciliation", accepted);
-			if (result.steered) return;
+			if (result.steered) {
+				this.#flushDirectiveRecoveryLog(runtime.opRef);
+				return;
+			}
 		} catch {
 			// Uncertain delivery must not prevent observation of the live attempt.
 		}
-		console.error(`work_directive_recovery_unconfirmed opRef=${runtime.opRef} lane=${name}`);
+		this.#noteDirectiveRecoveryUnconfirmed(
+			runtime.opRef,
+			`work_directive_recovery_unconfirmed opRef=${runtime.opRef} lane=${name}`,
+		);
 	}
 	async steer(params: unknown): Promise<WorkSteerResult> {
 		const name = parseName(params);
@@ -4088,6 +4346,7 @@ export class WorkLaneManager {
 					if (this.#db.work.workAttemptGet(opRef)?.settledAt !== null) {
 						this.#observers.delete(opRef);
 						this.#failures.delete(opRef);
+						this.#flushDirectiveRecoveryLog(opRef);
 						return;
 					}
 					// The lane was rebound under this observer: it can never write again,
@@ -4121,6 +4380,7 @@ export class WorkLaneManager {
 		void this.#disposeObserver(observer);
 		if (this.#observers.get(opRef) === observer) this.#observers.delete(opRef);
 		this.#failures.delete(opRef);
+		this.#flushDirectiveRecoveryLog(opRef);
 	}
 	/** Revoke callbacks immediately; dispose relays without waiting on our own tick. */
 	#disposeObserver(observer: Observer): Promise<void> {
@@ -5372,13 +5632,14 @@ export class WorkLaneManager {
 			if (outcome.cause === "aborted") return undefined;
 			// The check's own failure never holds the lane: settle as if it had not run.
 			const detail = outcome.detail ? ` reason=${logDetail(outcome.detail)}` : "";
+			const containment = outcome.containment === "incomplete" ? "_containment_incomplete" : "";
 			if (outcome.cause === "abnormal_exit") {
 				const exit = outcome.exitCode ?? "unknown";
 				console.error(`completion_check_error ${subject} exit=${exit}${detail}`);
-				return { kind: "settle", token: `completion_check_error exit=${exit}` };
+				return { kind: "settle", token: `completion_check_error exit=${exit}${containment}` };
 			}
 			console.error(`completion_check_${outcome.cause} ${subject}${detail}`);
-			return { kind: "settle", token: `completion_check_${outcome.cause}` };
+			return { kind: "settle", token: `completion_check_${outcome.cause}${containment}` };
 		}
 		let retries: number;
 		try {
@@ -5431,6 +5692,7 @@ export class WorkLaneManager {
 		await this.#disposeObserver(observer);
 		if (this.#observers.get(opRef) === observer) this.#observers.delete(opRef);
 		this.#failures.delete(opRef);
+		this.#flushDirectiveRecoveryLog(opRef);
 	}
 	/**
 	 * Reads the attempt's last spoken assistant row when its operation-owned result
@@ -7128,6 +7390,8 @@ export class WorkLaneManager {
 		});
 	}
 	async #recover(): Promise<void> {
+		await this.#options.lanes.recoverFenceJournals();
+		if (this.#stopped) return;
 		this.#db.reconcileLaneReportSources();
 		this.#recoverAnswers();
 		for (const laneKey of this.#db.work.laneJobRecoveryKeys()) {
@@ -7521,6 +7785,7 @@ export class WorkLaneManager {
 			await this.#queueDrain;
 			await this.#detachObservers();
 			await this.#recovery;
+			for (const opRef of [...this.#directiveRecoveryLogs.keys()]) this.#flushDirectiveRecoveryLog(opRef);
 			await lanesStopped;
 			owners.delete(this.#db);
 		})();
@@ -7591,6 +7856,16 @@ const OWNER_DIRECTIVE_SCOPE = "owner";
 const DIRECTIVE_KEY_PREFIX = "work_directive:";
 const DELIVERY_KEY_PREFIX = "work_delivery:";
 const DIRECTIVE_RETRY_MS = 250;
+/** How often an ongoing directive-recovery failure re-emits a cumulative folded count. */
+export const DIRECTIVE_RECOVERY_LOG_INTERVAL_MS = 5 * 60_000;
+interface DirectiveRecoveryLogState {
+	readonly message: string;
+	count: number;
+	emitted: number;
+	readonly firstAt: number;
+	lastAt: number;
+	lastEmitAt: number;
+}
 // New IDs stay 8-hex for rollback compatibility with the base removal validator;
 // 32-hex remains accepted so intermediate persisted IDs can still be removed.
 const DIRECTIVE_ID = /^wd-(?:[0-9a-f]{8}|[0-9a-f]{32})$/;
@@ -8510,7 +8785,39 @@ type CreatedRepoWorktree = {
 	readonly worktreePath: string;
 	readonly repositoryPath: string;
 	readonly baseSha: string;
+	/** Branch name the base resolved through; absent for SHA or tag bases. */
+	readonly baseBranchRef?: string;
+	readonly integrationUrl?: string;
 };
+/**
+ * The branch name a resolved base belongs to: the exact resolved ref must be
+ * `refs/heads/<ref>` and point at the same commit the base resolved to. A
+ * short name shadowed by a tag (or any other ref kind), including a same-name
+ * tag/branch pointing at the same commit, keeps the base unrecorded, so
+ * reclamation fails closed instead of recording branch provenance for a tag
+ * and later fetching an unrelated branch tip.
+ */
+async function branchWithSha(repositoryPath: string, baseRef: string): Promise<string | undefined> {
+	if (baseRef.startsWith("refs/") && !baseRef.startsWith("refs/heads/")) return undefined;
+	const branchName = baseRef.startsWith("refs/heads/") ? baseRef.slice("refs/heads/".length) : baseRef;
+	if (!isValidIntegrationRef(branchName)) return undefined;
+	const targetRef = `refs/heads/${branchName}`;
+	// Preserve the namespace Git actually resolved: `v1` with both tag and
+	// branch resolves ambiguously (or to the tag), never infer branch provenance
+	// from SHA equality against an independently looked-up refs/heads/v1.
+	const resolvedRef = await runGit(["rev-parse", "--symbolic-full-name", "--verify", "--quiet", baseRef], {
+		cwd: repositoryPath,
+	});
+	if (resolvedRef.exitCode !== 0 || resolvedRef.stdout.trim() !== targetRef) return undefined;
+	const baseSha = (
+		await runGit(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`], { cwd: repositoryPath })
+	).stdout.trim();
+	if (!/^[0-9a-f]{40}$/.test(baseSha)) return undefined;
+	const branchSha = (
+		await runGit(["rev-parse", "--verify", "--quiet", `${targetRef}^{commit}`], { cwd: repositoryPath })
+	).stdout.trim();
+	return branchSha === baseSha ? branchName : undefined;
+}
 
 function resolveLocalRemoteUrl(sourceRepository: string, remoteUrl: string): string {
 	const windowsDrivePath = /^[A-Za-z]:/.test(remoteUrl);
@@ -8568,6 +8875,7 @@ async function createWorktreeFromRepo(
 	const lanesDir = join(absoluteLaneRoot, "lanes");
 	let worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
 	const isRemote = isGitRemoteUrl(repo);
+	let integrationUrl = isRemote ? credentialFreeIntegrationUrl(repo) : undefined;
 	let sourceRepository = repo;
 	let sourceHasOrigin = false;
 	const repositoryPath = managedLaneRepositoryPath(absoluteLaneRoot, laneName);
@@ -8674,6 +8982,7 @@ async function createWorktreeFromRepo(
 					.filter(Boolean)
 					.map((url) => resolveLocalRemoteUrl(sourceRepository, url));
 				sourceHasOrigin = fetchUrls.length > 0;
+				integrationUrl = fetchUrls[0] === undefined ? undefined : credentialFreeIntegrationUrl(fetchUrls[0]);
 				for (const [index, fetchUrl] of fetchUrls.entries()) {
 					const setFetchUrl = await runGit(
 						index === 0
@@ -8808,6 +9117,19 @@ async function createWorktreeFromRepo(
 				repo,
 			});
 		}
+		// A full origin remote-tracking ref is the same integration branch as
+		// `origin/<branch>`; normalize before worktree creation so provenance is
+		// persisted for the exact branch rather than lost as an unknown ref.
+		if (baseRef.startsWith("refs/remotes/origin/")) {
+			const branch = baseRef.slice("refs/remotes/origin/".length);
+			if (!isValidIntegrationRef(branch)) {
+				throw new ProtocolError("invalid_params", "base must be a branch, tag, or commit ref", {
+					reasonCode: "repo_base_invalid",
+					repo,
+				});
+			}
+			baseRef = `origin/${branch}`;
+		}
 		if (baseRef.startsWith("origin/")) {
 			const localBranch = `refs/heads/${baseRef.slice("origin/".length)}`;
 			let fetchedRemoteTrackingBase = false;
@@ -8851,6 +9173,12 @@ async function createWorktreeFromRepo(
 			});
 		}
 
+		// The integration branch is the ref the base actually resolved through:
+		// a branch name (possibly rewritten from `origin/<branch>`), never a
+		// SHA or tag. The reclaimer re-fetches exactly this remote branch ref,
+		// so only a clean ref name that also resolves as refs/heads/<name> is
+		// recorded; SHA and tag bases stay unrecorded and fail closed later.
+		const baseBranchRef = await branchWithSha(repositoryPath, baseRef);
 		const baseResult = await runGit(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`], {
 			cwd: repositoryPath,
 			timeoutMs: timeouts.local,
@@ -8875,10 +9203,30 @@ async function createWorktreeFromRepo(
 				repo,
 			});
 		}
+		// Only persist landing provenance that reclaim proof will accept: a local
+		// origin is kept only when it is a bare repository, never a mutable
+		// non-bare checkout whose local merge was never pushed upstream. A local
+		// input without a safe configured origin falls back to its own actual
+		// bare-repository target; non-bare paths still stay unrecorded.
+		const configuredProofIntegrationUrl =
+			integrationUrl === undefined
+				? undefined
+				: await integrationProofUrl(integrationUrl, { timeoutMs: timeouts.local });
+		const localTargetProofIntegrationUrl =
+			!isRemote && configuredProofIntegrationUrl === undefined
+				? await integrationProofUrl(sourceRepository, { timeoutMs: timeouts.local })
+				: undefined;
+		const proofIntegrationUrl = configuredProofIntegrationUrl ?? localTargetProofIntegrationUrl;
 		return {
 			worktreePath,
 			repositoryPath,
 			baseSha,
+			// Record the exact ref the base resolved through so reclamation later
+			// fetches the lane's own integration branch instead of guessing. A
+			// SHA or tag base resolves through a raw sha, not a branch, and stays
+			// unrecorded: the reclaimer then fails closed (issue #834 review).
+			...(baseBranchRef !== undefined ? { baseBranchRef } : {}),
+			...(proofIntegrationUrl !== undefined ? { integrationUrl: proofIntegrationUrl } : {}),
 		};
 	} catch (error) {
 		let partialWorktreeCleanupFailed = false;

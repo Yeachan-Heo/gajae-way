@@ -36,6 +36,12 @@ $HOME/.local/bin/gajaeway up --engine agy --open
 
 Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). On a fresh home, `$HOME/.local/bin/gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
 
+**Prefer an app?** On an Apple Silicon Mac, one line installs a window that issues gajaes, each in its own VM, on your own Linux server over SSH, or on Kubernetes. See [Fleet](docs/deployment.md#fleet-one-isolated-machine-per-gajae).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
+```
+
 > **Existing configuration:** `gajaeway up` forwards setup flags (`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`) to setup only when `$GAJAEWAY_HOME/config.json` is missing; with an existing configuration those flags are ignored. To change the configuration, run `gajaeway setup --engine agy --open` first, then `gajaeway up` to start or reconcile the stack.
 
 <details>

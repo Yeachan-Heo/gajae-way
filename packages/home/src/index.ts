@@ -2,6 +2,7 @@ export { formatBrokerCredentialWarning, uniqueCredentialProviders } from "./cred
 export { type HomeLayout, homeLayout, LEASE_NAMES, type LeaseName } from "./layout";
 export {
 	acquireLease,
+	acquirePathGuard,
 	exitOnLeaseHeld,
 	type FileLock,
 	type Lease,
@@ -10,10 +11,12 @@ export {
 	type LeaseOwner,
 	leaseHeld,
 	openProcessOwnershipHandle,
+	type PathGuard,
 	type ProcessOwnershipHandle,
 	readLeaseOwner,
 	tryLockFile,
 } from "./lease";
+export { listDarwinChildPids } from "./process-tree";
 export {
 	clearGatewayServingMarker,
 	type GatewayServingMarker,

@@ -63,6 +63,8 @@ export {
 	isSilentOutput,
 	isWorkRefusalCause,
 	type LaneCapacityDetail,
+	type LaneDiskView,
+	type LaneWriterContainmentView,
 	type MemoryAuditResult,
 	type MemoryAutolinkResult,
 	type MemoryOperationAccepted,

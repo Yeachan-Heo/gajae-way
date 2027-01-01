@@ -7,6 +7,7 @@ import { homeLayout } from "@gajae-gateway/home";
 import type { ChatMessagePayload, ChatProgressPayload, Frame } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { SecretGuard, type SecretSources, secretSourcesFromEnv } from "../src/guard/secret-guard";
+import { mainThreadActivityBuffer, readMainThreadOperation } from "../src/main-thread-activity";
 import {
 	activeSessionPrincipalTokens,
 	sessionPrincipalToken,
@@ -699,4 +700,32 @@ test("integration: a persona reply leaves the gateway socket redacted", async ()
 	expect(raw).not.toContain(fake.anthropic);
 	expect(logs).toContain("secret_guard_redacted event=chat.message kinds=known_secret:2,anthropic_key:1");
 	expect(systemPrompt).toContain("Never reveal secret values");
+});
+
+test("SecretGuard refresh publishes main-thread activity for watchdog attribution (#1047)", () => {
+	const seenDuringCollect: Array<string | undefined> = [];
+	const seenDuringLog: Array<string | undefined> = [];
+	const guard = new SecretGuard(
+		{
+			files: [],
+			envNames: [],
+			env: {},
+			dynamicValues: () => {
+				seenDuringCollect.push(readMainThreadOperation(mainThreadActivityBuffer(), Date.now())?.name);
+				return ["opaque-refresh-watchdog-secret-123456"];
+			},
+		},
+		{
+			reloadMs: 0,
+			log: () => {
+				seenDuringLog.push(readMainThreadOperation(mainThreadActivityBuffer(), Date.now())?.name);
+			},
+		},
+	);
+	expect(guard.redact("opaque-refresh-watchdog-secret-123456").text).toBe("[REDACTED:known_secret]");
+	expect(seenDuringCollect.length).toBeGreaterThanOrEqual(1);
+	expect(seenDuringCollect.every((name) => name === "secret_guard.collect_values")).toBe(true);
+	expect(seenDuringLog.length).toBeGreaterThanOrEqual(1);
+	expect(seenDuringLog.every((name) => name === "secret_guard.refresh")).toBe(true);
+	expect(readMainThreadOperation(mainThreadActivityBuffer(), Date.now())).toBeUndefined();
 });

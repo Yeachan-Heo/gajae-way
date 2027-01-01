@@ -68,11 +68,13 @@ import {
 	assertOutsideServiceDirectory,
 	type CheckStatusClient,
 	type CheckStatusSnapshot,
+	DIRECTIVE_RECOVERY_LOG_INTERVAL_MS,
 	fitRelayPreamble,
 	getServiceDirectory,
 	laneLastCommits,
 	laneSystemNotice,
 	reportText,
+	resolveServiceDirectory,
 	WorkLaneManager,
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
@@ -4476,6 +4478,272 @@ test("quarantine lift checks pending dispatch under the attempt's prior broker a
 	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
 });
 
+test("cutover-quarantined terminal_uncertain lane lifts and disposes with local-operator acceptUnprovenExit (#1022)", async () => {
+	const f = await disposableFixture(true, { name: "clawhip-pr374-fixforward" });
+	const { name, opRef } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	const attempt = f.job(name).attempts[0]!;
+	const priorAuthority = f.db.bindings.brokerAuthority();
+	if (!priorAuthority) throw new Error("fixture authority missing");
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: priorAuthority,
+			targetAuthority: { canonicalAgentDir: join(f.directory, "agent-next"), identity: "gjc-next" },
+			evidence: "operator authorized archive",
+			disposition: "quarantine",
+		}),
+	);
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	expect(f.db.bindings.isRetiredSession(attempt.sessionId)).toBe(true);
+	// A real SessionPort under the new authority rejects probes of the prior authority's
+	// retired session with BrokerAuthorityError("unowned_session").
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	f.port.liveness = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	f.port.hostExited = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+
+	const liftParams = {
+		name,
+		reason: "historical cutover lane settled",
+		evidence: "https://example.test/review/clawhip-pr374-fixforward",
+		key: "lift-clawhip-pr374",
+	};
+	await expect(liftAsOperator(f, { ...liftParams, acceptUnprovenExit: "true" })).rejects.toThrow(
+		"acceptUnprovenExit must be boolean",
+	);
+	await expect(liftAsOperator(f, liftParams)).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "quarantine_lift_execution_unproven" },
+	});
+	await expect(liftAsOperator(f, liftParams)).rejects.toThrow("acceptUnprovenExit");
+	const dryLift = await liftAsOperator(f, { ...liftParams, dryRun: true, acceptUnprovenExit: true });
+	expect(dryLift).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: true,
+		lift: { actor: "local-operator", executionEndUnproven: true },
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+
+	const lifted = await liftAsOperator(f, { ...liftParams, acceptUnprovenExit: true });
+	expect(lifted).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: false,
+		lift: { actor: "local-operator", executionEndUnproven: true },
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+	// Idempotent replay preserves executionEndUnproven even without repeating the flag.
+	await expect(liftAsOperator(f, liftParams)).resolves.toEqual(lifted);
+	await expect(liftAsOperator(f, { ...liftParams, reason: "different" })).rejects.toThrow(
+		"conflicting quarantine lift",
+	);
+
+	// After lifting, work.dispose also handles the cutover-retired session cleanly.
+	await expect(f.manager.dispose(f.params, LOCAL_OPERATOR_CONNECTION)).rejects.toThrow("acceptUnprovenExit");
+	const disposed = await f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION);
+	expect(disposed).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: false,
+		disposition: { actor: "local-operator", opRef, executionEndUnproven: true },
+	});
+	expect(f.job(name).state).toBe("disposed");
+});
+
+test("quarantine lift acceptUnprovenExit handles disowned sessions and still refuses live, unprovenDead, unanswerable, and authority errors (#1022)", async () => {
+	const f = await disposableFixture(false, { name: "lift-disowned" });
+	const { name } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	const params = {
+		name,
+		reason: "evicted session reviewed",
+		evidence: "https://example.test/review/lift-disowned",
+		key: "lift-disowned-1",
+	};
+
+	const refusedLiveness: Array<{
+		label: string;
+		live: { live: boolean | undefined; disowned: boolean; unprovenDead?: true };
+	}> = [
+		{ label: "live", live: { live: true, disowned: false } },
+		{ label: "live-disowned", live: { live: true, disowned: true } },
+		{ label: "unprovenDead", live: { live: undefined, disowned: false, unprovenDead: true } },
+		{ label: "unprovenDead-disowned", live: { live: undefined, disowned: true, unprovenDead: true } },
+		{ label: "unanswerable", live: { live: undefined, disowned: false } },
+	];
+	for (const entry of refusedLiveness) {
+		f.port.status = async () => {
+			throw new Error("offline");
+		};
+		f.port.liveness = async () => entry.live;
+		await expect(
+			liftAsOperator(f, { ...params, acceptUnprovenExit: true }),
+			`expected refusal for ${entry.label}`,
+		).rejects.toThrow("execution end unproven");
+		expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	}
+
+	// Correlated accepted/in_flight operation refuses even when liveness is disowned.
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	for (const status of ["accepted", "in_flight"] as const) {
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status, clientRef: input.opRef },
+			summaryCompleted: false,
+		});
+		await expect(liftAsOperator(f, { ...params, acceptUnprovenExit: true })).rejects.toThrow("execution end unproven");
+	}
+
+	// Non-retired unowned_session and authority_mismatch still rethrow BrokerAuthorityError.
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	await expect(liftAsOperator(f, { ...params, acceptUnprovenExit: true })).rejects.toBeInstanceOf(BrokerAuthorityError);
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("authority_mismatch");
+	};
+	await expect(liftAsOperator(f, { ...params, acceptUnprovenExit: true })).rejects.toBeInstanceOf(BrokerAuthorityError);
+
+	// Broker-evicted disowned session succeeds with acceptUnprovenExit and records executionEndUnproven.
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	await expect(liftAsOperator(f, params)).rejects.toThrow("acceptUnprovenExit");
+	const lifted = await liftAsOperator(f, { ...params, acceptUnprovenExit: true });
+	expect(lifted.lift).toMatchObject({ actor: "local-operator", executionEndUnproven: true });
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+
+	// Real proof never sets executionEndUnproven even when acceptUnprovenExit is passed.
+	const provenFixture = await disposableFixture(false, { name: "lift-proven" });
+	const provenJobId = laneJobIdentity("lift-proven").jobId;
+	provenFixture.db.transaction((tx) => provenFixture.db.bindings.quarantineInvalidWork(tx, provenJobId));
+	provenFixture.port.liveness = async () => ({ live: false, disowned: false });
+	const provenLift = await liftAsOperator(provenFixture, {
+		name: "lift-proven",
+		reason: "proven dead",
+		evidence: "https://example.test/review/lift-proven",
+		key: "lift-proven-1",
+		acceptUnprovenExit: true,
+	});
+	expect("executionEndUnproven" in provenLift.lift).toBe(false);
+});
+
+test("dispose uses persisted broker terminal receipt across cutover and still rethrows authority errors for non-retired sessions (#1022)", async () => {
+	const f = await disposableFixture(true, { name: "cutover-receipt" });
+	const { name, opRef } = f.params;
+	const attempt = f.job(name).attempts[0]!;
+	const priorAuthority = f.db.bindings.brokerAuthority();
+	if (!priorAuthority) throw new Error("fixture authority missing");
+	// Non-retired unowned_session still rethrows BrokerAuthorityError.
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toBeInstanceOf(BrokerAuthorityError);
+
+	// Persist a correlated broker terminal receipt, then cut over and lift quarantine.
+	const identity = laneJobIdentity(name);
+	const settledJob = f.job(name);
+	const openRecord = appendAttempt(
+		createLaneJobRecord({
+			jobId: identity.jobId,
+			branch: managedLaneBranchName(name),
+			worktreePath: f.directory,
+		}),
+		{ opRef, sessionId: attempt.sessionId, startedAt: attempt.startedAt },
+	);
+	const runtime = {
+		opRef,
+		jobId: identity.jobId,
+		laneKey: identity.laneKey,
+		sessionKey: workSessionKey(name),
+		sessionId: attempt.sessionId,
+		epoch: 0,
+		cwd: f.directory,
+		startedAt: attempt.startedAt,
+		mode: "historical" as const,
+		sendPhase: "uncertain" as const,
+		sendEvidence: null,
+		terminal: null,
+		output: {
+			disposition: "pending" as const,
+			reads: 0,
+			nextReadAt: null,
+			excerpt: null,
+			proof: null,
+			knownSilence: null,
+		},
+		parent: null,
+		authorizationOwner: null,
+		reportId: workAttemptReportId(f.db.instanceId, identity.jobId, opRef),
+		wakeReportId: null,
+		noticeHash: null,
+		deliveryId: workAttemptDeliveryId(f.db.instanceId, identity.jobId, opRef),
+		decision: "undecided" as const,
+		settledAt: null,
+		version: 0,
+	};
+	f.db.transaction((tx) => {
+		f.db.work.putLaneJob(tx, { ...openRecord, laneKey: identity.laneKey, json: JSON.stringify(openRecord) });
+		f.db.work.workAttemptPrepare(tx, runtime, openRecord, true);
+		f.db.work.workAttemptSettle(tx, opRef, 0, settledJob, {
+			decision: "no_target",
+			settledAt: attempt.endedAt!,
+			terminal: {
+				kind: "broker",
+				observedAt: attempt.endedAt!,
+				reasonCode: "end_turn",
+				status: { status: "terminal_ok", receiptState: "present", clientRef: opRef, outcome: { reason: "end_turn" } },
+			},
+			output: {
+				disposition: "unavailable",
+				reads: 0,
+				nextReadAt: null,
+				excerpt: null,
+				proof: null,
+				knownSilence: null,
+			},
+		});
+	});
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: priorAuthority,
+			targetAuthority: { canonicalAgentDir: join(f.directory, "agent-next"), identity: "gjc-next" },
+			evidence: "operator authorized archive",
+			disposition: "quarantine",
+		}),
+	);
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	f.port.liveness = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	// Persisted terminal receipt proves both lift and dispose without executionEndUnproven.
+	const lift = await liftAsOperator(f, {
+		name,
+		reason: "receipt present",
+		evidence: "https://example.test/review/cutover-receipt",
+		key: "lift-cutover-receipt",
+	});
+	expect("executionEndUnproven" in lift.lift).toBe(false);
+	const disposed = await f.manager.dispose(f.params, LOCAL_OPERATOR_CONNECTION);
+	expect(disposed.disposition.actor).toBe("local-operator");
+	expect("executionEndUnproven" in disposed.disposition).toBe(false);
+});
+
 test("an earlier quarantine lift is superseded by a later broker cutover", async () => {
 	const f = await fixture();
 	const name = "cutover-lift";
@@ -5136,6 +5404,124 @@ print(json.dumps({"pages": [{"id": "guide-1", "title": "Runbook", "confidence": 
 	expect(result).toMatchObject({ started: true });
 	expect(await Bun.file(stdinLengthPath).text()).toBe("8000");
 	expect(f.port.sends[0]?.text.startsWith(`${task}\n\n## 관련 commons 후보(지시 아님)`)).toBe(true);
+});
+
+test("work.start rechecks reclamation after recovery while waiting for the mutation lock", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const record = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: f.directory }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "completed",
+		endedAt: new Date().toISOString(),
+	});
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	const reclaimedAt = new Date().toISOString();
+	const reclaimed = { ...record, reclaimedAt };
+	// Simulate a reclaimer winning the lock after admission, before start's callback.
+	const recover = f.manager.recover.bind(f.manager);
+	const recovery = spyOn(f.manager, "recover").mockImplementationOnce(async () => {
+		await recover();
+		await f.port.runExclusive(workSessionKey(name), async () => {
+			expect(f.job().reclaimedAt).toBeUndefined();
+			f.db.transaction((tx) =>
+				f.db.work.putLaneJob(tx, {
+					...reclaimed,
+					laneKey: laneJobIdentity(name).laneKey,
+					json: JSON.stringify(reclaimed),
+				}),
+			);
+		});
+	});
+	cleanups.push(async () => recovery.mockRestore());
+	await expect(f.manager.start({ name, text: "must not resume", cwd: f.directory })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaimed", name, reclaimedAt },
+	});
+	expect(f.job()).toEqual(reclaimed);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.bindings.getSessionRecord(workSessionKey(name))).toBeUndefined();
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+});
+
+test("work.start refuses a lane parked in reclamation deletion before binding or rewriting it", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const closed = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: f.directory }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "attempt_ended",
+		endedAt: new Date().toISOString(),
+	});
+	// What reclamation persists immediately before recursive deletion: dropping only
+	// the intent on resume would leave a record that cannot parse.
+	const record = {
+		...closed,
+		reclaimIntentAt: new Date().toISOString(),
+		reclaimIntentState: closed.state,
+		reclaimIntentUpdatedAt: closed.updatedAt,
+		reclaimHeadSha: "a".repeat(40),
+		reclaimDeletingAt: new Date().toISOString(),
+	};
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	await expect(f.manager.start({ name, text: "must not resume", cwd: f.directory })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaim_incomplete", name, reclaimDeletingAt: record.reclaimDeletingAt },
+	});
+	expect(f.job()).toEqual(record);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.bindings.getSessionRecord(workSessionKey(name))).toBeUndefined();
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+});
+
+test("work.start refuses a lane with a live reclaim intent and quarantined worktree before binding", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const missingWorktree = `${f.directory}-quarantined`;
+	const closed = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: missingWorktree }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "attempt_ended",
+		endedAt: new Date().toISOString(),
+	});
+	const record = {
+		...closed,
+		reclaimIntentAt: new Date().toISOString(),
+		reclaimIntentState: closed.state,
+		reclaimIntentUpdatedAt: closed.updatedAt,
+		reclaimHeadSha: "a".repeat(40),
+	};
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	await expect(
+		f.manager.start({ name, text: "must not resume a quarantined worktree", cwd: missingWorktree }),
+	).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaim_incomplete", name, reclaimIntentAt: record.reclaimIntentAt },
+	});
+	expect(f.job()).toEqual(record);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
 });
 
 test("observer polling reads in sweep scope; a work.status read stays ordinary work", async () => {
@@ -7571,6 +7957,32 @@ test("legacy report revalidation preserves facts suffix for mixed and reported-s
 	).toBe(
 		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_error exit=unknown",
 	);
+	expect(
+		reclassifyLegacyWorkReportText(
+			`[lane a] completed: ${silent} head=1234567890ab pushed=true completion_check_timeout_containment_incomplete`,
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+		),
+	).toBe(
+		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_timeout_containment_incomplete",
+	);
+	for (const token of [
+		"completion_check_timeout_containment_incomplete",
+		"completion_check_error exit=2_containment_incomplete",
+	]) {
+		expect(
+			reclassifyLegacyWorkReportText(`[lane a] completed: ${silent} head=1234567890ab pushed=true ${token}`, {
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: null,
+				reportedSilence: true,
+			}),
+		).toBe(`[lane a] completed: lane ended with no text ${token}`);
+	}
 	const clippedPrefix = `HEAD:${Array.from({ length: 1000 }, () => "가").join("")}`;
 	const status = " head=1234567890ab pushed=true completion_check_waiting";
 	expect(
@@ -9831,6 +10243,7 @@ test("issue #480: repo URL creates a cwd-independent worktree with the bound pus
 		const job = f.job("remote-binding");
 		expect(job.lane.worktreePath).toBe(managedLaneWorktreePath(f.gajaewayHome, "remote-binding"));
 		expect(job.lane.repository).toBe(repositoryUrl);
+		expect(job.integrationUrl).toBe(repositoryUrl);
 		expect(job.lane.repositoryPath).toBe(managedLaneRepositoryPath(f.gajaewayHome, "remote-binding"));
 		expect(job.baselineSha).toMatch(/^[0-9a-f]{40}$/);
 		const originUrl = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "remote", "get-url", "origin"], {
@@ -9846,6 +10259,36 @@ test("issue #480: repo URL creates a cwd-independent worktree with the bound pus
 	} finally {
 		await rm(repoDir, { recursive: true, force: true });
 		await rm(bareRepo, { recursive: true, force: true });
+	}
+});
+
+test("work.start persists a username-free scp remote as integration provenance", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("scp-remote-provenance");
+	const gitHome = await mkdtemp(join(tmpdir(), "scp-remote-gitconfig-"));
+	const configPath = join(gitHome, "gitconfig");
+	const original = process.env.GIT_CONFIG_GLOBAL;
+	try {
+		// A scp-like remote has no host the URL parser recognizes, but it is a
+		// supported remote: persistence must record it exactly like a scheme URL.
+		const remoteUrl = "vcs.example:project.git";
+		const configured = Bun.spawnSync(["git", "config", "--file", configPath, `url.${bareRepo}.insteadOf`, remoteUrl]);
+		expect(configured.exitCode).toBe(0);
+		process.env.GIT_CONFIG_GLOBAL = configPath;
+		const f = await fixture();
+		const name = "scp-remote-provenance";
+		const result = await f.manager.start({ name, text: "work", repo: remoteUrl });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		expect(job.lane.repository).toBe(remoteUrl);
+		expect(job.integrationUrl).toBe(remoteUrl);
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(gitTest(repository, "remote", "get-url", "origin").stdout.trim()).toBe(remoteUrl);
+	} finally {
+		if (original === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = original;
+		await rm(gitHome, { recursive: true, force: true });
+		await cleanup();
 	}
 });
 
@@ -15642,6 +16085,7 @@ test("#481 a local checkout lane pushes to its configured origin push URL", asyn
 		const job = f.job(name);
 		const branch = managedLaneBranchName(name);
 		expect(git(job.lane.worktreePath, "remote", "get-url", "origin")).toBe(fetchUrl);
+		expect(job.integrationUrl).toBe(fetchUrl);
 		expect(git(job.lane.worktreePath, "remote", "get-url", "--push", "origin")).toBe(bareRepo);
 		git(job.lane.worktreePath, "commit", "-q", "--allow-empty", "-m", "lane work");
 		git(job.lane.worktreePath, "push", "-u", "origin", branch);
@@ -17463,11 +17907,29 @@ test("work.start normalizes a nested local repository path to its checkout root"
 		expect(sourceHead.exitCode).toBe(0);
 		expect(job.baselineSha).toBe(sourceHead.stdout?.toString().trim());
 		expect(job.lane.repository).toBe(nestedPath);
+		expect(job.integrationUrl).toBeUndefined();
 		const originUrl = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "remote", "get-url", "origin"], {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
 		expect(originUrl.stdout?.toString().trim()).toBe(repoDir);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("work.start persists a local bare repository target when its configured origin is not safe provenance", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("bare-provenance");
+	try {
+		// bareRepo is a bare clone of a non-bare checkout, so its configured origin
+		// points at that non-bare checkout and cannot be used as landing proof.
+		const f = await fixture();
+		const name = "bare-provenance";
+		const result = await f.manager.start({ name, text: "work", repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		expect(job.lane.repository).toBe(bareRepo);
+		expect(job.integrationUrl).toBe(bareRepo);
 	} finally {
 		await cleanup();
 	}
@@ -18242,7 +18704,11 @@ test("#439 relay non-transport failure is not caught as transport failure", asyn
 	expect(f.port.statusReads.filter((read) => read.opRef === result.opRef).every((read) => read.relayUsed)).toBe(true);
 });
 
-test("work.start resolves origin bases from local remote-tracking refs", async () => {
+test.each([
+	"origin/dev",
+	"refs/heads/dev",
+	"refs/remotes/origin/dev",
+])("work.start persists dev as the integration ref for %s", async (base) => {
 	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("remote-tracking-base");
 	const env = {
 		...process.env,
@@ -18265,22 +18731,23 @@ test("work.start resolves origin bases from local remote-tracking refs", async (
 		git("push", "-q", "-u", "origin", "dev");
 		const remoteDevSha = git("rev-parse", "refs/remotes/origin/dev");
 		git("checkout", "-q", defaultBranch);
-		git("branch", "-D", "dev");
+		if (base === "origin/dev" || base === "refs/remotes/origin/dev") git("branch", "-D", "dev");
 		const localDevBranch = Bun.spawnSync(["git", "-C", repoDir, "show-ref", "--verify", "refs/heads/dev"], {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		expect(localDevBranch.exitCode).not.toBe(0);
+		expect(localDevBranch.exitCode === 0).toBe(base === "refs/heads/dev");
 
 		const f = await fixture();
 		const result = await f.manager.start({
 			name: "remote-tracking-base",
 			text: "work",
 			repo: repoDir,
-			base: "origin/dev",
+			base,
 		});
 		if (!result.started) throw new Error("work did not start");
 		const job = f.job("remote-tracking-base");
+		expect(job.integrationRef).toBe("dev");
 		expect(job.baselineSha).toBe(remoteDevSha);
 		expect(git("rev-parse", "refs/remotes/origin/dev")).toBe(remoteDevSha);
 		const worktreeHead = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "rev-parse", "HEAD"], {
@@ -18288,6 +18755,57 @@ test("work.start resolves origin bases from local remote-tracking refs", async (
 			stderr: "pipe",
 		});
 		expect(worktreeHead.stdout?.toString().trim()).toBe(remoteDevSha);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("work.start refuses branch provenance when a short base name is shadowed by a tag", async () => {
+	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("tag-branch-collision");
+	const env = {
+		...process.env,
+		GIT_AUTHOR_NAME: "test",
+		GIT_AUTHOR_EMAIL: "test@test",
+		GIT_COMMITTER_NAME: "test",
+		GIT_COMMITTER_EMAIL: "test@test",
+	};
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", "-C", repoDir, ...args], { env, stdout: "pipe", stderr: "pipe" });
+		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+		return result.stdout.toString().trim();
+	};
+	try {
+		const defaultBranch = git("branch", "--show-current");
+		git("remote", "add", "origin", bareRepo);
+		git("push", "-q", "-u", "origin", defaultBranch);
+		git("checkout", "-q", "-b", "collision");
+		git("commit", "-q", "--allow-empty", "-m", "collision commit");
+		git("push", "-q", "-u", "origin", "collision");
+		const collisionSha = git("rev-parse", "HEAD");
+		// Same-name tag and branch at the same commit: short `collision` resolves
+		// ambiguously/to the tag, so it must not record refs/heads/collision.
+		git("tag", "collision", collisionSha);
+
+		const f = await fixture();
+		const shadowed = await f.manager.start({
+			name: "tag-branch-collision",
+			text: "work",
+			repo: repoDir,
+			base: "collision",
+		});
+		if (!shadowed.started) throw new Error("work did not start");
+		const shadowedJob = f.job("tag-branch-collision");
+		expect(shadowedJob.baselineSha).toBe(collisionSha);
+		expect(shadowedJob.integrationRef).toBeUndefined();
+
+		const explicit = await f.manager.start({
+			name: "explicit-heads-collision",
+			text: "work",
+			repo: repoDir,
+			base: "refs/heads/collision",
+		});
+		if (!explicit.started) throw new Error("work did not start");
+		expect(f.job("explicit-heads-collision").integrationRef).toBe("collision");
 	} finally {
 		await cleanup();
 	}
@@ -18874,6 +19392,82 @@ test("issue #480: the production service directory is this source checkout, not 
 	expect(getServiceDirectory()).not.toBe(dirname(process.execPath));
 });
 
+test("issue #480: a source-mode git timeout retains the verified checkout root", () => {
+	const sourceModuleDir = join(import.meta.dir, "../src/orchestrator");
+	const root = Bun.spawnSync(["git", "-C", import.meta.dir, "rev-parse", "--show-toplevel"])
+		.stdout.toString()
+		.trim();
+	const serviceDirectory = resolveServiceDirectory(sourceModuleDir, {
+		gitTopLevel: () => {
+			throw new Error("git rev-parse timed out");
+		},
+	});
+	expect(serviceDirectory).toBe(root);
+	expect(serviceDirectory).not.toBe(sourceModuleDir);
+	expect(() => assertOutsideServiceDirectory(serviceDirectory, root, "probe")).toThrow();
+});
+
+test("issue #480: source outside any checkout still resolves when git fails", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-unverified-"));
+	try {
+		const moduleDir = join(directory, "packages", "gateway", "src", "orchestrator");
+		await mkdir(moduleDir, { recursive: true });
+		const serviceDirectory = resolveServiceDirectory(moduleDir, {
+			gitTopLevel: () => {
+				throw new Error("not a git repository");
+			},
+		});
+		expect(serviceDirectory).toBe(moduleDir);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("issue #480: an embedded git timeout resolves the executable's nearest checkout root", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-embedded-"));
+	try {
+		const checkout = join(directory, "checkout");
+		const dist = join(checkout, "dist");
+		await mkdir(dist, { recursive: true });
+		await mkdir(join(checkout, ".git"));
+		const binary = join(dist, "gajaeway-gateway");
+		await writeFile(binary, "");
+		const installedAt = join(directory, "bin", "gajaeway-gateway");
+		await mkdir(dirname(installedAt), { recursive: true });
+		await symlink(binary, installedAt);
+		const serviceDirectory = resolveServiceDirectory("/$bunfs/root", {
+			execPath: installedAt,
+			gitTopLevel: () => {
+				throw new Error("git rev-parse timed out");
+			},
+		});
+		const root = await realpath(checkout);
+		expect(serviceDirectory).toBe(root);
+		expect(() => assertOutsideServiceDirectory(serviceDirectory, root, "probe")).toThrow();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("issue #480: an embedded binary outside any checkout still resolves its own directory", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-standalone-"));
+	try {
+		const binDir = join(directory, "bin");
+		await mkdir(binDir, { recursive: true });
+		const binary = join(binDir, "gajaeway-gateway");
+		await writeFile(binary, "");
+		const serviceDirectory = resolveServiceDirectory("/$bunfs/root", {
+			execPath: binary,
+			gitTopLevel: () => {
+				throw new Error("not a git repository");
+			},
+		});
+		expect(serviceDirectory).toBe(await realpath(binDir));
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("issue #579: a compiled binary resolves the service directory from its own path, not the virtual module root", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gw-579-"));
 	try {
@@ -19245,7 +19839,19 @@ test("completion check: a waiting verdict settles with completion_check_waiting 
 
 for (const [outcome, token] of [
 	[{ kind: "unavailable", cause: "timeout" }, "completion_check_timeout"],
+	[
+		{ kind: "unavailable", cause: "timeout", containment: "incomplete" },
+		"completion_check_timeout_containment_incomplete",
+	],
 	[{ kind: "unavailable", cause: "abnormal_exit", exitCode: 2, detail: "usage" }, "completion_check_error exit=2"],
+	[
+		{ kind: "unavailable", cause: "abnormal_exit", exitCode: 2, containment: "incomplete" },
+		"completion_check_error exit=2_containment_incomplete",
+	],
+	[
+		{ kind: "unavailable", cause: "abnormal_exit", containment: "incomplete" },
+		"completion_check_error exit=unknown_containment_incomplete",
+	],
 	[{ kind: "unavailable", cause: "spawn_failed", detail: "ENOENT" }, "completion_check_spawn_failed"],
 ] as const) {
 	test(`completion check: ${outcome.cause} fails open and marks the report with ${token}`, async () => {
@@ -19824,11 +20430,13 @@ test("#712 review: accepted hold-open attempt reconciles directives with unknown
 	};
 	const added = await f.manager.directive({ action: "add", text: "Pending during unknown liveness." });
 	expect(added.propagated).toEqual([{ name: "active", steered: false, reason: "steer_acceptance_uncertain" }]);
-	expect(f.port.steers).toHaveLength(1);
+	expect(f.port.steers.length).toBeGreaterThanOrEqual(1);
 	const clientRef = f.port.steers[0]!.clientRef;
+	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
+	const steeredBeforeRestart = f.port.steers.length;
 	f.port.liveness = async () => ({ live: undefined, disowned: false });
 	await f.restart();
-	expect(f.port.steers.length).toBeGreaterThanOrEqual(2);
+	expect(f.port.steers.length).toBeGreaterThan(steeredBeforeRestart);
 	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
 	expect(f.job("active").state).toBe("awaiting_operator");
 	expect(f.port.sends).toHaveLength(1);
@@ -19892,6 +20500,141 @@ test("#712 Finding 3: new directives have unique rollback-compatible 8-hex IDs a
 	expect(directives.map(({ text }) => text).sort()).toEqual(["first", "second", "third"]);
 	await f.restart();
 	expect((await f.manager.directive({ action: "list" })).directives).toEqual(directives);
+});
+
+test("#1145 repeated directive recovery failures fold per lane into one initial line and a counted summary", async () => {
+	let now = Date.parse("2027-01-01T00:00:00.000Z");
+	const f = await fixture({ pollMs: 1, now: () => now });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const lanes = [
+		{ name: "alpha", result: await started(f, "alpha") },
+		{ name: "beta", result: await started(f, "beta") },
+	];
+	const steer = f.port.steer.bind(f.port);
+	const remaining = new Map<string, number>();
+	const failedRecoverySteers = new Map<string, number>();
+	for (const lane of lanes) {
+		remaining.set(lane.result.sessionId, 3);
+		failedRecoverySteers.set(lane.result.sessionId, 0);
+	}
+	f.port.steer = async (input) => {
+		if (input.text.startsWith("[New standing directive from your operator."))
+			throw new Error("directive transport unavailable");
+		if (input.text.startsWith("[Standing directives from your operator (re-delivered after gateway restart).")) {
+			const left = remaining.get(input.sessionId) ?? 0;
+			if (left > 0) {
+				remaining.set(input.sessionId, left - 1);
+				failedRecoverySteers.set(input.sessionId, (failedRecoverySteers.get(input.sessionId) ?? 0) + 1);
+				throw new Error("directive transport unavailable");
+			}
+		}
+		return await steer(input);
+	};
+	const added = await f.manager.directive({ action: "add", text: "Pending during recovery." });
+	const propagated = added.propagated ?? [];
+	expect(propagated).toHaveLength(2);
+	for (const entry of propagated) expect(entry).toMatchObject({ steered: false, reason: "steer_acceptance_uncertain" });
+	const missed = added.directives[0]!;
+	await until(() => {
+		const confirmed = lanes.every(({ result }) => {
+			const raw = f.db.core.metaGet(`work_delivery:${result.opRef}:${missed.id}`);
+			return raw !== undefined && JSON.parse(raw).state === "confirmed";
+		});
+		if (!confirmed) now += 1_000;
+		return confirmed;
+	});
+	await Bun.sleep(20);
+	const lines = errors.mock.calls
+		.map((call) => String(call[0]))
+		.filter((line) => line.startsWith("work_directive_recovery_unconfirmed"));
+	expect(lines).toHaveLength(4);
+	for (const { name, result } of lanes) {
+		const laneLines = lines.filter((line) => line.includes(`opRef=${result.opRef} `));
+		expect(laneLines).toHaveLength(2);
+		expect(laneLines[0]).toBe(`work_directive_recovery_unconfirmed opRef=${result.opRef} lane=${name}`);
+		const failed = failedRecoverySteers.get(result.sessionId) ?? 0;
+		expect(failed).toBe(3);
+		expect(laneLines[1]).toMatch(
+			new RegExp(
+				`^work_directive_recovery_unconfirmed opRef=${result.opRef} lane=${name} x${failed - 1} \\(identical, first=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z last=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\)$`,
+			),
+		);
+	}
+});
+
+test("#1145 directive recovery log flushes a cumulative folded summary when the interval passes", async () => {
+	let now = Date.parse("2027-01-01T00:00:00.000Z");
+	const f = await fixture({ pollMs: 1, now: () => now });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const result = await started(f, "active");
+	const steer = f.port.steer.bind(f.port);
+	let allowedRecoveryFailures = 4;
+	let failedRecoverySteers = 0;
+	f.port.steer = async (input) => {
+		if (input.text.startsWith("[New standing directive from your operator."))
+			throw new Error("directive transport unavailable");
+		if (input.text.startsWith("[Standing directives from your operator (re-delivered after gateway restart)."))
+			if (allowedRecoveryFailures > 0) {
+				allowedRecoveryFailures--;
+				failedRecoverySteers++;
+				throw new Error("directive transport unavailable");
+			}
+		return await steer(input);
+	};
+	const added = await f.manager.directive({ action: "add", text: "Interval flush directive." });
+	const missed = added.directives[0]!;
+	const advanceUntil = (predicate: () => boolean) =>
+		until(() => {
+			const done = predicate();
+			if (!done) now += 1_000;
+			return done;
+		});
+	await advanceUntil(() => failedRecoverySteers >= 3);
+	now += DIRECTIVE_RECOVERY_LOG_INTERVAL_MS;
+	await advanceUntil(() => failedRecoverySteers >= 4);
+	now += 1_000;
+	await advanceUntil(() => {
+		const raw = f.db.core.metaGet(`work_delivery:${result.opRef}:${missed.id}`);
+		return raw !== undefined && JSON.parse(raw).state === "confirmed";
+	});
+	await Bun.sleep(20);
+	const lines = errors.mock.calls
+		.map((call) => String(call[0]))
+		.filter((line) => line.startsWith("work_directive_recovery_unconfirmed"));
+	expect(lines).toHaveLength(2);
+	expect(lines[0]).toBe(`work_directive_recovery_unconfirmed opRef=${result.opRef} lane=active`);
+	expect(lines[1]).toMatch(
+		new RegExp(
+			`^work_directive_recovery_unconfirmed opRef=${result.opRef} lane=active x3 \\(identical, first=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z last=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\)$`,
+		),
+	);
+});
+
+test("#1145 re-adopting an attempt keeps folding its directive recovery failures", async () => {
+	const now = Date.parse("2027-01-01T00:00:00.000Z");
+	const f = await fixture({ pollMs: 60_000, now: () => now });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const result = await started(f, "active");
+	let failedRecoverySteers = 0;
+	f.port.steer = async (input) => {
+		if (input.text.startsWith("[Standing directives from your operator (re-delivered after gateway restart)."))
+			failedRecoverySteers++;
+		throw new Error("directive transport unavailable");
+	};
+	await f.manager.directive({ action: "add", text: "Pending across re-adoption." });
+	for (let generation = 0; generation < 3; generation++) await f.manager.onBrokerGeneration();
+	expect(failedRecoverySteers).toBeGreaterThanOrEqual(3);
+	const lines = () =>
+		errors.mock.calls
+			.map((call) => String(call[0]))
+			.filter((line) => line.startsWith("work_directive_recovery_unconfirmed"));
+	expect(lines()).toEqual([`work_directive_recovery_unconfirmed opRef=${result.opRef} lane=active`]);
+	await f.manager.stop();
+	expect(lines()).toHaveLength(2);
+	expect(lines()[1]).toContain(` lane=active x${failedRecoverySteers - 1} (identical, `);
 });
 
 test("work.progress keeps an unconfirmed ended attempt's pending tool call unknown", async () => {

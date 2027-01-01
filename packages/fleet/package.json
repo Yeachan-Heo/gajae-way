@@ -1,0 +1,13 @@
+{
+	"name": "@gajae-gateway/fleet",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"dependencies": {
+		"@gajae-gateway/home": "workspace:*",
+		"@gajae-gateway/sdk": "workspace:*"
+	}
+}

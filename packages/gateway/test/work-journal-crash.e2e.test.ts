@@ -101,7 +101,7 @@ for (const point of BOUNDARIES) {
 			verb: "work.start",
 			params: { name: "journal", text: "journaled work", cwd: f.home },
 		});
-		const { opRef, sessionId } = (
+		const { opRef, sessionId, deliveryId } = (
 			await eventually(
 				() => f.snapshot(),
 				(snapshot) => snapshot.runtimes.length === 1,
@@ -116,7 +116,10 @@ for (const point of BOUNDARIES) {
 		const crashed = await projections(path);
 		expect(crashed.attempts).toHaveLength(1);
 		expect(crashed.attempts[0]?.settled_at === null).toBe(point !== "settle-commit");
-		expect(crashed.deliveries).toHaveLength(point === "settle-commit" ? 1 : 0);
+		// Startup alerts share the outbox but are independent of settlement.
+		expect(crashed.deliveries.filter((row) => row.delivery_id === deliveryId)).toHaveLength(
+			point === "settle-commit" ? 1 : 0,
+		);
 		const raw = new Database(path);
 		try {
 			raw.exec("DELETE FROM work_attempt_runtime; DELETE FROM lane_jobs; DELETE FROM deliveries;");
@@ -137,7 +140,7 @@ for (const point of BOUNDARIES) {
 		const after = await settled(f);
 		expect(after.jobs[0].attempts).toHaveLength(1);
 		expect(after.jobs[0].attempts[0].endState).toBe(point === "prepared" ? "terminal_uncertain" : "completed");
-		expect(after.deliveries).toHaveLength(1);
+		expect(after.deliveries.filter((row) => row.delivery_id === deliveryId)).toHaveLength(1);
 		const notices = await eventually(
 			() => noticeClient.frames.filter((frame) => frame.event === "chat.message"),
 			(frames) => frames.some((frame) => frame.payload?.deliveryId === after.runtimes[0]?.deliveryId),
@@ -147,7 +150,7 @@ for (const point of BOUNDARIES) {
 		await f.kill();
 		const final = await assertReplayRebuildsLive(f);
 		expect(final.attempts[0]?.settled_at).not.toBeNull();
-		expect(final.deliveries[0]?.delivery_id).toBe(after.runtimes[0].deliveryId);
+		expect(final.deliveries.filter((row) => row.delivery_id === deliveryId)).toHaveLength(1);
 	}, 60_000);
 }
 

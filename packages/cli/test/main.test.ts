@@ -1597,6 +1597,16 @@ function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 			floorAt: null,
 		},
 		lanes: { active: 0, max: 8 },
+		laneDisk: {
+			path: "/var/gajaeway/lanes",
+			totalBytes: 0,
+			reclaimableBytes: 0,
+			filesystemFreeBytes: 1,
+			filesystemTotalBytes: 2,
+			dirtyAttemptEnded: 0,
+			unprovenLandingAttemptEnded: 0,
+			lowFreeDisk: false,
+		},
 		agentDisk: null,
 		brokerAgent: null,
 		slo: { days: [], windows: [], ok: false },
@@ -1901,6 +1911,34 @@ describe("cycle rendering", () => {
 		);
 		expect(renderCycle(cycleResult()).join("\n")).not.toContain("agent_disk:");
 		expect(cycleExitCode(cycleResult({ gates: ["agent_disk_headroom"] }))).toBe(1);
+	});
+
+	test("lane-disk renders observed state, unobservable, or unsupported (older gateway)", () => {
+		const path = "/var/gajaeway/lanes";
+		const observed = renderCycle(
+			cycleResult({
+				laneDisk: {
+					path,
+					totalBytes: 500 * 1024 ** 3,
+					reclaimableBytes: 100 * 1024 ** 3,
+					filesystemFreeBytes: 400 * 1024 ** 3,
+					filesystemTotalBytes: 1000 * 1024 ** 3,
+					dirtyAttemptEnded: 2,
+					unprovenLandingAttemptEnded: 3,
+					lowFreeDisk: false,
+				},
+			}),
+		).join("\n");
+		expect(observed).toContain(`lane_disk: path=${path}`);
+		expect(observed).toContain("dirty_attempt_ended=2");
+		expect(observed).toContain("unproven_landing_attempt_ended=3");
+		// Not observed yet: current gateway snapshot pending; non-healthy, distinct from an older gateway.
+		expect(renderCycle(cycleResult({ laneDisk: null }))).toContain("lane_disk: not observed");
+		expect(cycleExitCode(cycleResult({ laneDisk: null }))).toBe(1);
+		// Unsupported: older gateway during staged update (Finding 1 regression)
+		const olderGateway: OpsCycleResult = { ...cycleResult(), laneDisk: undefined };
+		expect(renderCycle(olderGateway)).toContain("lane_disk: unsupported (restart gateway to upgrade)");
+		expect(cycleExitCode(olderGateway)).toBe(0);
 	});
 
 	test("exit-code contract: gates force exit 1, healthy is exit 0", () => {
@@ -2751,6 +2789,64 @@ describe("work operator commands", () => {
 		const output = await run(["quarantine", "lift", "fix", "--reason", "reviewed", "--key", "lift-1"], {});
 		expect(output.requests).toEqual([]);
 		expect(output.errors.join(" ")).toContain("--evidence");
+	});
+
+	test("work quarantine lift accepts --accept-unproven-exit", async () => {
+		const result = {
+			jobId: "job-1",
+			eligible: true,
+			dryRun: false,
+			lift: {
+				liftId: 1,
+				subjectId: "job-1",
+				quarantineCutoverId: "cutover-1",
+				cutoverSeq: 1,
+				actor: "local-operator",
+				reason: "historical cutover lane settled",
+				evidence: "review:1022",
+				key: "lift-2",
+				at: "now",
+				executionEndUnproven: true,
+			},
+		};
+		const operatorToken = "34".repeat(32);
+		const previousOperatorToken = process.env.GAJAEWAY_PROGRESS_TOKEN;
+		process.env.GAJAEWAY_PROGRESS_TOKEN = operatorToken;
+		const output = await run(
+			[
+				"quarantine",
+				"lift",
+				"fix",
+				"--reason",
+				"historical cutover lane settled",
+				"--evidence",
+				"review:1022",
+				"--key",
+				"lift-2",
+				"--accept-unproven-exit",
+			],
+			result,
+			"session-1",
+		).finally(() => {
+			if (previousOperatorToken === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN;
+			else process.env.GAJAEWAY_PROGRESS_TOKEN = previousOperatorToken;
+		});
+		expect(output.requests).toEqual([
+			{
+				verb: "work.quarantine.lift",
+				params: {
+					name: "fix",
+					reason: "historical cutover lane settled",
+					evidence: "review:1022",
+					key: "lift-2",
+					dryRun: false,
+					acceptUnprovenExit: true,
+					operatorToken,
+				},
+			},
+		]);
+		expect(output.lines).toEqual([JSON.stringify(result, null, 2)]);
+		expect(output.closed).toBe(true);
 	});
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });

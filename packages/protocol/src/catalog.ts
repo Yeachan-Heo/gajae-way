@@ -1506,8 +1506,9 @@ export interface WorkDisposition {
 	readonly at: string;
 	readonly priorState: "awaiting_operator";
 	/**
-	 * Present only when a local operator disposed a disowned session with
-	 * `acceptUnprovenExit`; execution end was not proven. Absent when proof exists.
+	 * Present only when a local operator disposed a disowned or cutover-retired
+	 * session with `acceptUnprovenExit`; execution end was not proven. Absent when
+	 * proof exists.
 	 */
 	readonly executionEndUnproven?: true;
 }
@@ -1531,9 +1532,10 @@ export interface WorkDisposeParams {
 	readonly callerSessionId?: string;
 	readonly dryRun?: boolean;
 	/**
-	 * Verified-local-operator-only explicit override for a disowned session with
-	 * unknown liveness. Records an unproven execution-end disposition instead of
-	 * refusing; session, adapter and token-less connections are rejected.
+	 * Verified-local-operator-only explicit override for a disowned or
+	 * cutover-retired session with unknown liveness. Records an unproven
+	 * execution-end disposition instead of refusing; session, adapter and
+	 * token-less connections are rejected.
 	 */
 	readonly acceptUnprovenExit?: boolean;
 }
@@ -1550,6 +1552,12 @@ export interface WorkQuarantineLiftParams {
 	readonly evidence: string;
 	readonly key: string;
 	readonly dryRun?: boolean;
+	/**
+	 * Local-operator-only explicit override for a disowned or cutover-retired
+	 * session with unknown liveness. Records `executionEndUnproven: true` on the
+	 * lift instead of refusing; session and adapter callers are rejected.
+	 */
+	readonly acceptUnprovenExit?: boolean;
 	/** Operator credential; session callers are rejected even when it is valid. */
 	readonly operatorToken: string;
 }
@@ -1564,6 +1572,12 @@ export interface WorkQuarantineLift {
 	readonly evidence: string;
 	readonly key: string;
 	readonly at: string;
+	/**
+	 * Present only when a local operator lifted a disowned or cutover-retired
+	 * lane with `acceptUnprovenExit`; execution end was not proven. Absent when
+	 * proof exists.
+	 */
+	readonly executionEndUnproven?: true;
 }
 
 export interface WorkQuarantineLiftResult {
@@ -1818,6 +1832,8 @@ export type CycleGateReason =
 	| "monitor_settlement_stuck"
 	| "monitor_authoring_lost"
 	| "lane_capacity_exhausted"
+	| "lane_disk_headroom"
+	| "lane_disk_unobserved"
 	| "inbound_starved"
 	| "agent_disk_headroom"
 	| "gjc_unverified_version"
@@ -1867,6 +1883,38 @@ export interface AgentDiskView {
 	readonly path: string;
 	readonly freeBytes: number | null;
 	readonly totalBytes: number | null;
+}
+
+/**
+ * OS-enforced writer-containment capability of the gateway host. Terminal lane
+ * worktrees are retained fail-closed whenever it is unavailable; the reason is
+ * a bounded code, never host detail.
+ */
+export interface LaneWriterContainmentView {
+	readonly available: boolean;
+	readonly provider: "cgroup" | "none";
+	readonly platform: string;
+	readonly reason: "cgroup" | "platform_without_cgroup" | "cgroup_v2_unavailable" | "provider_unsupported";
+}
+
+/** Disk census for gateway-owned work-lane worktrees and their filesystem headroom. */
+export interface LaneDiskView {
+	readonly path: string;
+	/** Allocated bytes below the lane worktree root; null when scanning failed. */
+	readonly totalBytes: number | null;
+	/** Bytes currently safe to reclaim from stale terminal lanes. */
+	readonly reclaimableBytes: number | null;
+	readonly filesystemFreeBytes: number | null;
+	readonly filesystemTotalBytes: number | null;
+	readonly dirtyAttemptEnded: number;
+	/**
+	 * Clean stale `attempt_ended` lanes retained because integration-base landing
+	 * is not proven. This is not a push-state claim.
+	 */
+	readonly unprovenLandingAttemptEnded: number;
+	/** Omitted by gateways older than the containment capability report. */
+	readonly writerContainment?: LaneWriterContainmentView;
+	readonly lowFreeDisk: boolean;
 }
 
 export interface CycleSessionView {
@@ -2117,6 +2165,12 @@ export interface OpsCycleResult {
 	readonly contextDiff: ConversationContextDiagnostics;
 	/** Worker-lane census against the configured admission cap. */
 	readonly lanes: { readonly active: number; readonly max: number };
+	/**
+	 * Worktree disk census from the latest lane-governor maintenance pass.
+	 * `null` means a current gateway has not completed its first observation yet
+	 * (gated as `lane_disk_unobserved`); the field is absent from older gateways.
+	 */
+	readonly laneDisk?: LaneDiskView | null;
 	/** Agent-directory disk headroom; null when no broker agent directory is bound. */
 	readonly agentDisk: AgentDiskView | null;
 	/** Broker-owned copy of the operator's allowlisted GJC agent inputs. */

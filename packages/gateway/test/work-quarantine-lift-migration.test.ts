@@ -106,6 +106,7 @@ test("schema 70 applies cleanly to 19 historical quarantined work lanes", () => 
 			[73],
 			[74],
 			[75],
+			[76],
 		]);
 		expect(db.query("SELECT kind, subject_id, cutover_id FROM broker_quarantine ORDER BY subject_id").all()).toEqual(
 			before,
@@ -136,6 +137,59 @@ test("schema 70 applies cleanly to 19 historical quarantined work lanes", () => 
 			"broker authority: quarantined",
 		);
 		expect(() => db.query("UPDATE broker_quarantine_lifts SET reason = 'rewritten'").run()).toThrow(
+			"immutable broker provenance",
+		);
+		expect(() => db.query("DELETE FROM broker_quarantine_lifts").run()).toThrow("immutable broker provenance");
+	} finally {
+		db.close();
+	}
+});
+
+test("schema 76 adds execution_end_unproven to broker_quarantine_lifts without breaking immutability", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+		INSERT INTO schema_migrations VALUES (75, 'before');
+		CREATE TABLE broker_quarantine_lifts (
+			lift_id INTEGER PRIMARY KEY AUTOINCREMENT,
+			kind TEXT NOT NULL CHECK(kind IN ('inbound','work','monitor')),
+			subject_id TEXT NOT NULL,
+			quarantine_cutover_id TEXT NOT NULL,
+			cutover_seq INTEGER NOT NULL CHECK(cutover_seq >= 0),
+			reason TEXT NOT NULL CHECK(length(CAST(reason AS BLOB)) > 0 AND length(CAST(reason AS BLOB)) <= 2048),
+			evidence TEXT NOT NULL CHECK(length(CAST(evidence AS BLOB)) > 0 AND length(CAST(evidence AS BLOB)) <= 2048),
+			audit_key TEXT NOT NULL CHECK(length(CAST(audit_key AS BLOB)) > 0 AND length(CAST(audit_key AS BLOB)) <= 2048),
+			lifted_by TEXT NOT NULL CHECK(length(CAST(lifted_by AS BLOB)) > 0 AND length(CAST(lifted_by AS BLOB)) <= 2048),
+			lifted_at TEXT NOT NULL
+		);
+		CREATE TRIGGER broker_quarantine_lifts_immutable_update BEFORE UPDATE ON broker_quarantine_lifts
+		BEGIN SELECT RAISE(ABORT, 'immutable broker provenance'); END;
+		CREATE TRIGGER broker_quarantine_lifts_immutable_delete BEFORE DELETE ON broker_quarantine_lifts
+		BEGIN SELECT RAISE(ABORT, 'immutable broker provenance'); END;`);
+		db.query(
+			"INSERT INTO broker_quarantine_lifts(kind, subject_id, quarantine_cutover_id, cutover_seq, reason, evidence, audit_key, lifted_by, lifted_at) VALUES ('work', 'lanejob-existing', 'cutover-1', 1, 'reviewed', 'evidence', 'key-1', 'local-operator', '2026-12-22T00:00:00.000Z')",
+		).run();
+		runMigrations({
+			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
+			schemaVersion: 75,
+			instanceId: "test",
+			withTransaction: (run) => db.transaction(run)(),
+			assertNotQuarantined: () => {},
+		});
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[75], [76]]);
+		expect(db.query("SELECT subject_id, execution_end_unproven FROM broker_quarantine_lifts").all()).toEqual([
+			{ subject_id: "lanejob-existing", execution_end_unproven: 0 },
+		]);
+		db.query(
+			"INSERT INTO broker_quarantine_lifts(kind, subject_id, quarantine_cutover_id, cutover_seq, reason, evidence, audit_key, lifted_by, lifted_at, execution_end_unproven) VALUES ('work', 'lanejob-unproven', 'cutover-1', 1, 'reviewed', 'evidence', 'key-2', 'local-operator', '2026-12-30T00:00:00.000Z', 1)",
+		).run();
+		expect(
+			db.query("SELECT subject_id, execution_end_unproven FROM broker_quarantine_lifts ORDER BY lift_id").all(),
+		).toEqual([
+			{ subject_id: "lanejob-existing", execution_end_unproven: 0 },
+			{ subject_id: "lanejob-unproven", execution_end_unproven: 1 },
+		]);
+		expect(() => db.query("UPDATE broker_quarantine_lifts SET execution_end_unproven = 0").run()).toThrow(
 			"immutable broker provenance",
 		);
 		expect(() => db.query("DELETE FROM broker_quarantine_lifts").run()).toThrow("immutable broker provenance");
