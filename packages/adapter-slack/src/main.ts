@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { acquireLease, exitOnLeaseHeld, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { acquireLease, exitOnLeaseHeld, installUpStopEndpoint, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 import {
 	type ImageFetch,
 	ImagePreparationBudget,
@@ -2245,7 +2245,10 @@ if (import.meta.main) {
 				running ? slackHeartbeatDetails(running.socket, running.eventsSuspect(), Date.now()) : "",
 		});
 		void runSlackAdapterWithLease(adapterHome(), async (lease) => {
+			let shuttingDown = false;
 			const shutdown = (): void => {
+				if (shuttingDown) return;
+				shuttingDown = true;
 				void lease.release().then(
 					() => {
 						disposeLogging();
@@ -2258,6 +2261,7 @@ if (import.meta.main) {
 					},
 				);
 			};
+			await installUpStopEndpoint({ onStop: shutdown });
 			process.once("SIGINT", shutdown);
 			process.once("SIGTERM", shutdown);
 			running = await startSlackAdapter(await loadSlackAdapterConfig());

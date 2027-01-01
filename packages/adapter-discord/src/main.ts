@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
-import { acquireLease, exitOnLeaseHeld, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { acquireLease, exitOnLeaseHeld, installUpStopEndpoint, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 import { ImagePreparationBudget } from "@gajae-gateway/images";
 import { installStructuredLogging } from "@gajae-gateway/log";
 import {
@@ -4494,7 +4494,10 @@ if (import.meta.main) {
 			path: join(adapterHome(), "adapter-discord.log"),
 		});
 		void runDiscordAdapterWithLease(adapterHome(), async (lease) => {
+			let shuttingDown = false;
 			const shutdown = (): void => {
+				if (shuttingDown) return;
+				shuttingDown = true;
 				void lease.release().then(
 					() => {
 						disposeLogging();
@@ -4509,6 +4512,7 @@ if (import.meta.main) {
 					},
 				);
 			};
+			await installUpStopEndpoint({ onStop: shutdown });
 			process.once("SIGINT", shutdown);
 			process.once("SIGTERM", shutdown);
 			await startDiscordAdapter(await loadDiscordAdapterConfig());

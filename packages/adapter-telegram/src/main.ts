@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
-import { acquireLease, exitOnLeaseHeld, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { acquireLease, exitOnLeaseHeld, installUpStopEndpoint, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 
 import {
 	type ChatMessagePayload,
@@ -1351,7 +1351,10 @@ export async function runTelegramAdapterWithLease<T>(home: string, start: (lease
 
 if (import.meta.main) {
 	void runTelegramAdapterWithLease(adapterHome(), async (lease) => {
+		let shuttingDown = false;
 		const shutdown = (): void => {
+			if (shuttingDown) return;
+			shuttingDown = true;
 			void lease.release().then(
 				() => process.exit(0),
 				(error) => {
@@ -1362,6 +1365,7 @@ if (import.meta.main) {
 				},
 			);
 		};
+		await installUpStopEndpoint({ onStop: shutdown });
 		process.once("SIGINT", shutdown);
 		process.once("SIGTERM", shutdown);
 		await startTelegramAdapter(await loadTelegramAdapterConfig());

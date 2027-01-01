@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { requestUpStopControl, UP_STOP_DIRECTORY_ENV, UP_STOP_TOKEN_ENV, upStopSocketPath } from "@gajae-gateway/home";
 import { runForegroundBroker, watchAgyServerLiveness } from "../src/broker-host";
 import { watchBrokerLiveness } from "../src/broker-watchdog";
 
@@ -501,6 +502,61 @@ test("aborting the watchdog kills and reaps an in-flight agy status probe", asyn
 		expect(await watching).toBeUndefined();
 		expect(await waitForPidGone(probePid)).toBe(true);
 	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+}, 10_000);
+
+test("an authenticated up stop control request stops the foreground broker group", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "g"));
+	const token = "broker-stop-token";
+	const prevDir = process.env[UP_STOP_DIRECTORY_ENV];
+	const prevToken = process.env[UP_STOP_TOKEN_ENV];
+	process.env[UP_STOP_DIRECTORY_ENV] = directory;
+	process.env[UP_STOP_TOKEN_ENV] = token;
+	const control = { socketPath: upStopSocketPath(directory, process.pid), token };
+	try {
+		const running = quiet(() =>
+			runForegroundBroker(
+				"/bin/sh",
+				"/unused",
+				{ PATH: process.env.PATH ?? "" },
+				process.cwd(),
+				{
+					watchdog: async (_pid, signal) => {
+						await new Promise<void>((resolve) => {
+							if (signal.aborted) resolve();
+							else signal.addEventListener("abort", () => resolve(), { once: true });
+						});
+						return undefined;
+					},
+					stopGraceMs: 2_000,
+				},
+				["/bin/sh", "-c", "trap 'exit 0' TERM; while :; do sleep 1; done"],
+			),
+		);
+		let ready = false;
+		const deadline = Date.now() + 2_000;
+		while (Date.now() < deadline) {
+			const ping = await requestUpStopControl(control, "ping", { expectedPid: process.pid, timeoutMs: 100 });
+			if (ping.ok) {
+				ready = true;
+				break;
+			}
+			await Bun.sleep(10);
+		}
+		expect(ready).toBe(true);
+		expect(process.env[UP_STOP_DIRECTORY_ENV]).toBeUndefined();
+		expect(process.env[UP_STOP_TOKEN_ENV]).toBeUndefined();
+		expect(await requestUpStopControl(control, "stop", { expectedPid: process.pid, timeoutMs: 1_000 })).toEqual({
+			ok: true,
+			pid: process.pid,
+		});
+		expect(await running).toBe(0);
+	} finally {
+		if (prevDir === undefined) delete process.env[UP_STOP_DIRECTORY_ENV];
+		else process.env[UP_STOP_DIRECTORY_ENV] = prevDir;
+		if (prevToken === undefined) delete process.env[UP_STOP_TOKEN_ENV];
+		else process.env[UP_STOP_TOKEN_ENV] = prevToken;
 		await rm(directory, { recursive: true, force: true });
 	}
 }, 10_000);

@@ -2,7 +2,7 @@ import { constants, type Stats } from "node:fs";
 import { access, lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { acquireLease, homeLayout, installUpStopEndpoint, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 import { type AgyProbeOutcome, isCliEngine, MIN_AGY_VERSION, verifyAgyExecutable } from "@gajae-gateway/protocol";
 import { assertAgentDb, assertNoSharedRotatingOAuthCredentials } from "./broker-agent/agent-db";
 import {
@@ -33,9 +33,13 @@ export async function runBrokerHost(config: GatewayConfig): Promise<number> {
 		}
 		return 1;
 	}
+	let stopControl: ForegroundBrokerStopControl | undefined;
 	try {
+		// Install before any executable probe or broker spawn so the stop env is
+		// consumed and removed before child processes can inherit it.
+		stopControl = await installBrokerStopControl();
 		if (config.engine === "agy") {
-			return await runAgyBrokerHost(config);
+			return await runAgyBrokerHost(config, stopControl);
 		}
 		if (isCliEngine(config.engine)) {
 			console.error(`broker host is not used with the ${config.engine} engine`);
@@ -90,11 +94,12 @@ export async function runBrokerHost(config: GatewayConfig): Promise<number> {
 		const pinned = readPinnedGjcVersion();
 		if (version !== pinned)
 			throw new Error(`broker_host_version_mismatch running=${version ?? "unknown"} required=${pinned}`);
-		return await runForegroundBroker(exe, agentDir, env, config.home);
+		return await runForegroundBroker(exe, agentDir, env, config.home, { stopControl });
 	} catch (error) {
 		console.error(`broker_host_refused ${error instanceof Error ? error.message : String(error)}`);
 		return 1;
 	} finally {
+		await stopControl?.close();
 		await lease.release();
 	}
 }
@@ -168,7 +173,10 @@ async function readBrokerEnvironment(path: string): Promise<Record<string, strin
 	return result;
 }
 
-async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
+async function runAgyBrokerHost(
+	config: GatewayConfig,
+	stopControl: ForegroundBrokerStopControl | undefined,
+): Promise<number> {
 	const agyConfig = config.agy ?? { stateDir: homeLayout(config.home).cliStateDir("agy") };
 	if (agyConfig.attachExternalServer === true || (agyConfig.serverMode ?? "attached") === "embedded") {
 		throw new Error(
@@ -210,6 +218,7 @@ async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
 		config.home,
 		{
 			watchdog: (childPid, signal) => watchAgyServerLiveness(exe, env, config.home, childPid, signal),
+			stopControl,
 		},
 		agyArgs,
 	);
@@ -434,9 +443,42 @@ async function versionOf(
 export const BROKER_STOP_GRACE_MS = 20_000;
 
 /** Test seams; production uses the real watchdog and grace. */
+export interface ForegroundBrokerStopControl {
+	requested(): boolean;
+	setHandler(handler: () => void): void;
+	close(): Promise<void>;
+}
+
+async function installBrokerStopControl(): Promise<ForegroundBrokerStopControl | undefined> {
+	let handler: (() => void) | undefined;
+	let requested = false;
+	const endpoint = await installUpStopEndpoint({
+		onStop: () => {
+			if (handler === undefined) {
+				requested = true;
+				return;
+			}
+			handler();
+		},
+	});
+	if (endpoint === undefined) return undefined;
+	return {
+		requested: () => requested,
+		setHandler(next) {
+			handler = next;
+			if (requested) {
+				requested = false;
+				next();
+			}
+		},
+		close: () => endpoint.close(),
+	};
+}
+
 export type ForegroundBrokerOptions = {
 	readonly watchdog?: (childPid: number, signal: AbortSignal) => Promise<string | undefined>;
 	readonly stopGraceMs?: number;
+	readonly stopControl?: ForegroundBrokerStopControl;
 };
 
 export async function runForegroundBroker(
@@ -447,6 +489,18 @@ export async function runForegroundBroker(
 	options: ForegroundBrokerOptions = {},
 	args: readonly string[] = [exe, "sdk", "broker", "run", "--agent-dir", agentDir],
 ): Promise<number> {
+	// Install the up-launched stop endpoint before spawning the broker group so a
+	// stop request arriving before the child exists cannot leave an orphan group.
+	const stopControl = options.stopControl ?? (await installBrokerStopControl());
+	if (stopControl?.requested()) {
+		await stopControl.close();
+		return 0;
+	}
+	let stopForeground: (() => void) | undefined;
+	stopControl?.setHandler(() => {
+		if (stopForeground === undefined) process.exit(0);
+		stopForeground();
+	});
 	// Own the broker's private group. Lifecycle hosts may detach into their own
 	// groups; broker-group exit alone does not prove those hosts have exited.
 	// Linux additionally retains systemd's cgroup cleanup fence.
@@ -476,6 +530,7 @@ export async function runForegroundBroker(
 		signalProcessGroup(child.pid, signal);
 		killTimer = setTimeout(forceKill, stopGraceMs);
 	};
+	stopForeground = () => stop("SIGTERM");
 	// Publish startup only after signal forwarding is installed; supervisors may stop on this marker.
 	process.on("SIGTERM", stop);
 	process.on("SIGINT", stop);
@@ -514,6 +569,7 @@ export async function runForegroundBroker(
 		if (killTimer) clearTimeout(killTimer);
 		process.off("SIGTERM", stop);
 		process.off("SIGINT", stop);
+		await stopControl?.close();
 	}
 }
 

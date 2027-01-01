@@ -41,10 +41,10 @@ The `gajaeway up` command:
 - Starts the broker, gateway daemon, and enabled adapters detached with logs under `$GAJAEWAY_HOME/logs/`, then waits for the gateway socket to report ready
 - Tracks the detached stack in `up-pids.json` so `gajaeway down` can stop it; it is not a service manager and does not restart processes after a crash or reboot
 
-For persistent supervision and start-at-boot behavior, stop any `up`-managed stack, write the launchd/systemd definitions with `gajaeway services install --bin-dir "$PWD/dist"` (the build writes `dist/package.json` beside the binaries; use `"$HOME/.local/bin"` for an installed release), and then load and enable those definitions with the OS service manager. `services install` only writes the definitions; it does not start them. On Linux, stop `up` with `gajaeway down`; on macOS `gajaeway down` fails closed because `pidfd` is unavailable, so stop the tracked broker, daemon, and adapters manually first.
+For persistent supervision and start-at-boot behavior, stop any `up`-managed stack, write the launchd/systemd definitions with `gajaeway services install --bin-dir "$PWD/dist"` (the build writes `dist/package.json` beside the binaries; use `"$HOME/.local/bin"` for an installed release), and then load and enable those definitions with the OS service manager. `services install` only writes the definitions; it does not start them. Stop an `up`-managed stack with `gajaeway down` on both Linux and macOS; on macOS `down` authenticates to each role's per-launch stop control instead of using `pidfd`. A record written by an older version or a role that cannot answer its stop control fails closed, so stop that tracked process manually before installing services.
 
 ```sh
-# Linux: stop the up-managed stack (on macOS stop the tracked PIDs manually)
+# Stop the up-managed stack (Linux pidfd; macOS ownership-bound stop control)
 GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway down
 GAJAEWAY_HOME=~/.gajaeway ./dist/gajaeway services install --bin-dir "$PWD/dist"
 # Linux: load and enable the written user units
