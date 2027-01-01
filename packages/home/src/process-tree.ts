@@ -17,8 +17,17 @@ const DARWIN_LIBPROC_LIBRARIES = [
 ] as const;
 const MAX_CHILDREN = 65_536;
 
+/**
+ * True when libproc can still resolve `pid`'s executable. `proc_pidpath`
+ * returns 0 for vanished or non-live pids, so an empty child answer is only
+ * trusted for a process that still exists; a vanished pid must remain unknown,
+ * not empty.
+ */
+const PID_PATH_MAX = 4096;
+
 interface Libproc {
 	listChildPids(pid: number, buffer: Buffer, size: number): number;
+	processExists(pid: number): boolean;
 }
 
 let libproc: Libproc | undefined | null;
@@ -31,12 +40,17 @@ function loadLibproc(): Libproc | undefined {
 	}
 	const symbols = {
 		proc_listchildpids: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+		proc_pidpath: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
 	} as const;
 	for (const candidate of DARWIN_LIBPROC_LIBRARIES) {
 		try {
 			const library = dlopen(candidate, symbols);
 			libproc = {
 				listChildPids: (pid, buffer, size) => library.symbols.proc_listchildpids(pid, ptr(buffer), size),
+				processExists: (pid) => {
+					const path = Buffer.alloc(PID_PATH_MAX);
+					return library.symbols.proc_pidpath(pid, ptr(path), path.byteLength) > 0;
+				},
 			};
 			return libproc;
 		} catch {
@@ -53,6 +67,7 @@ function loadLibproc(): Libproc | undefined {
  * retried larger instead of truncating the list.
  */
 export function listDarwinChildPids(pid: number): readonly number[] | undefined {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
 	const lib = loadLibproc();
 	if (!lib) return undefined;
 	let capacity = 64;
@@ -61,8 +76,12 @@ export function listDarwinChildPids(pid: number): readonly number[] | undefined 
 		const count = lib.listChildPids(pid, buffer, buffer.byteLength);
 		if (count < 0) return undefined;
 		if (count === 0) {
-			// libproc also reports a failed lookup as 0. launchd always has children,
-			// so an empty answer for it means the lookup itself does not work here.
+			// libproc reports both a live process with no children and a vanished
+			// process as 0. Only the former can complete a child snapshot; probing
+			// PID 1 proves libproc works but says nothing about the requested PID.
+			if (!lib.processExists(pid)) return undefined;
+			// launchd always has children, so an empty answer for it means the
+			// lookup itself does not work here.
 			const probe = Buffer.alloc(4);
 			return lib.listChildPids(1, probe, probe.byteLength) > 0 ? [] : undefined;
 		}
