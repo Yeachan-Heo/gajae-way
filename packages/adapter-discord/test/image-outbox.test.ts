@@ -467,6 +467,59 @@ describe("ImageOutbox", () => {
 		expect((await outbox.load()).filter((entry) => entry.completed)).toHaveLength(10_000);
 	});
 
+	test("payloadUnknown tombstones obey the global completed evidence bound", async () => {
+		const base = 1571558400000000000n;
+		const completed = Array.from({ length: 10_000 }, (_, index) => ({
+			messageId: String(base + BigInt(index)),
+			channelId: `channel-${index % 10}`,
+			completed: true,
+			completedAt: Date.now(),
+		}));
+		await writeFile(path, JSON.stringify(completed));
+		const outbox = new ImageOutbox(path);
+		await expect(
+			outbox.put({
+				messageId: String(base + 20_000n),
+				channelId: "quiet",
+				completed: true,
+				completedAt: Date.now(),
+				payloadUnknown: true,
+			}),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		expect((await outbox.load()).filter((entry) => entry.completed)).toHaveLength(10_000);
+	});
+
+	test("payloadUnknown tombstones obey the per-channel completed evidence bound", async () => {
+		const base = 1571558400000000000n;
+		const completed = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: String(base + BigInt(index)),
+			channelId: "noisy",
+			completed: true,
+			completedAt: Date.now(),
+		}));
+		await writeFile(path, JSON.stringify(completed));
+		const outbox = new ImageOutbox(path);
+		await expect(
+			outbox.put({
+				messageId: String(base + 20_000n),
+				channelId: "noisy",
+				completed: true,
+				completedAt: Date.now(),
+				payloadUnknown: true,
+			}),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		await expect(
+			outbox.put({
+				messageId: String(base + 20_001n),
+				channelId: "quiet",
+				completed: true,
+				completedAt: Date.now(),
+				payloadUnknown: true,
+			}),
+		).resolves.toBeUndefined();
+		expect((await outbox.load()).filter((entry) => entry.completed)).toHaveLength(2_001);
+	});
+
 	test("completed evidence admission is isolated per channel within the global bound", async () => {
 		const base = 1571558400000000000n;
 		const noisy = Array.from({ length: 2_000 }, (_, index) => ({

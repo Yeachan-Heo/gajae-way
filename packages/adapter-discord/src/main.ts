@@ -113,6 +113,7 @@ import {
 	recordAttempt,
 	recordDeadLetter,
 	recordDeclinedAcknowledged,
+	recordPayloadUnknownAcknowledged,
 	recoverConversation,
 	rememberKnownDm,
 	retainRecoveryCursors,
@@ -5176,6 +5177,29 @@ export class ReconnectingGateway {
 			await this.putImageCompletion(entry, tombstone);
 		} catch (error) {
 			if (error instanceof ImageOutboxClosedError) return "unavailable";
+			if (error instanceof ImageOutboxCapacityError && !declined) {
+				// The completed-row budget is full, but the accepted ACK already fences this
+				// id in the cursor. A source-matched ACK carries its own evidence; a
+				// source-less one is marked so a restore cannot replay an unproven payload.
+				// Retrying instead would hold this conversation's recovery until the deadline.
+				const current = this.#cursors;
+				if (current !== undefined && tombstone.payloadUnknown === true) {
+					const next = recordPayloadUnknownAcknowledged(current, entry.messageId);
+					if (next !== current) this.persist(next);
+				}
+				await this.cursorsFlushed;
+				if (this.#cursorSaveFault || this.#cursors?.acknowledged[entry.messageId] === undefined) return "unavailable";
+				console.error(
+					`Discord image completion tombstone refused message=${entry.messageId} channel=${entry.channelId}: completed budget full; the durable acknowledgement remains the replay fence.`,
+				);
+				this.#imageSourceFences.delete(entry.messageId);
+				this.#imageAdmissionFailures.delete(entry.messageId);
+				this.#imageUnsent.delete(entry.messageId);
+				this.#acceptThreadRoot(entry.messageId);
+				this.#joinedThreadHistory.delete(entry.messageId);
+				this.forgetAttempts(entry.messageId);
+				return "skip";
+			}
 			const failure = classifyRecoveryFailure(error);
 			const summary = summarizeRecoveryFailure(error);
 			console.error(
@@ -7448,6 +7472,7 @@ export class ReconnectingGateway {
 			entry !== undefined &&
 			entry.declined !== true &&
 			entry.legacyUnresolved !== true &&
+			entry.payloadUnknown !== true &&
 			sourceIdentity !== undefined &&
 			sourceText !== undefined &&
 			entry.sourceIdentity === sourceIdentity &&

@@ -886,6 +886,18 @@ export class ImageOutbox {
 						throw new ImageOutboxCapacityError();
 				}
 			}
+			if (entry.completed === true && entry.declined !== true && index === -1) {
+				// A completion tombstone inserted without a prior intent (a source-less
+				// accepted ACK, including a payloadUnknown fence) is admission too: charge
+				// it to the same global and per-channel completed-row bounds instead of
+				// bypassing them.
+				const completed = pruned.filter((pending) => pending.completed === true && pending.declined !== true);
+				if (
+					completed.length > MAX_COMPLETED_IMAGES ||
+					completed.filter((pending) => pending.channelId === entry.channelId).length > MAX_COMPLETED_IMAGES_PER_CHANNEL
+				)
+					throw new ImageOutboxCapacityError();
+			}
 			if (entry.completed === true && entry.declined === true) {
 				// Updating a row already charged to the same declined budget keeps
 				// progressing even when a legacy journal is already overfull. A row

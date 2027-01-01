@@ -42,6 +42,7 @@ import {
 	recordAttempt,
 	recordDeadLetter,
 	recordDeclinedAcknowledged,
+	recordPayloadUnknownAcknowledged,
 	recoverConversation,
 	recoveryCursorPath,
 	rememberKnownDm,
@@ -6364,4 +6365,23 @@ test("expiring unresolved legacy ACKs checkpoints the recovery boundary before d
 	expect(recorded.acknowledged[expired]).toBeUndefined();
 	expect(recorded.acknowledged[fresh]).toBeDefined();
 	expect(recorded.recoveredThrough.stale).toBe(expiredLater);
+});
+
+test("unknown-payload fences are bounded by count and replay horizon and then age out as ordinary acknowledgements", () => {
+	const now = Date.now();
+	const idAt = (ms: number) => String((BigInt(ms) - 1_420_070_400_000n) << 22n);
+	const aged = idAt(now - 31 * 24 * 60 * 60 * 1000);
+	const recent = [3, 2, 1].map((minutes) => idAt(now - minutes * 60_000));
+	let state = cursorState({});
+	for (const id of [aged, ...recent]) state = recordAcknowledged(state, id, "discord/dm/one");
+	for (const id of [aged, ...recent]) state = recordPayloadUnknownAcknowledged(state, id, 2, now);
+	const fenced = () => Object.keys(state.acknowledged).filter((id) => state.acknowledged[id]?.payloadUnknown === true);
+	expect(Object.keys(state.acknowledged).sort()).toEqual([aged, ...recent].sort());
+	expect(fenced().sort()).toEqual(recent.slice(1).sort());
+
+	// The ordinary cap evicts released fences first and keeps the protected ones.
+	state = recordAcknowledged(state, idAt(now), "discord/dm/one", 3);
+	expect(state.acknowledged[aged]).toBeUndefined();
+	expect(state.acknowledged[recent[0] as string]).toBeUndefined();
+	expect(fenced().sort()).toEqual(recent.slice(1).sort());
 });

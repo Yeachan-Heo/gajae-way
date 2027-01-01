@@ -3791,6 +3791,96 @@ test("an ID-only base ACK cannot make an edited image replayable after restore",
 	}
 }, 15_000);
 
+test("a source-less accepted ACK retains a durable unknown-payload fence when completed budgets are full", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-source-less-ack-completed-full-"));
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "full-budget-dm";
+	const now = Date.now();
+	const watermark = snowflakeFromTimestamp(now - 120_000);
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	let preparations = 0;
+	let identity = "test-db";
+	const rowBase = (BigInt(now - 300_000) - 1_420_070_400_000n) << 22n;
+	const completedRows = Array.from({ length: 10_000 }, (_, index) => ({
+		messageId: String(rowBase + BigInt(index)),
+		channelId: index % 5 === 0 ? channelId : `full-budget-other-${index % 5}`,
+		completed: true,
+		completedAt: now,
+		payloadUnknown: true,
+	}));
+	try {
+		// The journal is at both the global completed bound and this channel's share.
+		await writeFile(outboxPath, JSON.stringify(completedRows));
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: identity,
+			recoveredThrough: { [channelId]: watermark },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			acknowledged: { [id]: { seq: 2, originKey: `discord/dm/${channelId}` } },
+			sequence: 2,
+		});
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => {
+					const single = singleFetchId(query);
+					if (single !== undefined) return single === id ? message : undefined;
+					const after = historyAfter(query);
+					return !after || BigInt(after) < BigInt(id) ? [message] : [];
+				},
+			},
+		};
+		const adapter = gateway(
+			cursorPath,
+			async () => channel,
+			requests,
+			{},
+			async (verb) => {
+				if (verb === "gateway.status") return { database: { identity } };
+				if (verb === "gateway.adapterRecovery") return { recorded: true, acceptedMessageIds: [] };
+				return { engaged: true, turnId: "turn-unexpected" };
+			},
+			async () => {
+				preparations++;
+				return { images: [image], notice: "" };
+			},
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: true, duplicate: true }),
+			undefined,
+			["chat.thread-root-reconcile", "gateway.adapterRecovery.inboundEvidence"],
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<PendingImage>;
+		expect(rows).toHaveLength(10_000);
+		expect(rows.find((entry) => entry.messageId === id)).toBeUndefined();
+		const ack = (await loadRecoveryCursors(cursorPath)).acknowledged[id];
+		expect(ack).toMatchObject({ payloadUnknown: true });
+		expect(ack?.declined).toBeUndefined();
+		expect(ack?.sourceIdentity).toBeUndefined();
+
+		// A later restore and edit cannot turn the source-less ACK into replayable work.
+		identity = "restored-db";
+		message.content = "describe this edited image";
+		(message.attachments[0] as { url?: string }).url = "https://cdn.discordapp.com/photo-edited.png";
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(preparations).toBe(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toHaveLength(10_000);
+		const restoredAck = (await loadRecoveryCursors(cursorPath)).acknowledged[id];
+		expect(restoredAck).toMatchObject({ payloadUnknown: true });
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+}, 20_000);
+
 test("a source-less restored intent records source evidence before a later edit and restore", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-restored-source-fill-"));
 	const cursorPath = join(home, "recovery-cursor.json");

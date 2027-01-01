@@ -112,6 +112,13 @@ export interface RecoveryAcknowledgedEntry {
 	 * it or complete it as context-only until the disposition is resolved.
 	 */
 	readonly legacyUnresolved?: boolean;
+	/**
+	 * An accepted source-less image ACK whose completion tombstone could not be
+	 * stored because the completed-row budget was full. The durable acknowledgement
+	 * is the unknown-payload replay fence: it is never replayable image evidence and
+	 * is preserved across cap eviction and restores.
+	 */
+	readonly payloadUnknown?: boolean;
 }
 
 export interface RecoveryCursorState {
@@ -399,6 +406,7 @@ function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledged
 				...(entry.contextRepair === true ? { contextRepair: true } : {}),
 				...(entry.legacyUnresolved === true ? { legacyUnresolved: true } : {}),
 				...(entry.restoredUnverified === true ? { restoredUnverified: true } : {}),
+				...(entry.payloadUnknown === true ? { payloadUnknown: true } : {}),
 				...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
 				...(sourceText !== undefined ? { sourceText } : {}),
 			};
@@ -528,6 +536,7 @@ export function recordAcknowledged(
 			...((existing?.originKey ?? originKey) ? { originKey: existing?.originKey ?? originKey } : {}),
 			...(existing?.declined === true ? { declined: true } : {}),
 			...(existing?.contextRepair === true ? { contextRepair: true } : {}),
+			...(existing?.payloadUnknown === true && !addsSource ? { payloadUnknown: true } : {}),
 			...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
 			...(sourceText !== undefined ? { sourceText } : {}),
 		},
@@ -545,7 +554,10 @@ export function recordAcknowledged(
 			const oldest = Object.entries(acknowledged)
 				.filter(
 					([, entry]) =>
-						entry.declined !== true && entry.legacyUnresolved !== true && entry.restoredUnverified !== true,
+						entry.declined !== true &&
+						entry.legacyUnresolved !== true &&
+						entry.restoredUnverified !== true &&
+						entry.payloadUnknown !== true,
 				)
 				.sort((a, b) => a[1].seq - b[1].seq);
 			for (const [id] of oldest) {
@@ -556,6 +568,44 @@ export function recordAcknowledged(
 		}
 	}
 	return { ...current, acknowledged, sequence };
+}
+
+/**
+ * Marks an already-acknowledged source-less image id as an unknown-payload fence
+ * when its completion tombstone could not be stored within the completed budget.
+ * The fence survives cap eviction and restores so replay remains blocked without
+ * growing the image journal. Only the newest `cap` fences inside the replay horizon
+ * keep that protection; the rest become ordinary acknowledgements, which still
+ * dedupe until the ordinary cap evicts them.
+ */
+export function recordPayloadUnknownAcknowledged(
+	state: RecoveryCursorState,
+	messageId: string,
+	cap = RECOVERY_PAYLOAD_UNKNOWN_CAP,
+	nowMs = Date.now(),
+): RecoveryCursorState {
+	const existing = state.acknowledged[messageId];
+	if (existing === undefined || existing.declined === true || existing.legacyUnresolved === true) return state;
+	if (existing.payloadUnknown === true) return state;
+	const acknowledged: Record<string, RecoveryAcknowledgedEntry> = {
+		...state.acknowledged,
+		[messageId]: { ...existing, payloadUnknown: true },
+	};
+	const cutoff = nowMs - IMAGE_REPLAY_RETENTION_MS;
+	const fences = Object.entries(acknowledged)
+		.filter(([, entry]) => entry.payloadUnknown === true)
+		.sort((a, b) => b[1].seq - a[1].seq);
+	let kept = 0;
+	for (const [id, entry] of fences) {
+		const timestamp = snowflakeMessageTimestamp(id);
+		if ((timestamp === undefined || timestamp >= cutoff) && kept < cap) {
+			kept++;
+			continue;
+		}
+		const { payloadUnknown: _unknown, ...ordinary } = entry;
+		acknowledged[id] = ordinary;
+	}
+	return { ...state, acknowledged };
 }
 
 /**
@@ -961,6 +1011,8 @@ export const RECOVERY_DEAD_LETTER_CAP = 50;
 export const RECOVERY_ATTEMPT_LEDGER_CAP = 200;
 /** Retention bound for durable gateway-acknowledged message ids. */
 export const RECOVERY_ACKNOWLEDGED_CAP = 10_000;
+/** Bound on unknown-payload image fences that are exempt from the acknowledgement cap. */
+export const RECOVERY_PAYLOAD_UNKNOWN_CAP = 2_000;
 /**
  * Separate hard bound for declined acknowledgements whose outbox fence could not be
  * stored. Declined entries are retained for the replay horizon instead of being
