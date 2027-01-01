@@ -10732,6 +10732,177 @@ test("gateway startup inherits a legacy running update receipt with the unknown_
 
 test.each([
 	{
+		name: "indeterminate broker-stop timeout",
+		state: "indeterminate",
+		brokerResult: "failed",
+		adapterResult: undefined,
+		gatewayResult: "pending",
+	},
+	{
+		name: "failed broker-ok dependent failure",
+		state: "failed",
+		brokerResult: "ok",
+		adapterResult: "failed",
+		gatewayResult: "skipped",
+	},
+	{
+		name: "stale broker-ok dependent failure",
+		state: "stale",
+		brokerResult: "ok",
+		adapterResult: "stale",
+		gatewayResult: "skipped",
+	},
+] as const)("gateway startup fences a base warned unprepared $name receipt", async (shape) => {
+	directory = await mkdtemp(join(tmpdir(), `gajaeway-server-base-warned-unprepared-${shape.state}-`));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const restartId = `base-warned-unprepared-${shape.state}`;
+	const steps: Array<Record<string, unknown>> = [];
+	if (shape.brokerResult === "failed") {
+		steps.push({
+			label: "dev.gajaeway.broker",
+			result: "failed",
+			command: ["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"],
+			detail:
+				"launchd operation could not be confirmed after command timeout: launchctl bootout gui/501/dev.gajaeway.broker",
+		});
+	} else {
+		steps.push({ label: "dev.gajaeway.broker", result: "ok", exitStatus: 0 });
+	}
+	if (shape.adapterResult !== undefined) {
+		steps.push({
+			label: "dev.gajaeway.adapter-discord",
+			result: shape.adapterResult,
+			detail: shape.adapterResult === "stale" ? "no lease owner after restart" : "no running process after restart",
+		});
+	}
+	steps.push({ label: "dev.gajaeway.gateway", result: shape.gatewayResult });
+	const warnedReceipt = {
+		id: restartId,
+		trigger: "update",
+		state: shape.state,
+		drainPrepared: false,
+		warning: "running gateway lacks restart draining; this update relies on durable turn recovery",
+		platform: "darwin",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		...(shape.state === "indeterminate"
+			? { detail: "launchd operation could not be confirmed after command timeout: launchctl bootout" }
+			: {}),
+		steps,
+	};
+	await writeFile(join(directory, "restart-stack.json"), JSON.stringify(warnedReceipt), { mode: 0o600 });
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "held", verb: "gateway.status" });
+		await client.waitForFrame("held");
+		const held = client.frames.find((frame) => frame.id === "held")?.result.readiness;
+		expect(held.ready).toBe(false);
+		expect(held.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(held.failure.detail).toContain(`id=${restartId}`);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "reattach",
+			verb: "gateway.restart.prepare",
+			params: { restartId, waitMs: 0 },
+		});
+		await client.waitForFrame("reattach");
+		expect(client.frames.find((frame) => frame.id === "reattach")?.result).toEqual({ ready: true, drained: true });
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel",
+			verb: "gateway.restart.cancel",
+			params: { restartId },
+		});
+		await client.waitForFrame("cancel");
+		expect(client.frames.find((frame) => frame.id === "cancel")?.result).toEqual({ cancelled: false });
+		client.send({ v: "0.1", type: "request", id: "still-held", verb: "gateway.status" });
+		await client.waitForFrame("still-held");
+		const stillHeld = client.frames.find((frame) => frame.id === "still-held")?.result.readiness;
+		expect(stillHeld.ready).toBe(false);
+		expect(stillHeld.failure).toMatchObject({ code: "restart_drain_held" });
+	} finally {
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
+test("gateway startup honors explicit operator recovery on a warned unprepared receipt", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-operator-recovered-warned-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const recoveredReceipt = {
+		id: "operator-recovered-warned",
+		trigger: "update",
+		state: "failed",
+		drainPrepared: false,
+		operatorRecoveredAt: "2027-01-01T00:00:00.000Z",
+		warning: "running gateway lacks restart draining; this update relies on durable turn recovery",
+		platform: "darwin",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		steps: [
+			{ label: "dev.gajaeway.broker", result: "ok", exitStatus: 0 },
+			{ label: "dev.gajaeway.gateway", result: "skipped" },
+		],
+	};
+	await writeFile(join(directory, "restart-stack.json"), JSON.stringify(recoveredReceipt), { mode: 0o600 });
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "ready", verb: "gateway.status" });
+		await client.waitForFrame("ready");
+		expect(client.frames.find((frame) => frame.id === "ready")?.result.readiness).toMatchObject({
+			ready: true,
+			state: "ready",
+			reason: null,
+			failure: null,
+		});
+	} finally {
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
+test.each([
+	{
 		name: "failed-start",
 		state: "failed",
 		result: "failed",

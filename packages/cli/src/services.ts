@@ -402,22 +402,26 @@ async function removeDarwinDefinition(options: {
 	readonly serviceTarget: string;
 	readonly path: string;
 	readonly execute: (command: readonly string[], allowFailure?: boolean) => Promise<number>;
-}): Promise<boolean> {
+}): Promise<void> {
 	const printed = await options.execute(["launchctl", "print", options.serviceTarget], true);
 	if (printed === 0) {
 		await options.execute(["launchctl", "bootout", options.serviceTarget]);
 		await rm(options.path, { force: true });
-		return true;
+		return;
 	}
-	// Any other failure can hide a job that is still loaded. Unlink only after a
-	// successful bootout proves it was stopped; otherwise preserve the definition.
-	if (
-		printed !== LAUNCHCTL_SERVICE_NOT_FOUND &&
-		(await options.execute(["launchctl", "bootout", options.serviceTarget], true)) !== 0
-	)
-		return false;
+	if (printed === LAUNCHCTL_SERVICE_NOT_FOUND) {
+		await rm(options.path, { force: true });
+		return;
+	}
+	// Any other print failure can hide a job that is still loaded. Unlink only
+	// after a successful bootout proves it was stopped; otherwise preserve the
+	// definition and report the unresolved retirement.
+	const bootedOut = await options.execute(["launchctl", "bootout", options.serviceTarget], true);
+	if (bootedOut !== 0)
+		throw new Error(
+			`could not confirm retirement of ${options.serviceTarget}: launchctl print exited with status ${printed} and launchctl bootout exited with status ${bootedOut}`,
+		);
 	await rm(options.path, { force: true });
-	return true;
 }
 
 /**
@@ -454,7 +458,8 @@ export async function retireBrokerService(options: RetireBrokerServiceOptions): 
 	}
 	const target = `gui/${options.uid ?? process.getuid?.() ?? 0}`;
 	const serviceTarget = `${target}/${broker.label}`;
-	return await removeDarwinDefinition({ serviceTarget, path: brokerPath, execute });
+	await removeDarwinDefinition({ serviceTarget, path: brokerPath, execute });
+	return true;
 }
 
 /** Stops and removes service definitions whose executable or adapter configuration is no longer present. */

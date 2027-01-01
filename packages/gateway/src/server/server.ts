@@ -729,11 +729,18 @@ function receiptHasVerifiedGateway(receipt: ReceiptRecord): boolean {
 
 /** Legacy undrained updates could stop the broker after merely warning about the missing drain RPC. */
 function legacyUndrainedUpdateBrokerStop(receipt: ReceiptRecord, brokerStep: ReceiptRecord): boolean {
-	if (receipt.state !== "running") return false;
+	if (receipt.drainPrepared === true) return false;
 	if (receipt.trigger !== "update") return false;
 	if (typeof receipt.warning !== "string" || !receipt.warning.startsWith("running gateway lacks restart draining"))
 		return false;
-	return brokerStep.result === "pending" || brokerStep.result === "ok";
+	if (
+		receipt.state !== "running" &&
+		receipt.state !== "indeterminate" &&
+		receipt.state !== "failed" &&
+		receipt.state !== "stale"
+	)
+		return false;
+	return brokerStep.result !== "skipped";
 }
 
 function receiptCommittedBrokerReplacement(
@@ -741,6 +748,7 @@ function receiptCommittedBrokerReplacement(
 	brokerStep: ReceiptRecord,
 	brokerRecoveryMarker: boolean,
 ): boolean {
+	if (receipt.operatorRecoveredAt !== undefined) return false;
 	const preparedBroker = receipt.drainPrepared === true && brokerStep.result !== "skipped";
 	// Only an explicitly finalized failed/stale replacement with a terminal
 	// failed/stale broker step proves no broker mutation was committed. Missing,

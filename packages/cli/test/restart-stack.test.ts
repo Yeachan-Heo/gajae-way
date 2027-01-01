@@ -7148,6 +7148,98 @@ test("launcher retains a legacy running undrained update receipt with a pending 
 });
 
 test.each([
+	{
+		name: "indeterminate broker-stop timeout",
+		state: "indeterminate",
+		brokerResult: "failed",
+		adapterResult: undefined,
+		gatewayResult: "pending",
+	},
+	{
+		name: "failed broker-ok dependent failure",
+		state: "failed",
+		brokerResult: "ok",
+		adapterResult: "failed",
+		gatewayResult: "skipped",
+	},
+	{
+		name: "stale broker-ok dependent failure",
+		state: "stale",
+		brokerResult: "ok",
+		adapterResult: "stale",
+		gatewayResult: "skipped",
+	},
+] as const)("launcher, worker, and recovery preserve a base warned unprepared $name receipt until full-stack recovery", async (shape) => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const steps: RestartReceipt["steps"][number][] = [];
+	if (shape.brokerResult === "failed") {
+		steps.push({
+			label: "dev.gajaeway.broker",
+			result: "failed",
+			command: ["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"],
+			detail:
+				"launchd operation could not be confirmed after command timeout: launchctl bootout gui/501/dev.gajaeway.broker",
+		});
+	} else {
+		steps.push({ label: "dev.gajaeway.broker", result: "ok", exitStatus: 0 });
+	}
+	if (shape.adapterResult !== undefined) {
+		steps.push({
+			label: "dev.gajaeway.adapter-discord",
+			result: shape.adapterResult,
+			detail: shape.adapterResult === "stale" ? "no lease owner after restart" : "no running process after restart",
+		});
+	}
+	steps.push({ label: "dev.gajaeway.gateway", result: shape.gatewayResult });
+	const fixture: RestartReceipt = {
+		id: `base-warned-unprepared-${shape.state}`,
+		trigger: "update",
+		state: shape.state,
+		drainPrepared: false,
+		warning: "running gateway lacks restart draining; this update relies on durable turn recovery",
+		platform: "darwin",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		...(shape.state === "indeterminate"
+			? { detail: "launchd operation could not be confirmed after command timeout: launchctl bootout" }
+			: {}),
+		steps,
+	};
+	try {
+		await writeFile(restartReceiptPath(home), `${JSON.stringify(fixture, null, 2)}\n`, { mode: 0o600 });
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-replace-warned-unprepared" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(fixture);
+		const gatewayLease = await acquireLease(home, "gateway");
+		try {
+			await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+				"full-stack broker recovery requires stopping the unverified gateway",
+			);
+			expect(await readRestartReceipt(home)).toEqual(fixture);
+		} finally {
+			await gatewayLease.release();
+		}
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.drainPrepared).toBe(false);
+		expect(recovered.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+		const launched = await launchRestartStack({
+			home,
+			platform: "darwin",
+			worker: [process.execPath, "-e", "process.exit(0)"],
+		});
+		expect(launched.receipt.id).not.toBe(fixture.id);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test.each([
 	1, 3,
 ] as const)("Darwin failed bootout with a positively stopped broker and provision status %s never reports ok", async (provisionStatus) => {
 	const { home, cleanup } = await tempHome();
@@ -8677,6 +8769,55 @@ test("restart-stack retires an installed broker service for broker-free engines"
 		expect(host.ran).toContain("dev.gajaeway.broker");
 		expect(host.ran).toContain("daemon-reload");
 		expect(host.ran).toContain("dev.gajaeway.gateway");
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("restart-stack fails when a Darwin broker-free engine leaves broker retirement unresolved", async () => {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	const agentsDir = join(home, "agents");
+	await Promise.all([mkdir(binDir, { recursive: true }), mkdir(agentsDir, { recursive: true })]);
+	await writeFile(join(binDir, "gajaeway-gateway"), "stub");
+	await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1, engine: "claude" }), "utf8");
+	const broker = serviceSpecs().find((spec) => spec.id === "broker");
+	if (!broker) throw new Error("broker service specification missing");
+	const brokerPath = launchAgentPlistPath(broker, agentsDir);
+	const serviceTarget = `gui/501/${broker.label}`;
+	await writeFile(brokerPath, "<plist/>", "utf8");
+	const host = await fakeHost({ home, platform: "darwin" });
+	const commands: string[][] = [];
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			binDir,
+			launchAgentsDir: agentsDir,
+			id: "claude-retire-broker-unresolved",
+			trigger: "manual",
+			runner: async (command) => {
+				if (command[1] === "print" && command.at(-1) === serviceTarget) {
+					commands.push([...command]);
+					return 1;
+				}
+				if (command[1] === "bootout" && command.at(-1) === serviceTarget) {
+					commands.push([...command]);
+					return 3;
+				}
+				return host.options.runner(command);
+			},
+		});
+		expect(receipt.state).toBe("failed");
+		expect(receipt.detail).toContain("broker service retirement failed");
+		expect(receipt.detail).toContain(`could not confirm retirement of ${serviceTarget}`);
+		expect(receipt.steps.every((step) => step.result === "skipped")).toBe(true);
+		expect(commands).toEqual([
+			["launchctl", "print", serviceTarget],
+			["launchctl", "bootout", serviceTarget],
+		]);
+		expect(await Bun.file(brokerPath).exists()).toBe(true);
+		expect(host.ran).not.toContain("dev.gajaeway.gateway");
 	} finally {
 		await host.close();
 		await cleanup();

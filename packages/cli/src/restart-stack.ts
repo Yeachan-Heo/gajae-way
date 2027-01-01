@@ -156,6 +156,8 @@ export interface RestartReceipt {
 	gjcVersionToPinAfterBrokerRestart?: string;
 	/** Why the sequence never ran, e.g. the supervisor could not be started. */
 	detail?: string;
+	/** Operator confirmed the service manager settled and explicitly cleared a restart fence. */
+	operatorRecoveredAt?: string;
 	/** Warning for a safe, narrowly-scoped transition from a pre-drain gateway release. */
 	warning?: string;
 	/** Post-restart ops.cycle gate verification and settle outcome. */
@@ -1380,14 +1382,27 @@ function finalizeVerifiedBrokerSyncWarning(
 }
 
 function legacyUndrainedUpdateBrokerStop(receipt: RestartReceipt, brokerStep: RestartStep | undefined): boolean {
-	if (receipt.state !== "running") return false;
+	// Base producers warned an update after the gateway rejected the drain RPC
+	// and then restarted the broker without a prepared drain. Finalized failed
+	// or stale receipts can skip the gateway after broker success, and a Darwin
+	// broker-stop timeout leaves an indeterminate receipt; all retain the
+	// unverified broker obligation.
+	if (receipt.drainPrepared === true) return false;
 	if (receipt.trigger !== "update") return false;
 	if (typeof receipt.warning !== "string" || !receipt.warning.startsWith("running gateway lacks restart draining"))
 		return false;
-	return brokerStep !== undefined && (brokerStep.result === "pending" || brokerStep.result === "ok");
+	if (
+		receipt.state !== "running" &&
+		receipt.state !== "indeterminate" &&
+		receipt.state !== "failed" &&
+		receipt.state !== "stale"
+	)
+		return false;
+	return brokerStep !== undefined && brokerStep.result !== "skipped";
 }
 
 function brokerRecoveryRequired(receipt: RestartReceipt): boolean {
+	if (receipt.operatorRecoveredAt !== undefined) return false;
 	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 	const explicitRecovery = brokerRecoveryMarker(receipt);
 	const legacyUndrainedStop = legacyUndrainedUpdateBrokerStop(receipt, brokerStep);
@@ -1485,6 +1500,7 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 		receipt.state = "failed";
 		delete receipt.drainReleasePending;
 		receipt.drainPrepared = false;
+		receipt.operatorRecoveredAt = new Date().toISOString();
 		receipt.finishedAt = new Date().toISOString();
 		receipt.detail = "operator recovered after confirming the service manager has no operation in flight";
 		for (const step of receipt.steps) {
