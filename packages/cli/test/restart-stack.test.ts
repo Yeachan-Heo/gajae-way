@@ -5060,7 +5060,7 @@ async function startBaseGatewayServer(
 								fail("verb_failed", "terminal delivery acknowledgement was not confirmed before restart");
 							else write({ type: "response", id: frame.id, result: { ready: true, drained: true } });
 						} else if (verb === "gateway.restart.terminalDeliveries") {
-							if (options.supportsTerminalDeliveries === true) {
+							if (options.supportsTerminalDeliveries !== false) {
 								if (!state.terminalDeliveriesSettled)
 									fail("verb_failed", "terminal delivery acknowledgement was not confirmed before restart");
 								else write({ type: "response", id: frame.id, result: { ready: true } });
@@ -5163,8 +5163,8 @@ async function runBaseGatewayUpdate(
 	}
 }
 
-test("base-gateway-to-head-CLI update falls back to prepare terminal-delivery barrier and completes the gateway restart", async () => {
-	const fixture = await runBaseGatewayUpdate();
+test("legacy-gateway-to-head-CLI update falls back to prepare terminal-delivery barrier and completes the gateway restart", async () => {
+	const fixture = await runBaseGatewayUpdate({ supportsTerminalDeliveries: false });
 	try {
 		const { receipt, commands, gateway, gatewayReceiptAtRestart } = fixture;
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
@@ -5198,8 +5198,8 @@ test("base-gateway-to-head-CLI update falls back to prepare terminal-delivery ba
 	}
 });
 
-test("base-gateway-to-head-CLI update fails closed when the fallback prepare terminal-delivery barrier is unsettled", async () => {
-	const fixture = await runBaseGatewayUpdate({ terminalDeliveriesUnsettled: true });
+test("legacy-gateway-to-head-CLI update fails closed when the fallback prepare terminal-delivery barrier is unsettled", async () => {
+	const fixture = await runBaseGatewayUpdate({ terminalDeliveriesUnsettled: true, supportsTerminalDeliveries: false });
 	try {
 		const { receipt, commands, gateway } = fixture;
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
@@ -5228,8 +5228,8 @@ test("base-gateway-to-head-CLI update fails closed when the fallback prepare ter
 	}
 });
 
-test("head-gateway terminalDeliveries RPC is used directly without the prepare fallback", async () => {
-	const fixture = await runBaseGatewayUpdate({ supportsTerminalDeliveries: true });
+test("base-gateway-to-head-CLI update uses the terminalDeliveries RPC directly without the prepare fallback", async () => {
+	const fixture = await runBaseGatewayUpdate();
 	try {
 		const { receipt, gateway, gatewayReceiptAtRestart } = fixture;
 		const terminalDeliveriesIndex = gateway.requests.findIndex(
@@ -7047,6 +7047,100 @@ test("legacy gateway drain unknown verb with a provisioning warning reattaches a
 		expect(receipt.detail).toContain("broker-agent provision exited with status 1");
 		expect(receipt.detail).toContain("restart drain cancellation confirmed");
 		expect((await readRestartReceipt(home))?.drainReleased).toBe(true);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("legacy gateway update persists broker replacement intent before the broker stop and releases its inherited drain", async () => {
+	const { home, cleanup } = await tempHome();
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		join(home, "broker", "provision", "manifest.json"),
+		`${JSON.stringify({ version: 3, genId: "gen123", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
+	const host = await fakeHost({ home });
+	let persistedAtProvision: Awaited<ReturnType<typeof readRestartReceipt>>;
+	let reattachAttempts = 0;
+	let replacementCancelled = false;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "legacy-undrained-intent-before-stop",
+			trigger: "update",
+			runner: async (command) => {
+				if (command.includes("provision")) {
+					persistedAtProvision = await readRestartReceipt(home);
+					return 0;
+				}
+				if (command[1] === "bootstrap")
+					return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+				return host.options.runner(command);
+			},
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach") {
+					reattachAttempts++;
+					return {
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {
+							replacementCancelled = true;
+							return "cancelled" as const;
+						},
+						close: async () => {},
+					};
+				}
+				throw new ProtocolError("unknown_verb", "old gateway has no drain verb");
+			},
+		});
+		expect(persistedAtProvision?.state).toBe("running");
+		expect(persistedAtProvision?.drainPrepared).toBe(false);
+		expect(persistedAtProvision?.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+		expect(reattachAttempts).toBe(1);
+		expect(replacementCancelled).toBe(true);
+		expect(receipt.state).toBe("ok");
+		expect(receipt.warning).toContain("running gateway lacks restart draining");
+		expect(receipt.drainReleased).toBe(true);
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("launcher retains a legacy running undrained update receipt with a pending broker step", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	try {
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: "legacy-running-undrained-update",
+				trigger: "update",
+				state: "running",
+				drainPrepared: false,
+				warning: "running gateway lacks restart draining; this update relies on durable turn recovery",
+				platform: "darwin",
+				requestedAt: "2026-12-17T00:00:00.000Z",
+				steps: [
+					{ label: "dev.gajaeway.broker", result: "pending" },
+					{ label: "dev.gajaeway.gateway", result: "pending" },
+				],
+			}),
+		);
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-replace-undrained-broker" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
 	} finally {
 		await host.close();
 		await cleanup();

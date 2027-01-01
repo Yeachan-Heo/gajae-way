@@ -727,6 +727,15 @@ function receiptHasVerifiedGateway(receipt: ReceiptRecord): boolean {
 	});
 }
 
+/** Legacy undrained updates could stop the broker after merely warning about the missing drain RPC. */
+function legacyUndrainedUpdateBrokerStop(receipt: ReceiptRecord, brokerStep: ReceiptRecord): boolean {
+	if (receipt.state !== "running") return false;
+	if (receipt.trigger !== "update") return false;
+	if (typeof receipt.warning !== "string" || !receipt.warning.startsWith("running gateway lacks restart draining"))
+		return false;
+	return brokerStep.result === "pending" || brokerStep.result === "ok";
+}
+
 function receiptCommittedBrokerReplacement(
 	receipt: ReceiptRecord,
 	brokerStep: ReceiptRecord,
@@ -740,7 +749,11 @@ function receiptCommittedBrokerReplacement(
 		(receipt.state === "failed" || receipt.state === "stale") &&
 		(brokerStep.result === "failed" || brokerStep.result === "stale") &&
 		!brokerRecoveryMarker;
-	return brokerRecoveryMarker || (preparedBroker && !finalizedUncommittedFailure);
+	return (
+		brokerRecoveryMarker ||
+		legacyUndrainedUpdateBrokerStop(receipt, brokerStep) ||
+		(preparedBroker && !finalizedUncommittedFailure)
+	);
 }
 
 /** Base receipts could record a stopped broker as a terminal failed step with recovery not attempted. */

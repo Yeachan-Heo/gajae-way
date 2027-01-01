@@ -395,6 +395,31 @@ export interface RetireBrokerServiceOptions
 	readonly run: ServiceCommandRunner;
 }
 
+/** `launchctl print` exit status for "Could not find specified service". */
+const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
+
+async function removeDarwinDefinition(options: {
+	readonly serviceTarget: string;
+	readonly path: string;
+	readonly execute: (command: readonly string[], allowFailure?: boolean) => Promise<number>;
+}): Promise<boolean> {
+	const printed = await options.execute(["launchctl", "print", options.serviceTarget], true);
+	if (printed === 0) {
+		await options.execute(["launchctl", "bootout", options.serviceTarget]);
+		await rm(options.path, { force: true });
+		return true;
+	}
+	// Any other failure can hide a job that is still loaded. Unlink only after a
+	// successful bootout proves it was stopped; otherwise preserve the definition.
+	if (
+		printed !== LAUNCHCTL_SERVICE_NOT_FOUND &&
+		(await options.execute(["launchctl", "bootout", options.serviceTarget], true)) !== 0
+	)
+		return false;
+	await rm(options.path, { force: true });
+	return true;
+}
+
 /**
  * Stops and removes an installed broker definition for an engine that runs no
  * broker process. Unlike stale-binary cleanup this checks the definition, not
@@ -429,10 +454,7 @@ export async function retireBrokerService(options: RetireBrokerServiceOptions): 
 	}
 	const target = `gui/${options.uid ?? process.getuid?.() ?? 0}`;
 	const serviceTarget = `${target}/${broker.label}`;
-	if ((await execute(["launchctl", "print", serviceTarget], true)) === 0)
-		await execute(["launchctl", "bootout", serviceTarget]);
-	await rm(brokerPath, { force: true });
-	return true;
+	return await removeDarwinDefinition({ serviceTarget, path: brokerPath, execute });
 }
 
 /** Stops and removes service definitions whose executable or adapter configuration is no longer present. */
@@ -472,9 +494,7 @@ export async function removeStaleServices(options: RemoveStaleServicesOptions): 
 	const target = `gui/${options.uid ?? process.getuid?.() ?? 0}`;
 	for (const { label, path } of staleDefinitions) {
 		const serviceTarget = `${target}/${label}`;
-		if ((await execute(["launchctl", "print", serviceTarget], true)) === 0)
-			await execute(["launchctl", "bootout", serviceTarget]);
-		await rm(path, { force: true });
+		await removeDarwinDefinition({ serviceTarget, path, execute });
 	}
 }
 

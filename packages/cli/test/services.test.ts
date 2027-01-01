@@ -10,6 +10,7 @@ import {
 	GATEWAY_UNIT,
 	installPinnedGjcForServices,
 	installServices,
+	removeStaleServices,
 	restartOrder,
 	restartStackCommands,
 	servicePinManifest,
@@ -529,4 +530,69 @@ test("restart commands and order omit the broker for embedded/external agy serve
 		["systemctl", "--user", "restart", GATEWAY_UNIT],
 	]);
 	expect(restartOrder("darwin", { skipBrokerUnit: true }).map((spec) => spec.id)).not.toContain("broker");
+});
+
+test("Darwin stale cleanup preserves an adapter plist when launchctl print fails ambiguously", async () => {
+	const { home, cleanup } = await configuredHome();
+	const binDir = join(home, "bin");
+	const agentsDir = join(home, "agents");
+	const adapter = serviceSpecs().find((spec) => spec.id === "adapter-discord");
+	if (adapter === undefined) throw new Error("adapter service spec not found");
+	const plistPath = join(agentsDir, `dev.gajaeway.${adapter.id}.plist`);
+	const commands: string[][] = [];
+	try {
+		await mkdir(binDir);
+		await mkdir(agentsDir);
+		await writeFile(join(binDir, adapter.binary), "stub");
+		await writeFile(plistPath, "stale adapter definition");
+		await removeStaleServices({
+			binDir,
+			home,
+			platform: "darwin",
+			uid: 501,
+			launchAgentsDir: agentsDir,
+			env: { HOME: home, GAJAEWAY_HOME: home },
+			run: async (command) => {
+				commands.push([...command]);
+				return 1;
+			},
+		});
+		expect(commands).toEqual([
+			["launchctl", "print", `gui/501/${adapter.label}`],
+			["launchctl", "bootout", `gui/501/${adapter.label}`],
+		]);
+		expect(await Bun.file(plistPath).exists()).toBe(true);
+	} finally {
+		await cleanup();
+	}
+});
+
+test.each([
+	{ name: "the job is not loaded", print: 113, bootout: 3 },
+	{ name: "bootout succeeds after an ambiguous print", print: 1, bootout: 0 },
+])("Darwin stale cleanup unlinks an adapter plist when $name", async ({ print, bootout }) => {
+	const { home, cleanup } = await configuredHome();
+	const binDir = join(home, "bin");
+	const agentsDir = join(home, "agents");
+	const adapter = serviceSpecs().find((spec) => spec.id === "adapter-discord");
+	if (adapter === undefined) throw new Error("adapter service spec not found");
+	const plistPath = join(agentsDir, `dev.gajaeway.${adapter.id}.plist`);
+	try {
+		await mkdir(binDir);
+		await mkdir(agentsDir);
+		await writeFile(join(binDir, adapter.binary), "stub");
+		await writeFile(plistPath, "stale adapter definition");
+		await removeStaleServices({
+			binDir,
+			home,
+			platform: "darwin",
+			uid: 501,
+			launchAgentsDir: agentsDir,
+			env: { HOME: home, GAJAEWAY_HOME: home },
+			run: async (command) => (command[1] === "print" ? print : bootout),
+		});
+		expect(await Bun.file(plistPath).exists()).toBe(false);
+	} finally {
+		await cleanup();
+	}
 });

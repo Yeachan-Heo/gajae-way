@@ -1280,8 +1280,12 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					// It also runs detached: restarting the gateway kills a persona turn that
 					// invoked it, which must not end the sequence half-applied (issue #54).
 					const usage = "usage: gajaeway ops restart-stack [--status]|--recover --confirm-service-manager-settled";
-					const home = homeForEnvironment(process.env);
 					const flag = parsed.rest[1];
+					const isWorkerLaunch = flag === "--run" && parsed.rest.length === 3 && parsed.rest[2] !== undefined;
+					// The detached worker re-checks home provenance while it can still settle
+					// a rejected queued receipt; direct launches reject project-dotenv homes.
+					if (!isWorkerLaunch) assertTrustedProjectEnvironment(["GAJAEWAY_HOME"], process.env);
+					const home = homeForEnvironment(process.env);
 					if (flag === "--run" && parsed.rest.length === 3 && parsed.rest[2]) {
 						const receipt = await runRestartStack({
 							...options.restartStack?.run,
@@ -2235,6 +2239,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "services": {
 				const service = parseServicesArgs(parsed.rest);
+				assertTrustedProjectEnvironment(["GAJAEWAY_HOME"], process.env);
 				const home = homeForEnvironment(process.env);
 				await using _services = await acquireLease(home, "services");
 				// Check before touching the worker's lease: even brief contention aborts it.
@@ -2282,6 +2287,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				break;
 			case "update": {
 				const update = parseUpdateArgs(parsed.rest);
+				assertTrustedProjectEnvironment(["GAJAEWAY_HOME"], process.env);
 				const result = await runUpdate({
 					args: update,
 					home: homeForEnvironment(process.env),

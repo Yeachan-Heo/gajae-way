@@ -1158,6 +1158,7 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 		assertTrustedRestartEnvironment("GAJAEWAY_BIN_DIR", env, trustedBinDir);
 		assertTrustedRestartEnvironment("GAJAEWAY_LAUNCH_AGENTS_DIR", env, trustedLaunchAgentsDir);
 		assertTrustedRestartEnvironment("GAJAEWAY_GJC_VERSION_TO_PIN", env, trustedGjcVersion);
+		if (env.GAJAEWAY_HOME !== undefined) assertTrustedProjectEnvironment(["GAJAEWAY_HOME"], env);
 	} catch (error) {
 		const rejection = await failRejectedQueuedReceipt({
 			home: options.home,
@@ -1204,7 +1205,10 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 	let preparedDrain: { readonly lease: RestartDrainLease; readonly receipt: RestartReceipt } | undefined;
 	let receipt: RestartReceipt | undefined;
 	const mutation = { brokerMutated: false, gatewayVerified: false, managerUnsettled: false, superseded: false };
-	const runContext: { cycleEligible: boolean } = { cycleEligible: false };
+	const runContext: { cycleEligible: boolean; brokerReplacementIntentPersisted: boolean } = {
+		cycleEligible: false,
+		brokerReplacementIntentPersisted: false,
+	};
 	try {
 		receipt = await runRestartStackWithLease(
 			effectiveOptions,
@@ -1245,6 +1249,7 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 					options,
 					mutation.managerUnsettled,
 					drainSuperseded,
+					runContext.brokerReplacementIntentPersisted,
 				);
 				if (
 					runContext.cycleEligible &&
@@ -1374,9 +1379,18 @@ function finalizeVerifiedBrokerSyncWarning(
 	}
 }
 
+function legacyUndrainedUpdateBrokerStop(receipt: RestartReceipt, brokerStep: RestartStep | undefined): boolean {
+	if (receipt.state !== "running") return false;
+	if (receipt.trigger !== "update") return false;
+	if (typeof receipt.warning !== "string" || !receipt.warning.startsWith("running gateway lacks restart draining"))
+		return false;
+	return brokerStep !== undefined && (brokerStep.result === "pending" || brokerStep.result === "ok");
+}
+
 function brokerRecoveryRequired(receipt: RestartReceipt): boolean {
 	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 	const explicitRecovery = brokerRecoveryMarker(receipt);
+	const legacyUndrainedStop = legacyUndrainedUpdateBrokerStop(receipt, brokerStep);
 	const preparedBroker = receipt.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped";
 	// Match the gateway classifier: only a finalized failed/stale receipt with a
 	// terminal failed/stale broker step and no explicit marker is uncommitted.
@@ -1384,7 +1398,10 @@ function brokerRecoveryRequired(receipt: RestartReceipt): boolean {
 		(receipt.state === "failed" || receipt.state === "stale") &&
 		(brokerStep?.result === "failed" || brokerStep?.result === "stale") &&
 		!explicitRecovery;
-	return (explicitRecovery || (preparedBroker && !finalizedUncommittedFailure)) && !gatewayVerified(receipt);
+	return (
+		(explicitRecovery || legacyUndrainedStop || (preparedBroker && !finalizedUncommittedFailure)) &&
+		!gatewayVerified(receipt)
+	);
 }
 
 function assertBrokerRecoveryNotPending(receipt: RestartReceipt | undefined): void {
@@ -1517,7 +1534,7 @@ async function runRestartStackWithLease(
 	options: RunRestartOptions,
 	onDrainPrepared: (drain: RestartDrainLease, receipt: RestartReceipt) => void,
 	mutation: { brokerMutated: boolean; gatewayVerified: boolean; managerUnsettled: boolean; superseded: boolean },
-	runContext: { cycleEligible: boolean },
+	runContext: { cycleEligible: boolean; brokerReplacementIntentPersisted: boolean },
 	trusted: TrustedRestartLaunchFields,
 ): Promise<RestartReceipt> {
 	const platform = options.platform ?? currentPlatform();
@@ -1950,6 +1967,18 @@ async function runRestartStackWithLease(
 							`broker manifest version ${brokerManifest.version} is missing a valid source and dataSource; restore the manifest or run \`gajaeway setup --broker-agent --from <dir>\` before provisioning`,
 						);
 					}
+					// A legacy undrained update has no drainPrepared fence, so persist a
+					// conservative replacement obligation before the stop can mutate the broker.
+					if (receipt.drainPrepared !== true && receipt.warning !== undefined) {
+						markBrokerReplacementCommitment(receipt);
+						try {
+							await writeReceipt(options.home, receipt);
+							runContext.brokerReplacementIntentPersisted = true;
+						} catch (error) {
+							clearBrokerReplacementCommitment(receipt);
+							throw error;
+						}
+					}
 					const stopCommand = serviceStopCommand(platform, options.uid);
 					const stopOutcome = await runServiceCommand(stopCommand, {
 						afterSettled: (outcome) => {
@@ -1974,6 +2003,8 @@ async function runRestartStackWithLease(
 					brokerStopObserved =
 						stopAccepted || (platform === "darwin" && isServicePositivelyStopped(await probe(step.label)));
 					if (!brokerStopObserved) {
+						// An exited stop without positive stop evidence proves no broker mutation.
+						if (stopOutcome.kind === "exited") clearBrokerReplacementCommitment(receipt);
 						throw new Error(
 							stopOutcome.kind === "exited"
 								? `${stopCommand.join(" ")} exited with status ${stopOutcome.status}`
@@ -2428,6 +2459,7 @@ async function releaseRestartDrain(
 	options: RunRestartOptions,
 	managerUnsettled: boolean,
 	superseded: boolean,
+	legacyInheritedDrain: boolean,
 ): Promise<void> {
 	if (superseded && !managerUnsettled) {
 		try {
@@ -2499,7 +2531,8 @@ async function releaseRestartDrain(
 	// Legacy gateways without drain RPCs still create an inheritable receipt when a
 	// provisioning warning marks it indeterminate before the replacement gateway boots.
 	const shouldReattachDrain =
-		gatewayRestarted && (receipt.drainPrepared === true || (verifiedWarning && receipt.warning !== undefined));
+		gatewayRestarted &&
+		(receipt.drainPrepared === true || (verifiedWarning && receipt.warning !== undefined) || legacyInheritedDrain);
 	if (receipt.state === "indeterminate" && !verifiedWarning) {
 		await closeRestartDrain(restartDrain, restartId);
 		return;
@@ -2672,6 +2705,7 @@ export async function launchRestartStack(
 	assertTrustedRestartEnvironment("GAJAEWAY_BIN_DIR", workerEnv, options.binDir);
 	assertTrustedRestartEnvironment("GAJAEWAY_LAUNCH_AGENTS_DIR", workerEnv, options.launchAgentsDir);
 	assertTrustedRestartEnvironment("GAJAEWAY_GJC_VERSION_TO_PIN", workerEnv, options.gjcVersionToPinAfterBrokerRestart);
+	if (workerEnv.GAJAEWAY_HOME !== undefined) assertTrustedProjectEnvironment(["GAJAEWAY_HOME"], workerEnv);
 	let servicesLease: Lease | undefined;
 	try {
 		if (!options.servicesLeaseHeld) servicesLease = await acquireLease(options.home, "services");
