@@ -1,5 +1,5 @@
 import bootstrapScript from "./bootstrap.sh" with { type: "text" };
-import { isLoggedIn } from "./credentials";
+import { connectedLogins } from "./credentials";
 import { ENGINES, type Engine } from "./login";
 import { discardFailed, type Gajae, type GajaeRuntime, type GajaeSize } from "./runtime";
 import servicesScript from "./services.sh" with { type: "text" };
@@ -15,6 +15,8 @@ export interface GajaeDetail {
 	/** The configured default model; gjc cannot answer without one. */
 	readonly model?: string;
 	readonly loggedIn: boolean;
+	/** What it is signed in to: gjc providers, or the engine itself. */
+	readonly logins: readonly string[];
 	readonly ready: boolean;
 	readonly platforms: readonly string[];
 }
@@ -51,10 +53,12 @@ export class Fleet {
 		const [config = "", platforms = "", readiness = ""] = output.split("\n");
 		const { engine, model } = JSON.parse(config) as { engine: Engine; model: unknown };
 		if (!ENGINES.includes(engine)) throw new Error(`${name} runs an unsupported engine: ${engine}`);
+		const logins = await connectedLogins(this.runtime, name, engine);
 		return {
 			engine,
 			...(typeof model === "string" ? { model } : {}),
-			loggedIn: await isLoggedIn(this.runtime, name, engine),
+			loggedIn: logins.length > 0,
+			logins,
 			ready: readiness === "ready",
 			platforms: platforms.split(",").filter(Boolean),
 		};

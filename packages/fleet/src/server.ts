@@ -111,6 +111,8 @@ export function startFleetServer(options: FleetServerOptions) {
 	/** Gajaes being issued, or whose issue failed and has not been dismissed. Keys are `place/name`. */
 	const issuing = new Map<string, { readonly error?: string; readonly leftover?: boolean }>();
 	const logins = new Map<string, LoginSession>();
+	/** How the latest sign-in of a gajae ended; absent while one is still waiting for the person. */
+	const signIns = new Map<string, "done" | "failed">();
 	const fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
 	/** Slack apps waiting for their workspace's approval, by OAuth state. */
 	const approvals = new Map<string, { readonly key: string; readonly app: SlackApp }>();
@@ -193,6 +195,7 @@ export function startFleetServer(options: FleetServerOptions) {
 			case "inspect":
 				return {
 					...(await fleet.inspect(name)),
+					...(signIns.has(key) ? { signIn: signIns.get(key) } : {}),
 					...(place === "local" && bridge ? { aside: bridge.connected(name) } : {}),
 				};
 			case "start":
@@ -215,11 +218,16 @@ export function startFleetServer(options: FleetServerOptions) {
 			}
 			case "login": {
 				logins.get(key)?.cancel();
+				signIns.delete(key);
 				const session = await startLogin(fleet.runtime, name, oneOf(LOGIN_METHODS, body, "method"));
 				logins.set(key, session);
-				// The UI learns the outcome from `inspect`; a refused login only ends the session.
-				const finish = () => void (logins.get(key) === session && logins.delete(key));
-				session.done.then(finish, finish);
+				// The UI learns the outcome from `inspect`. A session that a newer one replaced has none.
+				const finish = (outcome: "done" | "failed") => () => {
+					if (logins.get(key) !== session) return;
+					logins.delete(key);
+					signIns.set(key, outcome);
+				};
+				session.done.then(finish("done"), finish("failed"));
 				return session.prompt;
 			}
 			case "login-code": {
