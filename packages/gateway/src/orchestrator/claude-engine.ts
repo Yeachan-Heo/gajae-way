@@ -52,12 +52,10 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 	#contextTokens: number | undefined;
 	#model: string | undefined;
 	#errorCode: string | undefined;
-	#finished = false;
 
 	push(line: string): readonly CliStreamEvent[] {
 		const trimmed = line.trim();
-		// Background work can report again after the turn's result; the turn is already settled then.
-		if (!trimmed.startsWith("{") || this.#finished) return [];
+		if (!trimmed.startsWith("{")) return [];
 		let record: Json | undefined;
 		try {
 			record = asRecord(JSON.parse(trimmed));
@@ -141,14 +139,19 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 	#usage(record: Json): { readonly usage?: { readonly totalTokens: number; readonly contextPercent?: number } } {
 		const totalTokens = this.#contextTokens;
 		if (totalTokens === undefined) return {};
-		const window = asRecord(asRecord(record.modelUsage)?.[this.#model ?? ""])?.contextWindow;
+		// Messages name the canonical model; usage is keyed by the selected variant, such as `claude-opus-5[1m]`.
+		const window = Object.entries(asRecord(record.modelUsage) ?? {})
+			.map(([name, value]) => ({ name, entry: asRecord(value) }))
+			.find(({ name, entry }) => name === this.#model || entry?.canonicalModel === this.#model)?.entry?.contextWindow;
 		if (typeof window !== "number" || !(window > 0)) return { usage: { totalTokens } };
 		return { usage: { totalTokens, contextPercent: Math.round((100 * totalTokens) / window) } };
 	}
 
 	#result(record: Json, conversationId: string): CliStreamEvent {
-		this.#finished = true;
-		const usage = this.#usage(record);
+		const usage = {
+			...this.#usage(record),
+			...(asRecord(record.origin)?.kind === "task-notification" ? { autonomous: true as const } : {}),
+		};
 		const subtype = text(record.subtype) ?? "unknown";
 		if (subtype === "success" && record.is_error !== true)
 			return {
@@ -163,6 +166,7 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 			? record.errors.filter((item): item is string => typeof item === "string")
 			: [];
 		const reason = this.#errorCode ?? (subtype === "success" ? "turn_failed" : subtype);
+		this.#errorCode = undefined;
 		return {
 			event: "result",
 			conversationId,
@@ -175,12 +179,17 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 	}
 }
 
+/** Shorter than the persona actor's stalled-turn cutoff, so a finished reply settles as a success. */
+const BACKGROUND_WORK_GRACE_MS = 10 * 60_000;
+
 /** Launches one `claude -p` process per turn and resumes the session by its native id. */
 export function claudeTurnAdapter(config: ClaudeEngineConfig): CliTurnAdapter {
 	return {
 		engine: "claude",
 		transport: "per-turn",
 		alwaysReportsResult: true,
+		// Background work started by the turn can report again after the first result.
+		resultGraceMs: BACKGROUND_WORK_GRACE_MS,
 		// Conversations started before `--setting-sources user` may carry repository
 		// instructions in their transcripts, so only conversations stamped under this
 		// policy are eligible for `--resume`.

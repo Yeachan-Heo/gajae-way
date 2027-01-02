@@ -21,7 +21,7 @@ export const CONNECT_ENV = {
 } as const;
 
 export const CONNECT_USAGE =
-	"usage: gajaeway connect slack [--relay-url URL] [--engine gjc|agy|claude|codex] [--owner ID[,ID...]] [--no-browser] [--timeout-ms N]";
+	"usage: gajaeway connect slack [--relay-url URL] [--engine gjc|agy|claude|codex] [--owner ID[,ID...]] [--no-browser] [--timeout-ms N]\n       gajaeway connect status|github|google";
 
 export interface ParsedConnectArgs {
 	readonly platform: ConnectPlatform;

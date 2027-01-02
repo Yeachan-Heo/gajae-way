@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- **cli**: Add built-in GitHub and Google Workspace integrations: `gajaeway connect github|google` installs the official CLI if needed and runs its login, `gajaeway connect status` shows what is connected, and every persona session is told how to use them
 - **fleet**: Add a minimal control plane that issues, signs in, connects, stops, and deletes isolated gajaes, each in its own Lima VM on a Mac or its own StatefulSet on a Linux server added over SSH or a Kubernetes cluster, with chat tokens kept in the OS keychain
 - **fleet**: Let a `gjc` gajae use a custom OpenAI- or Anthropic-compatible API, a ChatGPT login, a Claude login, or a mix, and choose its model from the window
 - **fleet**: Connect gajaes in local VMs to the Aside browser already open on the Mac, without setup and without copying cookies or profiles into the VM; it can be turned off in the window
@@ -13,6 +14,19 @@
 
 ### Fixes
 - **fleet**: Create and start local macOS VMs when the user's Lima `default.yaml` selects krunkit, a driver the app does not include; new VMs use `vz`, and existing ones that no longer load switch to it
+- **gateway**: End a CLI-engine turn (`agy`, `claude`, `codex`) when its process exits even if a surviving child still holds the output pipes, instead of leaving the conversation busy and failing finished monitor turns with a timeout
+- **gateway**: Deliver a follow-up Claude Code reports before its process exits, instead of dropping everything after its first result; background shell commands still end about five seconds after the reply
+- **gateway**: Measure an `agy` conversation's context by its last model request instead of the usage total of its whole history, which passed the compaction threshold for good after a while: every turn then resent the persona and repeated ineffective compactions moved the conversation to a fresh session
+- **gateway**: Compact `agy` conversations with `/compact`; `agy conversations compact` only shrinks files on disk
+- **gateway**: Do not show a message that waits for its own turn to the turn before it, so engines without live steering no longer answer it twice
+- **gateway**: Retry a turn `agy` refused before it reached a model, such as `invalid model selection` while offline
+- **gateway**: Hold a monitor event whose `agy` turn was stopped by a gateway shutdown instead of authoring it again
+- **work**: Stop retrying a directive four times a second against a running lane whose engine cannot be steered; the lane receives it with its next attempt
+- **gateway**: Report the context share of Claude Code model variants such as `claude-opus-5[1m]`, which always read 0%
+- **gateway**: Do not take a report about background work left by an earlier Claude Code process as the answer to a resumed turn
+- **gateway**: Report the background jobs of a running CLI-engine process as unknown instead of none, and log when `holdAwaitedJobs` is not supported
+- **gateway**: Size a CLI engine's process pool for conversations and work lanes together, and limit monitor turns to half of it, so they no longer delay replies
+- **gateway**: Read Codex's context size from its rollout file, so the persona is resent only when needed instead of on every turn, and monitor `contextRollTokens` works with `codex`
 - **cli**: Include View Channel and Attach Files in the Discord invite link; the link requested voice activity detection instead of Attach Files
 
 ## [0.7.2] - 2026-12-31
