@@ -198,6 +198,7 @@ test("fresh persona workspace discovers the bundled self-ops skill without pream
 		const preamble = await persona.systemPreamble();
 		expect(Buffer.byteLength(SELF_OPS_PREAMBLE_POINTER, "utf8")).toBeLessThan(2 * 1024);
 		expect(preamble).toContain("/skill:self-ops");
+		expect(preamble).toContain("gajaeway connect google");
 		expect(preamble).not.toContain("launchctl kickstart -k");
 		expect(preamble).not.toContain("gateway.db");
 	} finally {

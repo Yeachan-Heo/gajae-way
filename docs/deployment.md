@@ -345,6 +345,23 @@ These engines differ from `gjc`: a message sent during a turn waits for the next
 
 Changing `engine` on an existing home changes the broker authority. Stop the gateway and follow [Explicit broker-authority cutover](runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) with `--agent-dir "$GAJAEWAY_HOME/broker/claude"` (or `broker/codex`, or the configured `stateDir`). Existing conversations start fresh on the new engine.
 
+### Built-in integrations: GitHub and Google Workspace
+
+```sh
+gajaeway connect status
+gajaeway connect github
+gajaeway connect google
+gajaeway connect google --services gmail,calendar --readonly
+```
+
+`connect github` uses the [GitHub CLI](https://cli.github.com) (`gh`) and `connect google` uses the [Google Workspace CLI](https://github.com/googleworkspace/cli) (`gws`). A missing CLI is installed with Homebrew (or npm for `gws`); without either, the command prints the install page. The login then runs in your terminal and browser.
+
+Google needs an OAuth client once. When none is configured, `connect google` runs `gws auth setup`, which requires `gcloud`. To use an existing Desktop OAuth client instead, set `GOOGLE_WORKSPACE_CLI_CLIENT_ID` and `GOOGLE_WORKSPACE_CLI_CLIENT_SECRET`. The default services are Gmail, Calendar, Drive, Docs, Sheets and Tasks. Passing `--services` or `--readonly` signs in again with the new scopes.
+
+Tokens stay in each CLI's own storage; gajaeway does not read or copy them. Run the command as the OS user that runs the gateway. If a CLI was installed after the services were, rerun `gajaeway services install` when its directory is not on the service `PATH`.
+
+Every persona session is told how to use both tools and to act on private data only at the owner's request. That is an instruction, not an access boundary: any session running as this OS user can use these logins. Work lanes do not get the GitHub login (see below) but do share the Google one. Use `--readonly` or a dedicated account to limit exposure. The Docker image does not include either CLI.
+
 ### GitHub access for work lanes
 
 With the pinned GJC 0.22.0 broker, new and resumed work hosts receive a private
