@@ -107,12 +107,10 @@ case "$stops" in
 esac
 while [ "${stops#0}" != "$stops" ]; do stops="${stops#0}"; done
 [ -n "$stops" ] || stops=0
-if [ "$stops" != "$RECORDED" ]; then
+if [ "$stops" != "$RECORDED" ] || [ -e "$HOME/.gajaeway-screen.off" ]; then
 	echo gajae-screen:cancelled
 	exit 0
 fi
-# Only older fleet processes read this marker. The screen is being opened, so it no longer applies.
-rm -f "$HOME/.gajaeway-screen.off"
 
 if ! running Xvnc && ! running Xtigervnc; then
 	rm -f "$DIR/screen.sock" /tmp/.X1-lock /tmp/.X11-unix/X1

@@ -248,12 +248,21 @@ guestTest("the start script refuses to launch when the stop counter changed", as
 	expect(launched()).toContain("Xvnc");
 });
 
-guestTest("a guest with the old stop marker still starts when the stop counter matches", async () => {
-	const { home, browsers, runtime, launched } = setup();
+guestTest("a stop of an older fleet process cancels a pending start, but not a later one", async () => {
+	const { home, browsers, exec, runtime, launched } = setup();
 	writeFileSync(join(browsers, ".complete"), "");
-	writeFileSync(join(home, ".gajaeway-screen.off"), "");
-	const result = await runStartScript(runtime, "0");
-	expect(result.exitCode).toBe(0);
+	// The older stop.sh writes this marker and does not advance the counter.
+	const olderStop = () => writeFileSync(join(home, ".gajaeway-screen.off"), "");
+	olderStop();
+	const { runtime: pending, at, release } = gated(exec, "apt-get update");
+	const starting = startScreen(pending, "red");
+	await at;
+	olderStop();
+	release();
+	expect(await starting).toBe(false);
+	expect(launched()).toBe("");
+
+	expect(await startScreen(runtime, "red")).toBe(true);
 	expect(launched()).toContain("Xvnc");
 });
 
@@ -273,8 +282,7 @@ guestTest("a missing or unreadable stop counter is treated as zero", async () =>
 
 	writeFileSync(join(root, "launch.log"), "");
 	writeFileSync(counter, "not a number\n");
-	const malformed = await runStartScript(runtime, "0");
-	expect(malformed.exitCode).toBe(0);
+	expect(await startScreen(runtime, "red")).toBe(true);
 	expect(launched()).toContain("Xvnc");
 });
 
