@@ -865,6 +865,8 @@ export class WorkLaneManager {
 	readonly #failures = new Map<string, { failures: number; reason: string }>();
 	/** Folded directive-recovery diagnostics per open attempt; they outlive observer re-adoption. */
 	readonly #directiveRecoveryLogs = new Map<string, DirectiveRecoveryLogState>();
+	/** Directives whose first "new" steer is owned by an in-flight directive add, keyed by opRef and directive ID. */
+	readonly #initialDirectiveDeliveries = new Set<string>();
 	readonly #waiters = new Map<string, Set<Waiter>>();
 	/** Exact output belongs to an interested invocation, not its observer or later waiter. */
 	readonly #runCalls = new Map<string, RunCall>();
@@ -3968,22 +3970,28 @@ export class WorkLaneManager {
 			return { directive: inserted, attempts: targets };
 		});
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
-		for (const [name, opRef] of attempts) {
-			try {
-				await this.recover();
-				if (this.#db.core.metaGet(`${DIRECTIVE_KEY_PREFIX}${directive.id}`) === undefined) {
-					propagated.push({ name, steered: false, reason: "directive_removed" });
-					continue;
+		const initialDeliveries = [...attempts.values()].map((opRef) => `${opRef}:${directive.id}`);
+		for (const key of initialDeliveries) this.#initialDirectiveDeliveries.add(key);
+		try {
+			for (const [name, opRef] of attempts) {
+				try {
+					await this.recover();
+					if (this.#db.core.metaGet(`${DIRECTIVE_KEY_PREFIX}${directive.id}`) === undefined) {
+						propagated.push({ name, steered: false, reason: "directive_removed" });
+						continue;
+					}
+					const result = await this.#deliverDirectives(name, opRef, [directive], "new");
+					propagated.push(result.steered ? { name, steered: true } : { name, steered: false, reason: result.reason });
+				} catch (error) {
+					const reason =
+						error instanceof ProtocolError
+							? String((error.detail as { reasonCode?: unknown } | undefined)?.reasonCode ?? error.code)
+							: "steer_failed";
+					propagated.push({ name, steered: false, reason });
 				}
-				const result = await this.#deliverDirectives(name, opRef, [directive], "new");
-				propagated.push(result.steered ? { name, steered: true } : { name, steered: false, reason: result.reason });
-			} catch (error) {
-				const reason =
-					error instanceof ProtocolError
-						? String((error.detail as { reasonCode?: unknown } | undefined)?.reasonCode ?? error.code)
-						: "steer_failed";
-				propagated.push({ name, steered: false, reason });
 			}
+		} finally {
+			for (const key of initialDeliveries) this.#initialDirectiveDeliveries.delete(key);
 		}
 		console.error(
 			`work_directive_added id=${directive.id} scope=${scope} lanes=${propagated.length} steered=${propagated.filter((lane) => lane.steered).length}`,
@@ -4185,7 +4193,9 @@ export class WorkLaneManager {
 		runtime: WorkAttemptRuntime,
 		accepted = hasAcceptanceEvidence(runtime),
 	): Promise<void> {
-		const active = this.#activeDirectives(runtime);
+		const active = this.#activeDirectives(runtime).filter(
+			(directive) => !this.#initialDirectiveDeliveries.has(`${runtime.opRef}:${directive.id}`),
+		);
 		if (!active.length) {
 			this.#flushDirectiveRecoveryLog(runtime.opRef);
 			return;
