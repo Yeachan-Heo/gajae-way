@@ -3970,28 +3970,25 @@ export class WorkLaneManager {
 			return { directive: inserted, attempts: targets };
 		});
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
-		const initialDeliveries = [...attempts.values()].map((opRef) => `${opRef}:${directive.id}`);
-		for (const key of initialDeliveries) this.#initialDirectiveDeliveries.add(key);
-		try {
-			for (const [name, opRef] of attempts) {
-				try {
-					await this.recover();
-					if (this.#db.core.metaGet(`${DIRECTIVE_KEY_PREFIX}${directive.id}`) === undefined) {
-						propagated.push({ name, steered: false, reason: "directive_removed" });
-						continue;
-					}
-					const result = await this.#deliverDirectives(name, opRef, [directive], "new");
-					propagated.push(result.steered ? { name, steered: true } : { name, steered: false, reason: result.reason });
-				} catch (error) {
-					const reason =
-						error instanceof ProtocolError
-							? String((error.detail as { reasonCode?: unknown } | undefined)?.reasonCode ?? error.code)
-							: "steer_failed";
-					propagated.push({ name, steered: false, reason });
+		for (const opRef of attempts.values()) this.#initialDirectiveDeliveries.add(`${opRef}:${directive.id}`);
+		for (const [name, opRef] of attempts) {
+			try {
+				await this.recover();
+				if (this.#db.core.metaGet(`${DIRECTIVE_KEY_PREFIX}${directive.id}`) === undefined) {
+					propagated.push({ name, steered: false, reason: "directive_removed" });
+					continue;
 				}
+				const result = await this.#deliverDirectives(name, opRef, [directive], "new");
+				propagated.push(result.steered ? { name, steered: true } : { name, steered: false, reason: result.reason });
+			} catch (error) {
+				const reason =
+					error instanceof ProtocolError
+						? String((error.detail as { reasonCode?: unknown } | undefined)?.reasonCode ?? error.code)
+						: "steer_failed";
+				propagated.push({ name, steered: false, reason });
+			} finally {
+				this.#initialDirectiveDeliveries.delete(`${opRef}:${directive.id}`);
 			}
-		} finally {
-			for (const key of initialDeliveries) this.#initialDirectiveDeliveries.delete(key);
 		}
 		console.error(
 			`work_directive_added id=${directive.id} scope=${scope} lanes=${propagated.length} steered=${propagated.filter((lane) => lane.steered).length}`,
