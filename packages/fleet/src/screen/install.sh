@@ -4,8 +4,13 @@
 set -eu
 
 BROWSERS="${BROWSERS:-/opt/gajae-browsers}"
+# Opening the screen again while it installs waits for the first install, then finds it done.
+exec 9> "$HOME/.gajaeway-screen.lock"
+flock 9
 if command -v Xvnc > /dev/null && command -v tint2 > /dev/null && [ -f "$BROWSERS/.complete" ]; then exit 0; fi
 
+# Ubuntu's own background updates take the same lock. A file, because playwright runs apt too.
+echo 'DPkg::Lock::Timeout "600";' | sudo tee /etc/apt/apt.conf.d/90gajae-wait > /dev/null
 sudo apt-get update -q -o Acquire::Retries=5
 sudo apt-get install -y -q -o Acquire::Retries=5 --no-install-recommends \
 	tigervnc-standalone-server openbox tint2 feh xterm x11-xserver-utils fonts-noto-cjk fonts-inter

@@ -6,11 +6,14 @@ BROWSERS="${BROWSERS:-/opt/gajae-browsers}"
 DIR="$HOME/.gajaeway-screen"
 export DISPLAY=:1
 umask 077
+# Two windows opening at once must not start two displays.
+exec 9> "$HOME/.gajaeway-screen.lock"
+flock 9
 mkdir -p "$DIR/openbox" "$HOME/.themes/gajae/openbox-3" "$HOME/.local/share/applications"
 cat > "$DIR/wallpaper.png"
 
-# Detached, so they outlive the connection that started them.
-launch() { setsid nohup "$@" > /dev/null 2>&1 < /dev/null & }
+# Detached, so they outlive the connection that started them, and without the lock.
+launch() { setsid nohup "$@" > /dev/null 2>&1 < /dev/null 9>&- & }
 running() { pgrep -u "$(id -u)" -x "$1" > /dev/null; }
 
 CHROME="$(find "$BROWSERS" -type f -name chrome -perm -u+x | sort | tail -n 1)"
