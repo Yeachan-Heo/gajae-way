@@ -1628,10 +1628,10 @@ esac`,
 		const scriptRoot = await mkdtemp(join(tmpdir(), "gajaeway-precheck-schema75-scripts-"));
 		tempDirs.push(home, scriptRoot);
 
-		expect(LATEST_SCHEMA_VERSION).toBe(75);
+		expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(75);
 		const config = makeConfig(home, scriptRoot);
 		const fresh = await Store.open(config.dbPath);
-		expect(fresh.schemaVersion).toBe(75);
+		expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		const reg = new MonitorRegistry(fresh);
 		const created = reg.add({
 			name: "schema75-optin",
@@ -1647,14 +1647,14 @@ esac`,
 		});
 		fresh.close();
 
-		// Simulate a schema-74 database upgrading to schema 75.
+		// Simulate a schema-74 database upgrading through schema 75 to latest.
 		const raw = new Database(config.dbPath);
-		raw.exec("DELETE FROM schema_migrations WHERE version = 75");
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 75");
 		expect(raw.query("SELECT MAX(version) AS v FROM schema_migrations").get()).toEqual({ v: 74 });
 		raw.close();
 
 		const upgraded = await Store.open(config.dbPath);
-		expect(upgraded.schemaVersion).toBe(75);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		expect(new MonitorRegistry(upgraded).get(created.monitorId)?.trigger).toEqual(created.trigger);
 		upgraded.close();
 

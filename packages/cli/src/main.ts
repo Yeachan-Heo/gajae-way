@@ -56,6 +56,7 @@ import { type RunConnectOptions, runConnect } from "./connect";
 import { effectiveGatewaySocketPath, probeGatewayStatus, readGatewayStatus } from "./gateway-status";
 import type { GjcInstallRunner } from "./gjc-install";
 import { defaultHealthcheckStatePath, HEALTHCHECK_PROBE_TIMEOUT_MS, runHealthcheck } from "./healthcheck";
+import { type IntegrationDeps, isIntegrationTarget, runIntegration } from "./integrations";
 import {
 	columnNames,
 	type ListOptions,
@@ -199,7 +200,7 @@ export const COMMANDS = [
 ] as const;
 
 export const CLI_USAGE =
-	"usage: gajaeway [--version] [--socket PATH] status [--ready]|healthcheck [--dry-run] [--json] [--timeout-ms N]|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--github-auth | --progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--engine gjc|agy] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID] [--open]|setup --slack-manifest [--name NAME] [--relay-url URL] [--json] [--open]|setup --status|setup --broker-agent [--from DIR]|connect slack [--relay-url URL] [--engine gjc|agy] [--owner ID] [--no-browser]|spawn [--scan-dir DIR]... [--name NAME] [--lang en|ko] [--dry-run] [--force] [--json]|up [--engine gjc|agy] [--adapters slack,discord,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--from-env] [--open] [--skip-setup] [--skip-spawn] [--name NAME] [--lang en|ko] [--bin-dir DIR] [--home DIR] [--timeout-ms N]|down (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status [--ready]|healthcheck [--dry-run] [--json] [--timeout-ms N]|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--github-auth | --progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--engine gjc|agy] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID] [--open]|setup --slack-manifest [--name NAME] [--relay-url URL] [--json] [--open]|setup --status|setup --broker-agent [--from DIR]|connect status|connect github|connect google [--services LIST] [--readonly]|connect slack [--relay-url URL] [--engine gjc|agy] [--owner ID] [--no-browser]|spawn [--scan-dir DIR]... [--name NAME] [--lang en|ko] [--dry-run] [--force] [--json]|up [--engine gjc|agy] [--adapters slack,discord,telegram] [--owner ID[,ID...]] [--discord-app-id ID] [--from-env] [--open] [--skip-setup] [--skip-spawn] [--name NAME] [--lang en|ko] [--bin-dir DIR] [--home DIR] [--timeout-ms N]|down (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -331,6 +332,8 @@ export interface MainOptions {
 	readonly setup?: Pick<RunSetupOptions, "fetch" | "prompter" | "env" | "binDir" | "runBrokerAgent" | "openUrl">;
 	/** Test seams for `connect`: the relay fetch, browser opener, and poll timing. */
 	readonly connect?: Pick<RunConnectOptions, "fetch" | "env" | "openUrl" | "sleep" | "pollIntervalMs" | "log">;
+	/** Test seams for `connect status|github|google`: the external CLI runners. */
+	readonly integrations?: IntegrationDeps;
 	/** Test seams for `spawn`: workspace scanner command runner and logger. */
 	readonly spawn?: Omit<RunSpawnOptions, "home">;
 	/** Test seams for `up`: setup/spawn runners, probe, and detached process launcher. */
@@ -637,6 +640,17 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
 				: `agent_disk: ${path} free=${gib(freeBytes)}GiB total=${gib(totalBytes)}GiB`,
 		);
 	}
+	if (cycle.laneDisk === null) lines.push("lane_disk: not observed");
+	else if (cycle.laneDisk === undefined) {
+		// Gateway omits laneDisk during staged update with --no-restart; older gateway
+		// version does not yet support work-lane reclaim reporting. Restart to upgrade.
+		lines.push("lane_disk: unsupported (restart gateway to upgrade)");
+	} else {
+		const disk = cycle.laneDisk;
+		lines.push(
+			`lane_disk: path=${disk.path} used_bytes=${disk.totalBytes ?? "unknown"} reclaimable_bytes=${disk.reclaimableBytes ?? "unknown"} free_bytes=${disk.filesystemFreeBytes ?? "unknown"} filesystem_bytes=${disk.filesystemTotalBytes ?? "unknown"} dirty_attempt_ended=${disk.dirtyAttemptEnded} unproven_landing_attempt_ended=${disk.unprovenLandingAttemptEnded} low_free=${disk.lowFreeDisk}`,
+		);
+	}
 	if (cycle.brokerAgent !== null) {
 		lines.push(`broker_agent: ${cycle.brokerAgent.status}`);
 		for (const entry of cycle.brokerAgent.entries)
@@ -706,7 +720,9 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
  * healthy. Extracted so the automation-facing contract is pinned by tests.
  */
 export function cycleExitCode(cycle: OpsCycleResult): number {
-	return cycle.gates.length > 0 ? 1 : 0;
+	// A current gateway emits null until its first lane-disk observation; an
+	// older gateway omits the field (undefined) and is not judged on it.
+	return cycle.gates.length > 0 || cycle.laneDisk === null ? 1 : 0;
 }
 
 export function renderSlo(result: OpsSloResult): string[] {
@@ -1134,12 +1150,18 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					statePath,
 					timeoutMs: healthcheck.timeoutMs,
 					dryRun: healthcheck.dryRun,
-					probe: async () =>
-						(
-							await probeGatewayStatus(targetSocket, home, healthcheck.timeoutMs, {
-								observeServing: !healthcheck.dryRun,
-							})
-						).ok,
+					probe: async () => {
+						const probe = await probeGatewayStatus(targetSocket, home, healthcheck.timeoutMs, {
+							observeServing: !healthcheck.dryRun,
+						});
+						if (probe.outcome === "healthy") return { outcome: "healthy" };
+						if (probe.outcome === "inconclusive")
+							return {
+								outcome: "inconclusive",
+								reason: probe.error ?? "gateway socket connect permission denied",
+							};
+						return { outcome: "failed" };
+					},
 					restart: () =>
 						restartGatewayService({
 							env: process.env,
@@ -1148,6 +1170,10 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					...(healthcheck.json ? { log: () => {} } : {}),
 				});
 				if (healthcheck.json) console.log(JSON.stringify(result));
+				// Inconclusive probes (for example a sandbox permission denial) are neither
+				// healthy nor a gateway failure; exit 75 (EX_TEMPFAIL) like other CLI
+				// commands that report a distinct non-failure incomplete result.
+				if (result.decision.action === "inconclusive") process.exitCode = 75;
 				break;
 			}
 			case "shutdown": {
@@ -1798,15 +1824,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				if (command === "quarantine") {
 					const [action, name, ...flags] = args;
 					const quarantineUsage =
-						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run] (set GAJAEWAY_PROGRESS_TOKEN as the operator)";
+						"usage: gajaeway work quarantine lift <name> --reason TEXT --evidence REF --key KEY [--dry-run] [--accept-unproven-exit] (set GAJAEWAY_PROGRESS_TOKEN as the operator)";
 					if (action !== "lift" || !name || name.startsWith("--") || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name))
 						throw new Error(quarantineUsage);
 					const values: Record<string, string> = {};
 					let dryRun = false;
+					let acceptUnprovenExit = false;
 					for (let i = 0; i < flags.length; i++) {
 						const flag = flags[i];
 						if (flag === "--dry-run" && !dryRun) {
 							dryRun = true;
+							continue;
+						}
+						if (flag === "--accept-unproven-exit" && !acceptUnprovenExit) {
+							acceptUnprovenExit = true;
 							continue;
 						}
 						const value = flags[i + 1];
@@ -1834,6 +1865,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							evidence,
 							key,
 							dryRun,
+							...(acceptUnprovenExit ? { acceptUnprovenExit: true } : {}),
 							operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
 						});
 						console.log(JSON.stringify(result, null, 2));
@@ -2287,7 +2319,11 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				break;
 			}
 			case "connect": {
-				// Socket-free: connects a chat platform via hosted OAuth relay before gateway startup.
+				// Socket-free: tool integrations sign in through their own CLI; Slack uses the hosted OAuth relay.
+				if (isIntegrationTarget(parsed.rest[0])) {
+					await runIntegration(parsed.rest, options.integrations);
+					break;
+				}
 				await runConnect(parsed.rest, { home: homeForEnvironment(process.env), ...options.connect });
 				break;
 			}

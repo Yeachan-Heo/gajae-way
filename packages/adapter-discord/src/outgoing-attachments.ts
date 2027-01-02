@@ -1,8 +1,9 @@
 import { type FileHandle, open, realpath } from "node:fs/promises";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP } from "@gajae-gateway/protocol";
 import { AttachmentBuilder } from "discord.js";
 
-const MAX_DISCORD_FILES = 10;
+const MAX_DISCORD_FILES = OUTBOUND_NATIVE_MEDIA_PER_MESSAGE_CAP;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 export interface ParsedDiscordMedia {

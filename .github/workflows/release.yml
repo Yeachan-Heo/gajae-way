@@ -237,12 +237,124 @@ jobs:
           path: release/*.tar.gz
           if-no-files-found: error
 
+  build-app:
+    name: build-macos-app
+    needs: verify
+    runs-on: macos-15
+    # The signing secrets belong to the `release` environment, which only `v*` tags may use.
+    # A branch dispatch runs in `build`, which has none, and signs ad hoc.
+    environment: ${{ github.ref_type == 'tag' && 'release' || 'build' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The signing step checks that the tagged commit is on main.
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      # Without the signing secrets the app is signed ad hoc, which the curl installer accepts.
+      - name: Import signing identity
+        if: github.ref_type == 'tag'
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          [ -n "$CERTIFICATE" ] || { echo "::notice::no signing secrets; building an ad-hoc signed app"; exit 0; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::only a commit on main may be signed"; exit 1; }
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$KEYCHAIN" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security default-keychain -s "$KEYCHAIN"
+          rm "$RUNNER_TEMP/certificate.p12"
+          xcrun notarytool store-credentials gajae --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
+          echo "CODESIGN_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
+          echo "NOTARY_PROFILE=gajae" >> "$GITHUB_ENV"
+      - run: sh scripts/build-macos-app.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gajae-macos-app
+          path: dist/Gajae-macos-arm64.zip
+          if-no-files-found: error
+      # Gatekeeper blocks a browser download that is not notarized, so an ad-hoc DMG is not released.
+      - uses: actions/upload-artifact@v4
+        if: env.NOTARY_PROFILE != ''
+        with:
+          name: gajae-macos-dmg
+          path: dist/Gajae-macos-arm64.dmg
+          if-no-files-found: error
+
+  # The image uses the workflow's own release binaries, so it can be published
+  # before the GitHub release exposes the app and binaries publicly.
+  # Each architecture builds on its own runner; Bun does not run reliably under QEMU.
+  build-image:
+    name: build-image-${{ matrix.arch }}
+    needs: build-binaries
+    if: github.ref_type == 'tag'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+            platform: x64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            platform: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: gajaeway-linux-${{ matrix.platform }}
+          path: packages/fleet/prebuilt
+      - name: Unpack release binaries for the image context
+        run: |
+          tar -xzf packages/fleet/prebuilt/gajaeway-linux-${{ matrix.platform }}.tar.gz -C packages/fleet/prebuilt
+          rm packages/fleet/prebuilt/gajaeway-linux-${{ matrix.platform }}.tar.gz
+      - name: Build and push
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          IMAGE="ghcr.io/yeachan-heo/gajae:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --build-arg GAJAEWAY_VERSION="$GITHUB_REF_NAME" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE" packages/fleet
+          docker push "$IMAGE"
+
+  publish-image:
+    name: publish multi-arch image
+    needs: build-image
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Join architectures under the version tag
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          IMAGE="ghcr.io/yeachan-heo/gajae:${GITHUB_REF_NAME#v}"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE" "$IMAGE-amd64" "$IMAGE-arm64"
+
   github-release:
     name: create GitHub release
-    needs: [publish-npm, build-binaries]
-    # A GitHub release needs a tag ref. Nothing `needs` this job, so skipping it on a
-    # branch dispatch cannot propagate and the manual path still publishes and finishes
-    # green.
+    needs: [publish-npm, build-binaries, build-app, publish-image]
+    # A GitHub release needs a tag ref. The image jobs are tag-gated too, so a branch
+    # dispatch skips the release and image together while the manual path still
+    # publishes npm, builds the binaries, and finishes green.
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
@@ -256,7 +368,10 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          files: release/*.tar.gz
+          files: |
+            release/*.tar.gz
+            release/*.zip
+            release/*.dmg
           generate_release_notes: true
           draft: false
           # A tag push matches `v*.*.*` including prerelease tags, so the GitHub

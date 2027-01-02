@@ -1,0 +1,579 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>가재</title>
+<style>
+/* The theme of the gajae-way films: cream backdrop, coral and stone spheres, white pills. */
+:root { color-scheme: light; --bg: #f4f2ec; --card: #fff; --text: #14171c; --dim: #6c6f75; --line: #e6e3dc; --hover: #f6f4ef; --accent: #e5503a; --ok: #2f9e62; --lift: 0 1px 2px #2a25200d, 0 10px 26px #2a252014; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; font: 14px/1.55 -apple-system, system-ui, sans-serif; background: var(--bg); color: var(--text); letter-spacing: -.01em; word-break: keep-all; overflow-x: hidden; -webkit-font-smoothing: antialiased; }
+#page { max-width: 560px; margin: 0 auto; padding: 46px 24px 32px; }
+.ball { position: fixed; border-radius: 50%; z-index: -1; pointer-events: none; background: radial-gradient(circle at 34% 28%, #f58a74, #e5503a 52%, #b93a28); animation: drift 14s ease-in-out infinite alternate; }
+.ball.stone { background: radial-gradient(circle at 34% 28%, #f7f6f3, #d9d7d0 55%, #b6b3aa); animation-duration: 19s; }
+@keyframes drift { to { transform: translate(6px, -16px); } }
+button, input, select { font: inherit; color: inherit; }
+button, a.button { border: 1px solid var(--line); background: var(--card); border-radius: 99px; padding: 7px 15px; font-weight: 600; cursor: pointer; white-space: nowrap; text-decoration: none; color: inherit; }
+button:hover:not(:disabled), a.button:hover { background: var(--hover); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary, a.button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover:not(:disabled), a.button.primary:hover { filter: brightness(1.07); background: var(--accent); }
+button.quiet { border-color: transparent; background: transparent; color: var(--dim); padding-inline: 9px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.brand { font-size: 20px; font-weight: 800; letter-spacing: -.045em; margin-right: auto; } .brand span { color: var(--accent); }
+header button { display: flex; align-items: center; gap: 6px; padding: 4px 13px 4px 6px; border-color: transparent; background: transparent; min-height: 36px; }
+header button[aria-pressed=true] { background: var(--card); box-shadow: var(--lift); }
+header button.add { padding-inline: 13px; color: var(--dim); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #b9b6af; } .dot.ok { background: var(--ok); } .dot.todo { background: var(--accent); } .dot.wait { background: var(--accent); animation: pulse 1.2s infinite; }
+@keyframes pulse { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .dot.wait, .ball { animation: none; } }
+h1 { font-size: 30px; font-weight: 800; line-height: 1.2; margin: 0; letter-spacing: -.04em; } h1 em { display: block; font-style: normal; color: var(--accent); }
+h2 { display: flex; justify-content: space-between; gap: 12px; font-size: 15px; font-weight: 750; margin: 24px 4px 9px; } h2 small { font-size: 13px; font-weight: 400; color: var(--dim); }
+p { margin: 0; } .dim { color: var(--dim); } .error { color: var(--accent); overflow-wrap: anywhere; } .error:empty { display: none; }
+/* The renders have their own grey backdrop; lifting and fading it leaves only the figure. */
+.mascot { flex: none; display: inline-flex; mix-blend-mode: multiply; } .mascot img { filter: brightness(1.09); mask-image: radial-gradient(closest-side, #000 82%, transparent); }
+.hero { display: flex; align-items: center; gap: 12px; margin-top: 14px; } .hero > div { flex: 1; min-width: 0; }
+.pills { display: flex; gap: 9px; } .pills + .pills { margin-top: 9px; }
+.pill { flex: 1; display: flex; align-items: center; justify-content: center; gap: 9px; min-height: 54px; border: 1.5px solid transparent; box-shadow: var(--lift); font-size: 15px; font-weight: 700; }
+.pill img, .row img { width: 24px; height: 24px; flex: none; }
+.pill > span:not(.check) { min-width: 0; text-align: left; } .pill small { display: block; max-width: 86px; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 400; color: var(--dim); text-align: left; line-height: 1.3; }
+.pill[aria-expanded=true] { border-color: var(--accent); } .pill .check { color: var(--ok); }
+.panel, .row { background: var(--card); border-radius: 20px; box-shadow: var(--lift); }
+.panel { margin-top: 10px; padding: 18px 20px; display: grid; gap: 13px; }
+.row { display: flex; align-items: center; gap: 12px; padding: 11px 16px; min-height: 54px; } .row + .row { margin-top: 9px; } .row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+form { display: grid; gap: 11px; } .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+label { display: grid; gap: 4px; font-weight: 600; } label small { font-weight: 400; color: var(--dim); }
+input, select { width: 100%; padding: 9px 13px; border-radius: 13px; border: 1px solid var(--line); background-color: var(--bg); }
+select { appearance: none; padding-right: 36px; background-repeat: no-repeat; background-position: right 13px center; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none' stroke='%236c6f75' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 1.5l5 5 5-5'/%3E%3C/svg%3E"); }
+.options { display: grid; gap: 2px; max-height: 292px; overflow-y: auto; margin: -8px -10px; padding: 2px; }
+.options button { display: flex; align-items: center; gap: 11px; min-height: 44px; padding: 8px 12px; border-color: transparent; border-radius: 13px; background: transparent; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.options button:hover:not(:disabled), .options button[aria-checked=true] { background: var(--bg); } .options img { width: 24px; height: 24px; flex: none; mix-blend-mode: multiply; } .options img.round { border-radius: 50%; }
+.options small { display: block; font-weight: 400; color: var(--dim); } .options .check { margin-left: auto; color: var(--ok); }
+.code { font: 600 25px ui-monospace, monospace; letter-spacing: 3px; text-align: center; padding: 11px; background: var(--bg); border-radius: 14px; user-select: all; }
+ol { margin: 0; padding-left: 20px; display: grid; gap: 3px; } ol a { color: var(--accent); }
+.empty { text-align: center; display: grid; justify-items: center; gap: 12px; padding-top: 5vh; }
+details { margin-top: 26px; } summary { cursor: pointer; color: var(--dim); margin: 0 4px 9px; width: fit-content; }
+.why { margin: 4px 0 0; font-size: 12px; color: var(--dim); } .why summary { margin: 0; } .grow { flex: 1; }
+</style>
+</head>
+<body>
+<i class="ball" style="width:74px;height:74px;right:-34px;top:92px"></i><i class="ball stone" style="width:104px;height:104px;left:-62px;bottom:60px"></i><i class="ball" style="width:20px;height:20px;right:16px;bottom:34px"></i>
+<div id="page"></div>
+<script type="module">
+const token = location.hash.slice(1);
+const ENGINES = { gjc: "GJC", claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
+const LOGINS = { gjc: [["gjc-codex", "ChatGPT"], ["gjc-claude", "Claude"]], claude: [["claude", "Claude"]], codex: [["codex", "ChatGPT"]], agy: [["agy", "Antigravity"]] };
+const MARKS = { ChatGPT: "codex.png", Claude: "claude.png", Antigravity: "agy.png", Slack: "slack.svg", Discord: "discord.svg", Telegram: "telegram.svg", Aside: "aside.png" };
+const KINDS = { slack: "Slack", discord: "Discord", telegram: "Telegram", api: "내 API", "slack-setup": "Slack 앱 생성 권한" };
+const FORMATS = { "openai-completions": "OpenAI 호환 (대부분)", "openai-responses": "OpenAI Responses", "anthropic-messages": "Anthropic 호환" };
+const STATES = { running: "실행 중", starting: "켜는 중", stopped: "꺼짐", broken: "문제가 있어요", issuing: "만드는 중이에요. 첫 가재는 몇 분 걸려요.", failed: "만들지 못했어요" };
+
+let state = { places: [], vault: [] };
+let loaded = false;
+let selected;
+let notice = "";
+let advanced = false;
+/** The one open step: its key, its node, and for a login a test for "finished elsewhere". */
+let panel;
+const homes = new Map();
+const unreachable = new Map();
+const details = new Map();
+const busy = new Map();
+const asking = new Set();
+/** The engine each gajae was asked for, to make a failed one again, and since when one is not ready. */
+const engines = new Map();
+const waitingSince = new Map();
+/** The Slack workspace and app of each connected gajae. */
+const teams = new Map();
+/** Why a running gajae could not be asked how it is. */
+const failures = new Map();
+const pathOf = (gajae) => `gajaes/${gajae.place}/${gajae.name}`;
+const all = () => state.places.flatMap(({ id }) => homes.get(id) ?? []);
+
+async function api(path, body) {
+	const response = await fetch(`/api/${path}`, {
+		method: body ? "POST" : "GET",
+		headers: { "x-fleet-token": token, ...(body ? { "content-type": "application/json" } : {}) },
+		...(body ? { body: JSON.stringify(body) } : {}),
+	});
+	const result = await response.json().catch(() => ({}));
+	if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
+	return result;
+}
+
+// Text always goes through textContent; nothing from a gajae is parsed as HTML.
+function el(tag, props = {}, ...children) {
+	const node = Object.assign(document.createElement(tag), props);
+	node.append(...children.filter((child) => child !== undefined && child !== false));
+	return node;
+}
+const text = (tag, textContent, className = "") => el(tag, { textContent, className });
+const button = (label, onclick, className = "") => el("button", { type: "button", textContent: label, onclick, className });
+const link = (href, label, className = "") => el("a", { href, target: "_blank", rel: "noreferrer", textContent: label, className });
+const mark = (label) => el("img", { src: `/mark/${MARKS[label]}`, alt: "" });
+const mascot = (color, size) => el("span", { className: "mascot" }, el("img", { src: `/mascot/${color ?? "coral"}.jpg`, alt: "", width: size, height: size }));
+const heading = (title, status) => el("h2", {}, title, status && text("small", status));
+const row = (lead, title, detail, ...actions) => el("div", { className: "row" }, lead, el("div", {}, text("b", title), detail && (typeof detail === "string" ? text("p", detail, "dim") : detail)), ...actions);
+
+// Errors come from many tools, in English and for developers. Say what to do; keep the original one click away.
+const PROBLEMS = [
+	[/tooling\.tokens|apps\.manifest.*(auth|token)|Slack app configuration token/, "Slack 토큰이 맞지 않거나 만료됐어요. Generate Token을 다시 눌러 새로 복사해 주세요."],
+	[/oauth\.v2\.access|approval was not started/, "Slack 허용이 끝나지 않았어요. 다시 연결해 주세요."],
+	[/Slack apps\.manifest/, "Slack 앱을 만들지 못했어요. 워크스페이스에서 앱 만들기가 허용돼 있는지 확인해 주세요."],
+	[/discord.*token|Discord refused/i, "Discord 봇 토큰이 맞지 않아요. Reset Token을 누르고 새로 복사해 주세요."],
+	[/telegram/i, "Telegram 봇 토큰이 맞지 않아요. BotFather가 준 토큰을 그대로 복사해 주세요."],
+	[/not signed in on this computer/, "이 컴퓨터에는 그 로그인이 없어요. 로그인 페이지로 진행해 주세요."],
+	[/sign-in expired|did not print|login did|exited before/, "로그인이 끝나지 않았어요. 다시 시도해 주세요."],
+	[/must use https/, "API 주소는 https://로 시작해야 해요."],
+	[/needs a model name/, "이 형식은 모델 이름을 꼭 입력해야 해요."],
+	[/already exists|being issued|still exists/, "같은 이름의 가재가 이미 있어요."],
+	[/already being connected to another Slack workspace/, "이 가재의 Slack 연결이 이미 진행 중이에요. 끝난 뒤 다시 시도해 주세요."],
+	[/connect failed/, "앱은 만들어졌지만 가재에 연결하지 못했어요. 다시 시도하면 같은 앱으로 이어서 연결해요."],
+	[/changing the engine failed/, "엔진을 바꾸지 못했어요. 원래 엔진으로 되돌렸어요."],
+	[/never finished/, "만드는 도중에 멈췄어요. 다시 만들어 주세요."],
+	[/inspect failed/, "가재의 상태를 확인하지 못했어요. 계속 이러면 껐다 켜 보세요."],
+	[/limactl/, "가재의 VM을 시작하지 못했어요. 잠시 뒤 다시 시도해 주세요."],
+	[/Failed to fetch|Load failed|NetworkError/, "앱과 연결이 끊겼어요. 앱을 다시 열어 주세요."],
+];
+function problem(message) {
+	if (/[가-힣]/.test(message)) return el("div", { className: "error", role: "alert" }, message);
+	const known = PROBLEMS.map(([pattern, say]) => [pattern.exec(message), say]).find(([found]) => found);
+	const say = known ? (typeof known[1] === "function" ? known[1](known[0]) : known[1]) : "문제가 생겼어요. 다시 시도해 주세요.";
+	return el("div", { className: "error", role: "alert" }, say, el("details", { className: "why" }, text("summary", "자세히"), message));
+}
+
+// The browser's own message for a pattern is "match the requested format"; the hint says which.
+function field(label, hint, props) {
+	const input = el("input", { required: true, autocomplete: "off", spellcheck: false, ...props });
+	if (props.pattern) {
+		input.oninput = () => input.setCustomValidity("");
+		input.oninvalid = () => input.validity.patternMismatch && input.setCustomValidity(hint);
+	}
+	return el("label", { textContent: label }, hint && text("small", hint), input);
+}
+const choice = (label, name, options, value) => {
+	const select = el("select", { name }, ...options.map(([key, title]) => el("option", { value: key, textContent: title })));
+	if (value !== undefined) select.value = value;
+	return el("label", { textContent: label }, select);
+};
+/** One click chooses. `items` are [value, title, detail, picture]. */
+const options = (label, items, current, pick) => el("div", { className: "options", role: "radiogroup", ariaLabel: label }, ...items.map(([value, title, detail, picture]) => {
+	const node = el("button", { type: "button", onclick: () => pick(value) }, picture, el("span", {}, title, detail && text("small", detail)), value === current && el("span", { className: "check", textContent: "✓" }));
+	node.setAttribute("role", "radio");
+	node.setAttribute("aria-checked", String(value === current));
+	return node;
+}));
+function form(label, fields, onsubmit) {
+	const submit = text("button", label, "primary");
+	const node = el("form", {}, ...fields, el("div", { className: "actions" }, submit));
+	node.onsubmit = async (event) => {
+		event.preventDefault();
+		submit.disabled = true;
+		node.querySelector(".error")?.remove();
+		try { await onsubmit(Object.fromEntries(new FormData(node))); } catch (reason) { node.append(problem(reason.message)); }
+		submit.disabled = false;
+	};
+	return node;
+}
+
+// A step opens in place, under the button that asked for it. While one is open the
+// periodic refresh leaves the page alone, so nothing being typed is lost.
+function toggle(key, build) {
+	if (panel?.key === key) { panel = undefined; return render(); }
+	const node = el("div", { className: "panel" });
+	panel = { key, node };
+	notice = "";
+	const start = async () => {
+		try { await build(node); } catch (error) { retry(node, error.message, start); }
+	};
+	// A step near the bottom would otherwise open below the edge of the window.
+	new MutationObserver(() => requestAnimationFrame(() => node.scrollIntoView({ block: "nearest", behavior: "smooth" }))).observe(node, { childList: true });
+	render();
+	start();
+}
+const retry = (node, message, start) => node.replaceChildren(problem(message), el("div", { className: "actions" }, button("다시 시도", start, "primary")));
+const wait = (node, message) => node.replaceChildren(text("p", message, "dim"));
+async function done(node) {
+	if (panel?.node === node) panel = undefined;
+	await refresh();
+	render();
+}
+const pill = (key, label, connected, build, note) => {
+	const node = el("button", { type: "button", className: "pill", onclick: () => toggle(key, build) }, MARKS[label] && mark(label), note ? el("span", {}, label, text("small", note)) : label, connected && el("span", { className: "check", textContent: "✓", ariaLabel: "연결됨" }));
+	node.setAttribute("aria-expanded", String(panel?.key === key));
+	return node;
+};
+/** Something already connected says so first; setting it up again is a choice. */
+const again = (connected, message, label, build) => connected
+	? async (node) => { await new Promise((resolve) => node.replaceChildren(el("div", { className: "actions" }, text("span", message, "grow"), button(label, resolve)))); await build(node); }
+	: build;
+const opened = (prefix) => panel?.key.startsWith(prefix) && panel.node;
+
+async function run(key, label, action) {
+	busy.set(key, label);
+	panel = undefined;
+	notice = "";
+	render();
+	try { await action(); } catch (error) { notice = error.message; }
+	busy.delete(key);
+	await refresh();
+	render();
+}
+
+function dotOf(gajae) {
+	if (busy.has(pathOf(gajae)) || gajae.state === "issuing" || gajae.state === "starting") return "wait";
+	if (gajae.state === "failed" || gajae.state === "broken") return "todo";
+	const detail = details.get(pathOf(gajae));
+	if (gajae.state !== "running" || !detail) return "";
+	if (!detail.ready) return "wait";
+	return detail.loggedIn && detail.platforms.length && (detail.engine !== "gjc" || detail.model) ? "ok" : "todo";
+}
+
+function render() {
+	if (!panel) native?.postMessage("");
+	const gajaes = all();
+	if (!gajaes.some((gajae) => pathOf(gajae) === selected)) selected = gajaes[0] && pathOf(gajaes[0]);
+	const gajae = gajaes.find((candidate) => pathOf(candidate) === selected);
+	const header = el("header", {}, el("div", { className: "brand" }, text("span", "gajae"), "-way"),
+		...gajaes.map((each) => {
+			const node = el("button", { type: "button", onclick: () => { selected = pathOf(each); panel = undefined; notice = ""; render(); } }, mascot(each.color, 26), each.name, text("span", "", `dot ${dotOf(each)}`));
+			node.setAttribute("aria-pressed", String(pathOf(each) === selected));
+			return node;
+		}),
+		gajaes.length > 0 && button("＋ 새 가재", () => toggle("new", create), "add"));
+	const body = gajae ? gajaeView(gajae) : loaded ? [el("div", { className: "empty" }, mascot("coral", 230), el("h1", {}, "첫 직원을", text("em", "채용해 보세요.")), text("p", "만든 뒤 AI와 메신저만 연결하면 끝나요.", "dim"), button("가재 만들기", first, "primary"))] : [];
+	document.getElementById("page").replaceChildren(header, ...[opened("new")].filter(Boolean), ...body, ...[...unreachable.values()].map(problem), ...(notice ? [el("div", { style: "margin-top:14px" }, problem(notice))] : []), ...(state.vault.length ? [more()] : []));
+}
+
+function gajaeView(gajae) {
+	const path = pathOf(gajae);
+	const working = busy.get(path);
+	const detail = gajae.state === "running" ? details.get(path) : undefined;
+	const remove = button("삭제", () => (gajae.state === "failed" || confirm(`${gajae.name}을(를) 삭제할까요? 기억과 파일이 모두 사라지고 되돌릴 수 없어요.`)) && run(path, "삭제하는 중…", () => api(`${path}/delete`, {})), "quiet");
+	const screen = detail?.ready && button("화면", () => { location.href = `/viewer#${token}/${path.slice("gajaes/".length)}`; });
+	const power = gajae.state === "running" ? button("끄기", () => run(path, "끄는 중…", () => api(`${path}/stop`, {})))
+		: gajae.state === "stopped" ? button("켜기", () => run(path, "켜는 중…", () => api(`${path}/start`, {})), "primary") : undefined;
+	const failure = gajae.state === "running" ? failures.get(path) : undefined;
+	const remake = (gajae.state === "failed" || failure?.includes("never finished")) && button("다시 만들기", () => run(path, "다시 만드는 중…", async () => { await api(`${path}/delete`, {}); await api(`gajaes/${gajae.place}`, { name: gajae.name, engine: engines.get(path) ?? "gjc" }); }), "primary");
+	if (!detail || detail.ready) waitingSince.delete(path);
+	else if (!waitingSince.has(path)) waitingSince.set(path, Date.now());
+	const slow = Date.now() - waitingSince.get(path) > 90_000;
+	const status = detail && !detail.ready ? (slow ? "준비가 오래 걸려요. 껐다 켜 보세요" : "일할 준비를 하는 중…") : STATES[gajae.state];
+	const view = [el("div", { className: "hero" }, mascot(gajae.color, 104), el("div", {}, text("h1", gajae.name), text("p", working ?? [status, detail && ENGINES[detail.engine]].filter(Boolean).join(" · "), "dim")), gajae.state !== "issuing" && remove, remake, screen, power)];
+	if (gajae.error ?? failure) view.push(problem(gajae.error ?? failure));
+	if (detail) view.push(...brain(path, detail), ...messengers(path, gajae.name, detail), ...browser(detail));
+	else if (gajae.state === "running" && !working && !failure) view.push(text("p", "상태를 확인하는 중…", "dim"));
+	if (working) for (const node of view) for (const control of node.querySelectorAll?.("button") ?? []) control.disabled = true;
+	return view;
+}
+
+function brain(path, detail) {
+	const { engine, loggedIn, model, logins } = detail;
+	const custom = engine === "gjc";
+	const connected = (method) => custom ? logins.some((login) => login.startsWith({ "gjc-codex": "openai-codex", "gjc-claude": "anthropic", api: "custom" }[method])) : loggedIn;
+	const status = !loggedIn ? "하나만 연결하면 돼요" : model ?? (custom ? "모델을 골라 주세요" : "로그인됨 · 기본 모델");
+	const settings = [
+		loggedIn && pill("ai:model", "모델", Boolean(model), (node) => chooseModel(node, path, model, !custom)),
+		pill("ai:engine", "엔진 바꾸기", false, (node) => chooseEngine(node, path, engine))];
+	return [heading("AI", status),
+		el("div", { className: "pills" },
+			...LOGINS[engine].map(([method, label]) => pill(`ai:${method}`, label, connected(method), again(connected(method), `${label}에 로그인돼 있어요.`, "다시 로그인", (node) => login(node, path, method, label, detail)))),
+			custom && pill("ai:api", "내 API", connected("api"), again(connected("api"), "내 API가 연결돼 있어요.", "다른 API로 바꾸기", (node) => connectApi(node, path))),
+			...(custom ? [] : settings)),
+		// gjc has three accounts to choose from, which fill a row of their own.
+		custom && settings.some(Boolean) && el("div", { className: "pills" }, ...settings),
+		opened("ai:")].filter(Boolean);
+}
+
+function messengers(path, name, { platforms }) {
+	const invites = async (node) => {
+		wait(node, "초대 링크를 불러오는 중…");
+		discordNext(node, await api(`${path}/discord-links`, {}), "Discord에 연결돼 있어요.", () => discord(node, path, name).catch((error) => retry(node, error.message, () => done(node))));
+	};
+	if (platforms.includes("slack") && !teams.has(path)) {
+		// Asked once; the name only helps, so a failure is not worth a message.
+		teams.set(path, {});
+		api(`${path}/slack-info`, {}).then((info) => { teams.set(path, info); if (!panel) render(); }, () => {});
+	}
+	const step = (kind, label, connect) => platforms.includes(kind) && kind === "discord" ? pill("chat:discord", label, true, invites)
+		: platforms.includes(kind) && kind === "slack" ? pill("chat:slack", label, true, (node) => slackHome(node, path, name), teams.get(path)?.team) : pill(`chat:${kind}`, label, platforms.includes(kind), again(platforms.includes(kind), `${label}에 연결돼 있어요.`, "다시 연결", (node) => connect(node, path, name)));
+	return [heading("메신저", platforms.length ? "연결됨" : "하나만 연결하면 돼요"),
+		el("div", { className: "pills" },
+			step("slack", "Slack", slack), step("discord", "Discord", discord), step("telegram", "Telegram", telegram)),
+		...[opened("chat:")].filter(Boolean)];
+}
+
+function browser(detail) {
+	if (state.aside === undefined) return [heading("브라우저"), row(mark("Aside"), "내 Aside", "Aside CLI를 설치하고 앱을 다시 열면 연결돼요", link("https://aside.com", "설치", "button"))];
+	const status = !state.aside ? "켜면 가재가 로그인된 내 브라우저를 써요" : detail.aside ? "연결됨 · 가재와 대화하는 사람은 내 계정으로 웹을 쓰게 할 수 있어요" : "연결하는 중…";
+	return [heading("브라우저"), row(mark("Aside"), "내 Aside", status, button(state.aside ? "끄기" : "켜기", () => run("aside", "", () => api("aside", { enabled: !state.aside }))))];
+}
+
+/** Keys this app keeps. Gajaes on servers have a console of their own. */
+function more() {
+	const keys = state.vault.map((entry) => row(undefined, entry.label, KINDS[entry.kind], button("삭제", () => confirm(`${entry.label}을(를) 삭제할까요?`) && run(entry.id, "", () => api(`vault/${entry.id}/delete`, {})), "quiet")));
+	const node = el("details", { open: advanced }, text("summary", "저장된 키"), text("p", "이 컴퓨터의 키체인에만 있어요.", "dim"), ...keys);
+	node.ontoggle = () => { advanced = node.open; };
+	return node;
+}
+
+/** This app keeps its gajaes on this computer. */
+const ready = () => state.places.filter((place) => place.kind === "local" && place.state === "ready");
+function first() {
+	const [place] = ready();
+	if (!place) { notice = "이 컴퓨터에서는 가재를 만들 수 없어요. 앱을 다시 설치해 주세요."; return render(); }
+	run("first", "", () => api(`gajaes/${place.id}`, { name: "gajae", engine: "gjc" }));
+}
+function create(node) {
+	const taken = new Set(all().map((gajae) => gajae.name));
+	let number = 2;
+	while (taken.has(`gajae-${number}`)) number++;
+	node.replaceChildren(form("만들기", [
+		field("이름", "영문 소문자, 숫자, -", { name: "name", value: taken.has("gajae") ? `gajae-${number}` : "gajae", pattern: "[a-z]([a-z0-9\\-]{0,28}[a-z0-9])?" }),
+		choice("엔진", "engine", [["gjc", "GJC (추천)"], ...Object.entries(ENGINES).slice(1)]),
+	], async (values) => { const place = ready()[0]?.id; await api(`gajaes/${place}`, values); engines.set(`gajaes/${place}/${values.name}`, values.engine); selected = `gajaes/${place}/${values.name}`; await done(node); }));
+}
+
+/** Closes the step, and goes straight to the model when that is all that is missing. */
+async function brainReady(node, path) {
+	if (panel?.node === node) panel.check = undefined;
+	await done(node);
+	details.set(path, await api(`${path}/inspect`, {}).catch(() => details.get(path)));
+	render();
+	const { engine, loggedIn, model } = details.get(path) ?? {};
+	if (engine === "gjc" && loggedIn && !model && !panel) toggle("ai:model", (target) => chooseModel(target, path, model));
+}
+async function login(node, path, method, label, { engine }) {
+	wait(node, `${label} 로그인을 준비하는 중…`);
+	const prompt = await api(`${path}/login`, { method });
+	// An outcome read before this attempt must not be taken for its result.
+	details.set(path, { ...details.get(path), signIn: undefined });
+	const page = link(prompt.url, prompt.needsCode ? `${label} 로그인 페이지 열기 ↗` : "코드 복사하고 로그인 페이지 열기 ↗", "button primary");
+	if (!prompt.needsCode) page.onclick = () => void navigator.clipboard?.writeText(prompt.userCode).catch(() => {});
+	const copy = engine !== "gjc" && button("이 컴퓨터의 로그인 복사", () => (engine === "agy" || confirm("복사하면 원래 쓰던 로그인이 풀릴 수 있어요. 계속할까요?")) && run(path, "로그인을 복사하는 중…", () => api(`${path}/copy-login`, { engine })), "quiet");
+	if (!prompt.needsCode) {
+		if (panel?.node === node) panel.check = () => {
+			const { signIn } = details.get(path) ?? {};
+			if (signIn === "done") brainReady(node, path);
+			if (signIn === "failed") { panel.check = undefined; retry(node, "로그인이 끝나지 않았어요. 다시 시도해 주세요.", () => login(node, path, method, label, { engine }).catch((error) => retry(node, error.message, () => done(node)))); }
+		};
+		return node.replaceChildren(text("p", "열린 페이지에 이 코드를 넣으면 자동으로 연결돼요."), text("div", prompt.userCode, "code"), el("div", { className: "actions" }, page, copy));
+	}
+	const address = method === "gjc-claude";
+	node.replaceChildren(el("div", { className: "actions" }, page, copy), form("완료", [field(address ? "로그인 후 열린 페이지 주소" : "로그인 후 받은 코드", address ? "페이지가 안 열려도 주소를 복사하면 돼요" : "", { name: "code" })], async ({ code }) => { await api(`${path}/login-code`, { code }); await brainReady(node, path); }));
+}
+
+function connectApi(node, path) {
+	const saved = state.vault.filter((entry) => entry.kind === "api");
+	const use = async (credential) => { await api(`${path}/api`, { credential }); await brainReady(node, path); };
+	const add = () => node.replaceChildren(form("연결", [
+		field("주소", "", { name: "baseUrl", type: "url", placeholder: "https://api.example.com/v1" }), field("API 키", "", { name: "apiKey", type: "password" }),
+		choice("형식", "format", Object.entries(FORMATS)), field("모델 이름", "비워 두면 목록에서 골라요. Anthropic 호환은 꼭 필요해요.", { name: "model", required: false }),
+	], async (values) => {
+		// One host can have several keys or models, so each gets a label of its own.
+		const host = new URL(values.baseUrl).host.slice(0, 70);
+		const taken = new Set(state.vault.filter((entry) => entry.kind === "api").map((entry) => entry.label));
+		let label = host;
+		for (let number = 2; taken.has(label); number++) label = `${host} · ${number}`;
+		const { id } = await api("vault", { kind: "api", label, ...values });
+		// One that did not work is not kept, so a corrected key can be tried right away.
+		try { await api(`${path}/api`, { credential: id }); } catch (error) { await api(`vault/${id}/delete`, {}); throw error; }
+		await brainReady(node, path);
+	}));
+	if (!saved.length) return add();
+	node.replaceChildren(form("연결", [choice("저장된 API", "credential", saved.map((entry) => [entry.id, entry.label]))], ({ credential }) => use(credential)), el("div", { className: "actions" }, button("다른 API 추가", add, "quiet")));
+}
+
+const ENGINE_NOTES = { gjc: ["ChatGPT, Claude, 내 API를 써요", undefined], claude: ["Claude 계정으로 써요", "Claude"], codex: ["ChatGPT 계정으로 써요", "ChatGPT"], agy: ["Google 계정으로 써요", "Antigravity"] };
+function chooseEngine(node, path, current) {
+	const items = Object.entries(ENGINES).map(([engine, title]) => [engine, title, ENGINE_NOTES[engine][0], ENGINE_NOTES[engine][1] ? mark(ENGINE_NOTES[engine][1]) : el("img", { src: "/mascot/coral.jpg", alt: "", className: "round" })]);
+	node.replaceChildren(options("엔진", items, current, (engine) => engine === current ? done(node) : confirmEngine(node, path, current, engine)));
+}
+/** Changing cuts running work off, so this one choice is asked about once more. */
+function confirmEngine(node, path, current, engine) {
+	node.replaceChildren(text("b", `${ENGINES[engine]}(으)로 바꿀까요?`),
+		text("p", "이름, 기억, 메신저 연결은 그대로예요. 진행 중인 대화와 작업은 끊기고, 새 엔진에는 로그인이 필요할 수 있어요.", "dim"),
+		el("div", { className: "actions" }, button("바꾸기", async () => {
+			wait(node, "엔진을 바꾸는 중… 1분쯤 걸릴 수 있어요.");
+			try { await api(`${path}/engine`, { engine }); } catch (error) { return retry(node, error.message, () => chooseEngine(node, path, current)); }
+			details.delete(path);
+			await done(node);
+		}, "primary"), button("취소", () => chooseEngine(node, path, current))));
+}
+
+async function chooseModel(node, path, current, optional) {
+	wait(node, "모델 목록을 불러오는 중…");
+	const { models } = await api(`${path}/models`, {});
+	if (!models.length) throw new Error("쓸 수 있는 모델이 없어요. 로그인이나 API 설정을 확인하세요.");
+	const items = [...(optional ? [["", "자동", "엔진의 기본 모델을 써요"]] : []), ...models.map((model) => [model, model])];
+	node.replaceChildren(options("모델", items, current ?? (optional ? "" : undefined), async (model) => {
+		wait(node, "모델을 바꾸는 중…");
+		try { await api(`${path}/model`, { model }); await done(node); } catch (error) { retry(node, error.message, () => chooseModel(node, path, current, optional)); }
+	}));
+	node.querySelector("[aria-checked=true]")?.scrollIntoView({ block: "nearest" });
+}
+
+// Slack and Discord open in the person's own browser. The app notices when the value this
+// step needs is copied there; pasting it into the field always works too.
+const native = window.webkit?.messageHandlers?.copied;
+let waiting;
+window.copied = (result) => waiting?.(result);
+function guide(node, { url, open, steps, kind, label, placeholder }) {
+	return new Promise((resolve) => {
+		const hint = text("span", "복사하면 아래에 채워져요", "dim");
+		// A noticed copy only fills the field; connecting is always the person's own click.
+		waiting = (result) => {
+			if (result.kind !== kind || panel?.node !== node) return;
+			node.querySelector("input[name=value]").value = result.value;
+			hint.textContent = "복사한 값을 채웠어요. 연결을 눌러 주세요.";
+			node.querySelector("form button").focus();
+		};
+		native?.postMessage(kind);
+		node.replaceChildren(el("ol", {}, ...steps.map((step) => text("li", step))), el("div", { className: "actions" }, link(url, open, "button primary"), native && hint),
+			form("연결", [field(label, "", { name: "value", type: "password", placeholder })], async ({ value }) => resolve({ value: value.trim() })));
+	});
+}
+const finished = (node, message, ...actions) => node.replaceChildren(text("p", message), el("div", { className: "actions" }, ...actions, button("완료", () => done(node))));
+
+/** One gajae belongs to one workspace: its memory is one, and would mix what two companies say. */
+function slackHome(node, path, name) {
+	const { team } = teams.get(path) ?? {};
+	const step = (label, action, style) => button(label, () => action().catch((error) => retry(node, error.message, () => slackHome(node, path, name))), style);
+	node.replaceChildren(text("b", team ? `${team}에 연결돼 있어요.` : "Slack에 연결돼 있어요."),
+		el("div", { className: "actions" }, step("다시 연결", () => slack(node, path, name)), button("다른 워크스페이스로 옮기기", () => moveSlack(node, path, name, step))),
+		text("p", "다른 회사에서도 쓰려면 새 가재를 만드세요. 가재의 기억은 하나라서, 따로 두어야 이야기가 섞이지 않아요.", "dim"),
+		el("div", { className: "actions" }, button("＋ 새 가재", () => toggle("new", create))));
+}
+function moveSlack(node, path, name, step) {
+	const { team } = teams.get(path) ?? {};
+	node.replaceChildren(text("b", "다른 워크스페이스로 옮길까요?"),
+		text("p", `${team ?? "지금 워크스페이스"}에서는 더 이상 답하지 않아요. 가재의 기억은 그대로 따라가요.`, "dim"),
+		el("div", { className: "actions" }, step("옮기기", () => newSlack(node, path, name, true), "primary"), button("취소", () => slackHome(node, path, name))));
+}
+/** Goes on with the app this gajae already has; a new one is made only when there is none. */
+async function slack(node, path, name) {
+	wait(node, "Slack 앱을 확인하는 중…");
+	const next = await api(`${path}/slack-reuse`, {});
+	if (next.step === "connected") return finished(node, `같은 앱으로 다시 연결했어요. ${next.team}에서 ${name}에게 DM을 보내 보세요.`);
+	if (next.step !== "approve") return await newSlack(node, path, name);
+	const approving = approveSlack(node, path, name, next.url);
+	// The app may have been deleted in Slack meanwhile; then its approval can never succeed.
+	node.append(el("div", { className: "actions" }, replaceSlack(node, path, name)));
+	await approving;
+}
+const replaceSlack = (node, path, name) => button("새 앱으로 만들기", () => newSlack(node, path, name).catch((error) => retry(node, error.message, () => done(node))), "quiet");
+/** The saved permission makes apps in one workspace only, so another one needs its own. */
+async function newSlack(node, path, name, elsewhere = false) {
+	let copied;
+	// Creating an app is visible in the workspace, so it starts from a button, not from opening this step.
+	if (!elsewhere && state.vault.some((entry) => entry.kind === "slack-setup"))
+		elsewhere = await new Promise((resolve) => node.replaceChildren(text("p", `${name} 전용 Slack 앱을 만들고 연결해요. 마지막에 허용만 누르면 돼요.`), el("div", { className: "actions" }, button("Slack에 연결", () => resolve(false), "primary"), button("다른 워크스페이스에 연결", () => resolve(true), "quiet"))));
+	else elsewhere = true;
+	if (elsewhere) copied = await slackToken(node);
+	wait(node, `${name} 앱을 만드는 중…`);
+	let next = await api(`${path}/slack`, copied ? { token: copied } : {});
+	if (next.step === "token") {
+		copied = await slackToken(node);
+		wait(node, `${name} 앱을 만드는 중…`);
+		next = await api(`${path}/slack`, { token: copied });
+	}
+	await approveSlack(node, path, name, next.url);
+}
+async function approveSlack(node, path, name, url) {
+	const before = teams.get(path)?.appId;
+	const approved = await guide(node, { url, open: "Slack에서 허용하기 ↗", kind: "slack-code", label: "허용한 뒤 열린 페이지 주소", placeholder: "https://localhost/gajae/slack?code=…", steps: [`${name} 앱이 만들어졌어요. Slack에서 허용을 누르세요.`, "연결할 수 없다는 페이지가 나오면 정상이에요. 그 페이지의 주소를 복사하세요."] });
+	if (!URL.canParse(approved.value)) throw new Error("허용한 뒤 열린 페이지의 주소 전체를 복사해 주세요.");
+	const query = new URL(approved.value).searchParams;
+	// Trying again continues with the app that already exists.
+	const connect = async () => {
+		wait(node, "가재를 Slack에 연결하는 중…");
+		try {
+			const { team } = await api(`${path}/slack-approved`, { code: query.get("code"), state: query.get("state") });
+			teams.delete(path);
+			finished(node, `연결됐어요. ${team}에서 ${name}에게 DM을 보내 보세요.${before ? " 전에 쓰던 Slack 앱은 이제 쓰지 않으니 지워도 돼요." : ""}`, before && link(`https://api.slack.com/apps/${before}/general`, "이전 앱 지우기 ↗", "button"));
+		} catch (error) { retry(node, error.message, connect); }
+	};
+	await connect();
+}
+async function slackToken(node) {
+	const got = await guide(node, { url: "https://api.slack.com/apps", open: "Slack 열기 ↗", kind: "slack-token", label: "Refresh Token", placeholder: "xoxe-…", steps: ["Slack에 로그인하세요.", "페이지 아래 Your App Configuration Tokens에서 Generate Token을 누르고 워크스페이스를 고르세요.", "Refresh Token을 복사하세요. 처음 한 번만 하면 돼요."] });
+	return got.value;
+}
+
+async function discord(node, path, name) {
+	const got = await guide(node, { url: "https://discord.com/developers/applications?new_application=true", open: "Discord 열기 ↗", kind: "discord-token", label: "봇 토큰", placeholder: "MTI…", steps: [`New Application을 누르고 이름을 ${name}(으)로 만드세요.`, "왼쪽 Bot 메뉴에서 Reset Token을 누르세요.", "나온 토큰을 복사하세요. 메시지 읽기 권한은 자동으로 켜요."] });
+	wait(node, "봇을 설정하고 연결하는 중…");
+	const bot = await api(`${path}/discord`, { token: got.value });
+	discordNext(node, bot.links, `${bot.name} 봇이 연결됐어요.`);
+}
+
+/** DM first, because it needs no server; then the two ways into one. */
+function discordNext(node, links, message, reconnect) {
+	node.replaceChildren(text("p", message),
+		text("b", "1. 먼저 DM으로 인사하기"),
+		text("p", "서버가 없어도 돼요. 내 계정에 추가한 뒤 DM을 열고 메시지를 보내세요.", "dim"),
+		el("div", { className: "actions" }, link(links.addToAccount, "내 계정에 추가 ↗", "button primary"), link(links.openChat, "DM 열기 ↗", "button")),
+		text("b", "2. 서버에 초대하기"),
+		links.servers?.length > 0 && text("p", `들어가 있는 서버: ${links.servers.join(", ")}`),
+		text("p", "여러 서버에 초대할 수 있어요. 모든 서버가 이 가재의 기억을 함께 써요.", "dim"),
+		text("p", "서버 관리 권한이 있는 사람만 초대할 수 있어요. 잘 모르겠으면 일반 참여자로 초대하세요.", "dim"),
+		el("div", { className: "actions" }, link(links.inviteMember, "일반 참여자로 초대 (추천) ↗", "button"), link(links.inviteAdmin, "관리자로 초대 ↗", "button")),
+		text("small", "관리자는 채널과 멤버까지 바꿀 수 있어요. 가재와 대화하는 사람이 그 일을 시킬 수 있으니, 서버 관리를 맡길 때만 고르세요."),
+		el("div", { className: "actions" }, button("닫기", () => done(node)), reconnect && button("봇 토큰 바꾸기", reconnect)));
+}
+
+function telegram(node, path, name) {
+	node.replaceChildren(el("ol", {}, text("li", "BotFather에게 /newbot을 보내세요."), text("li", `봇 이름과, bot으로 끝나는 사용자 이름을 정하세요. 예: ${name.replaceAll("-", "_")}_bot`), text("li", "받은 토큰을 아래에 붙여 넣으세요.")), el("div", { className: "actions" }, link("https://t.me/BotFather", "BotFather 열기 ↗", "button primary")),
+		form("연결", [field("봇 토큰", "", { name: "token", type: "password", placeholder: "123456:ABC…" }), field("내 숫자 ID", "이 사람만 DM할 수 있어요. @userinfobot에게 말을 걸면 알려줘요.", { name: "owner", pattern: "\\d+", inputMode: "numeric", placeholder: "123456789" })], async ({ token: secret, owner }) => {
+			const { id } = await api("vault", { kind: "telegram", label: `${name} · ${Date.now().toString(36)}`, token: secret.trim() });
+			try { await api(`${path}/connect`, { credential: id, owner }); } catch (error) { await api(`vault/${id}/delete`, {}); throw error; }
+			finished(node, "연결됐어요. Telegram에서 봇에게 말을 걸어 보세요.");
+		}));
+}
+
+/** Redraws after background news. An open step is left alone, and so is a page with nothing new: redrawing drops the keyboard focus. */
+let painted;
+function paint() {
+	if (panel) return panel.check?.();
+	const news = JSON.stringify([state, loaded, notice, [...homes], [...details], [...failures], [...unreachable], [...waitingSince].map(([, since]) => Date.now() - since > 90_000)]);
+	if (news === painted) return;
+	painted = news;
+	render();
+}
+async function ask({ id }) {
+	if (asking.has(id)) return;
+	asking.add(id);
+	try {
+		const { gajaes } = await api(`gajaes/${id}`);
+		homes.set(id, gajaes.map((gajae) => ({ ...gajae, place: id })));
+		unreachable.delete(id);
+		paint();
+		await Promise.all(homes.get(id).filter((gajae) => gajae.state === "running" && !busy.has(pathOf(gajae))).map(async (gajae) => {
+			try { details.set(pathOf(gajae), await api(`${pathOf(gajae)}/inspect`, {})); failures.delete(pathOf(gajae)); } catch (error) { details.delete(pathOf(gajae)); failures.set(pathOf(gajae), error.message); }
+		}));
+	} catch (error) {
+		homes.delete(id);
+		unreachable.set(id, error.message);
+	}
+	asking.delete(id);
+	paint();
+}
+/** Whether the notice is about the app itself not answering; it goes away by itself. */
+let lost = false;
+async function refresh() {
+	try {
+		state = await api("state");
+		if (lost) notice = "";
+		lost = false;
+		await Promise.all(ready().map(ask));
+	} catch (error) { notice = error.message; lost = true; }
+	loaded = true;
+	paint();
+}
+await refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+</script>
+</body>
+</html>

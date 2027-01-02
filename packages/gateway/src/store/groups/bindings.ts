@@ -34,6 +34,7 @@ export interface BrokerQuarantineLift {
 	readonly key: string;
 	readonly actor: string;
 	readonly at: string;
+	readonly executionEndUnproven?: true;
 }
 
 interface BrokerQuarantineLiftDbRow {
@@ -47,6 +48,7 @@ interface BrokerQuarantineLiftDbRow {
 	readonly audit_key: string;
 	readonly lifted_by: string;
 	readonly lifted_at: string;
+	readonly execution_end_unproven: number;
 }
 
 function brokerQuarantineLift(row: BrokerQuarantineLiftDbRow): BrokerQuarantineLift {
@@ -61,6 +63,7 @@ function brokerQuarantineLift(row: BrokerQuarantineLiftDbRow): BrokerQuarantineL
 		key: row.audit_key,
 		actor: row.lifted_by,
 		at: row.lifted_at,
+		...(row.execution_end_unproven === 1 ? { executionEndUnproven: true as const } : {}),
 	};
 }
 
@@ -664,6 +667,16 @@ export class BindingsGroup {
 		return { sessionId, originKey: row.origin_key, epoch: row.epoch, repo: row.repo, authority };
 	}
 
+	ownedBindingCreatedAt(sessionId: string, repo: string, authority: BrokerAuthority): number | undefined {
+		this.assertAuthority(authority);
+		const row = this.#db
+			.prepare("SELECT repo, created_at FROM broker_owned_bindings WHERE authority_key = ? AND session_id = ?")
+			.get(brokerAuthorityKey(authority), sessionId) as { repo: string; created_at: string } | null;
+		if (!row || !sameRepo(row.repo, repo)) throw new BrokerAuthorityError("unowned_session");
+		const createdAt = Date.parse(row.created_at);
+		return Number.isFinite(createdAt) ? createdAt : undefined;
+	}
+
 	isQuarantined(kind: BrokerQuarantineKind, id: string): boolean {
 		return (
 			this.#db.prepare(`SELECT 1 FROM broker_quarantine q WHERE ${activeQuarantineSql(kind, "?")}`).get(id) !== null
@@ -691,7 +704,7 @@ export class BindingsGroup {
 		const row = this.#db
 			.prepare(
 				`SELECT l.lift_id, l.kind, l.subject_id, l.quarantine_cutover_id, l.cutover_seq,
-					l.reason, l.evidence, l.audit_key, l.lifted_by, l.lifted_at
+					l.reason, l.evidence, l.audit_key, l.lifted_by, l.lifted_at, l.execution_end_unproven
 				FROM broker_quarantine_lifts l
 				JOIN broker_quarantine q
 					ON q.kind = l.kind AND q.subject_id = l.subject_id AND q.cutover_id = l.quarantine_cutover_id
@@ -715,11 +728,13 @@ export class BindingsGroup {
 			readonly key: string;
 			readonly actor: string;
 			readonly at: string;
+			readonly executionEndUnproven?: boolean;
 		},
 	): BrokerQuarantineLift {
+		const unproven = input.executionEndUnproven === true;
 		const result = this.#db
 			.prepare(
-				"INSERT INTO broker_quarantine_lifts(kind, subject_id, quarantine_cutover_id, cutover_seq, reason, evidence, audit_key, lifted_by, lifted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO broker_quarantine_lifts(kind, subject_id, quarantine_cutover_id, cutover_seq, reason, evidence, audit_key, lifted_by, lifted_at, execution_end_unproven) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
@@ -732,6 +747,7 @@ export class BindingsGroup {
 				input.key,
 				input.actor,
 				input.at,
+				unproven ? 1 : 0,
 			);
 		return {
 			liftId: Number(result.lastInsertRowid),
@@ -744,6 +760,7 @@ export class BindingsGroup {
 			key: input.key,
 			actor: input.actor,
 			at: input.at,
+			...(unproven ? { executionEndUnproven: true as const } : {}),
 		};
 	}
 

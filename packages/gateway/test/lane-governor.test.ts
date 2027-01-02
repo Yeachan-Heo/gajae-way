@@ -1,6 +1,6 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
@@ -12,7 +12,7 @@ import {
 	newOpRef,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
-import { LaneGovernor, laneJobIdentity, workSessionKey } from "../src/orchestrator/lane-governor";
+import { LaneGovernor, laneJobIdentity, scanLinuxProcWriters, workSessionKey } from "../src/orchestrator/lane-governor";
 import { currentSweep, inSweep, SweepLimiter } from "../src/orchestrator/sweep-limiter";
 import { BrokerAuthorityError, Store } from "../src/store";
 import type { WorkAttemptSettlement, WorkAttemptTerminalEvidence } from "../src/store/groups/work";
@@ -189,8 +189,9 @@ test("a failed close keeps the lane bound unless the broker proves the session g
 		true,
 	);
 	expect(logs.some((line) => line.startsWith("lane_retired"))).toBe(false);
-	// Broker says the session is dead: the binding may clear.
+	// Broker says the session is dead and OS process exit is proven: the binding may clear.
 	port.setSessionState("sess-a", { live: false });
+	port.setHostExited("sess-a", true);
 	expect(await governor.retire("a", "operator")).toEqual({
 		retired: true,
 		sessionKey: "work/task/a",
@@ -570,6 +571,7 @@ test("#340: broker mode - lane with no job record must use binding repo from wor
 	class BrokerEnforcingPort extends ScriptedSessionPort {
 		override async close(input: { sessionId: string; repo: string }): Promise<void> {
 			this.closes.push(input);
+			this.setHostExited(input.sessionId, true);
 			// Enforce broker ownership:
 			// - Lane A (no job): MUST use binding repo (this is the #340 fix)
 			// - Lane B (has job): would use job worktree; allow either binding or job repo
@@ -1008,6 +1010,7 @@ test("forced retirement waits for its lane lock outside the slot and bounds rech
 	}
 	const port = new ProbePort();
 	port.setSessionState("sess-dead", { live: false });
+	port.setHostExited("sess-dead", true);
 	const sweep = new SweepLimiter();
 	const governor = new LaneGovernor({ database, sessionPort: port, now: () => NOW, log: () => {} });
 	const retiring = sweep.run(async () => await governor.retireAllDead());
@@ -1387,8 +1390,9 @@ test("#778: forceRetire with close failure checks fresh liveness before rotating
 		log: (line) => logs.push(line),
 	});
 
-	// Session is dead from the start
+	// Session is dead from the start and its host process is proven exited.
 	port.setSessionState(SESSION_ID, { live: false });
+	port.setHostExited(SESSION_ID, true);
 
 	const result = await governor.forceRetire("dead-close-fail");
 
@@ -1743,4 +1747,123 @@ test("the dead sweep never closes a session that answers live under the lock, ev
 	// The operator's own force retire still abandons the same lane.
 	expect((await governor.forceRetire("flap")).retired).toBe(true);
 	expect(settled).toEqual(["operator_abandoned"]);
+});
+
+test("retire retains the binding and worktree policy until host writers are positively excluded", async () => {
+	database = await Store.open(":memory:");
+	bind("writers-still-live", NOW);
+	persistJob("writers-still-live", "done");
+	const before = database.bindings.getSessionRecord("work/task/writers-still-live");
+	const port = new ScriptedSessionPort();
+	const logs: string[] = [];
+	const governor = new LaneGovernor({ database, sessionPort: port, now: () => NOW, log: (line) => logs.push(line) });
+
+	port.setHostWritersExcluded("sess-writers-still-live", false);
+	expect(await governor.retire("writers-still-live", "operator")).toMatchObject({
+		retired: false,
+		reason: "session host or writers are not proven exited",
+	});
+	expect(database.bindings.getSessionRecord("work/task/writers-still-live")).toEqual(before);
+	expect(logs).toContain(
+		"lane_retire_refused name=writers-still-live session=sess-writers-still-live reason=session_writers_not_excluded",
+	);
+
+	port.setHostWritersExcluded("sess-writers-still-live", undefined);
+	port.hostJobs.set("sess-writers-still-live", [{ id: "job-1", type: "bash", label: "writer" }]);
+	expect((await governor.retire("writers-still-live", "operator")).retired).toBe(false);
+	port.hostJobs.delete("sess-writers-still-live");
+	port.setHostDescendants("sess-writers-still-live", 1);
+	expect((await governor.retire("writers-still-live", "operator")).retired).toBe(false);
+	port.setHostDescendants("sess-writers-still-live", 0);
+	expect(await governor.retire("writers-still-live", "operator")).toMatchObject({ retired: true });
+});
+
+test("forceRetire preserves the binding when broker liveness is dead but host exit is not proven", async () => {
+	database = await Store.open(":memory:");
+	bind("dead-host-live", NOW - 120_000, SESSION_ID);
+	const identity = laneJobIdentity("dead-host-live");
+	const record = createLaneJobRecord({
+		jobId: identity.jobId,
+		branch: "work/test",
+		worktreePath: "/tmp/worker-repo",
+		sessionId: SESSION_ID,
+		now: () => new Date(NOW - 120_000),
+	});
+	database.transaction((tx) =>
+		database.work.putLaneJob(tx, { ...record, laneKey: identity.laneKey, json: JSON.stringify(record) }),
+	);
+	class FailingClosePort extends ScriptedSessionPort {
+		override async close(input: { sessionId: string; repo: string }): Promise<void> {
+			this.closes.push(input);
+			throw new Error("close() simulated failure");
+		}
+	}
+	const port = new FailingClosePort();
+	const logs: string[] = [];
+	const governor = new LaneGovernor({ database, sessionPort: port, now: () => NOW, log: (line) => logs.push(line) });
+	port.setSessionState(SESSION_ID, { live: false });
+	const result = await governor.forceRetire("dead-host-live");
+	expect(result).toMatchObject({ retired: false, reason: "session host or writers are not proven exited" });
+	expect(database.bindings.getSessionRecord("work/task/dead-host-live")?.sessionId).toBe(SESSION_ID);
+	expect(database.bindings.getSessionRecord("work/task/dead-host-live")?.epoch).toBe(0);
+	expect(logs).toContain(
+		`lane_force_retire_refused name=dead-host-live session=${SESSION_ID} reason=session_writers_not_excluded`,
+	);
+});
+
+test("scanLinuxProcWriters scans procfs asynchronously across cwd, fd, and maps without blocking timers (#1047)", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-proc-scan-"));
+	try {
+		const procRoot = join(root, "proc");
+		const target = join(root, "worktree");
+		await mkdir(procRoot, { recursive: true });
+		await mkdir(target, { recursive: true });
+
+		// Populate enough synthetic proc entries that async I/O yields to timers.
+		for (let pid = 1000; pid < 1080; pid++) {
+			const pidDir = join(procRoot, `${pid}`);
+			await mkdir(join(pidDir, "fd"), { recursive: true });
+			await symlink(join(root, "unrelated"), join(pidDir, "cwd"));
+			await writeFile(join(pidDir, "maps"), "00400000-00401000 r-xp 00000000 08:01 1 /usr/bin/env\n");
+		}
+		// Match via cwd.
+		const cwdPid = join(procRoot, "2001");
+		await mkdir(cwdPid, { recursive: true });
+		await symlink(join(target, "sub"), join(cwdPid, "cwd"));
+		// Match via fd symlink (deleted target).
+		const fdPid = join(procRoot, "2002");
+		await mkdir(join(fdPid, "fd"), { recursive: true });
+		await symlink(join(root, "other"), join(fdPid, "cwd"));
+		await symlink(`${join(target, "file.log")} (deleted)`, join(fdPid, "fd", "3"));
+		// Match via memory map.
+		const mapsPid = join(procRoot, "2003");
+		await mkdir(join(mapsPid, "fd"), { recursive: true });
+		await symlink(join(root, "other"), join(mapsPid, "cwd"));
+		await writeFile(join(mapsPid, "maps"), `7f0000-7f1000 r--p 00000000 08:01 2 ${join(target, "libfoo.so")}\n`);
+		// Self PID is excluded even if its cwd points at target.
+		const selfDir = join(procRoot, "2004");
+		await mkdir(selfDir, { recursive: true });
+		await symlink(target, join(selfDir, "cwd"));
+
+		let timerFired = false;
+		const timer = setTimeout(() => {
+			timerFired = true;
+		}, 0);
+		try {
+			const result = await scanLinuxProcWriters([target], Date.now() + 5_000, procRoot, 2004);
+			expect(result).toEqual({ ok: true, pids: expect.arrayContaining([2001, 2002, 2003]) });
+			if (result.ok) {
+				expect(result.pids.sort((a, b) => a - b)).toEqual([2001, 2002, 2003]);
+			}
+			expect(timerFired).toBe(true);
+		} finally {
+			clearTimeout(timer);
+		}
+
+		// Already-expired deadline fails closed cleanly.
+		const expired = await scanLinuxProcWriters([target], Date.now() - 1, procRoot, 2004);
+		expect(expired.ok).toBe(false);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
 });

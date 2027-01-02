@@ -6940,6 +6940,56 @@ test("socket work.quarantine.lift rejects hosted session principals and accepts 
 		});
 		expect(f.database.bindings.isQuarantined("work", identity.jobId)).toBe(false);
 		hosted.close();
+
+		// Adapter connections are rejected even with a valid operator token, while a local
+		// operator connection can pass acceptUnprovenExit for a disowned session.
+		const disownedName = "lift-socket-disowned";
+		const disownedId = laneJobIdentity(disownedName);
+		const disownedOp = `op-${crypto.randomUUID()}`;
+		const disownedClosed = closeAttempt({
+			record: appendAttempt(
+				createLaneJobRecord({ jobId: disownedId.jobId, branch: "work/lift-socket-disowned", worktreePath: directory }),
+				{ opRef: disownedOp, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+			),
+			opRef: disownedOp,
+			endState: "terminal_uncertain",
+			endedAt: new Date().toISOString(),
+		});
+		const disownedRecord = { ...disownedClosed, state: "awaiting_operator" as const };
+		f.database.transaction((tx) => {
+			f.database.work.putLaneJob(tx, {
+				...disownedRecord,
+				laneKey: disownedId.laneKey,
+				json: JSON.stringify(disownedRecord),
+			});
+			f.database.bindings.quarantineInvalidWork(tx, disownedId.jobId);
+		});
+		f.port.liveness = async () => ({ live: undefined, disowned: true });
+		const disownedParams = {
+			name: disownedName,
+			reason: "historical disowned lane settled",
+			evidence: "https://example.test/review/socket-lift-disowned",
+			key: "lift-socket-disowned-1",
+			acceptUnprovenExit: true,
+			operatorToken,
+		};
+		const adapter = await connect(f.config.socketPath);
+		adapter.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], adapter: "discord" } });
+		await waitFor(adapter.frames, 1);
+		const adapterLift = await request(adapter, disownedParams);
+		expect(adapterLift.error.code).toBe("unauthorized");
+		expect(f.database.bindings.isQuarantined("work", disownedId.jobId)).toBe(true);
+		adapter.close();
+
+		const disownedAccepted = await request(f.client, disownedParams);
+		expect(disownedAccepted.error).toBeUndefined();
+		expect(disownedAccepted.result).toMatchObject({
+			jobId: disownedId.jobId,
+			eligible: true,
+			dryRun: false,
+			lift: { actor: "local-operator", executionEndUnproven: true },
+		});
+		expect(f.database.bindings.isQuarantined("work", disownedId.jobId)).toBe(false);
 	} finally {
 		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
 		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
@@ -8380,6 +8430,70 @@ test("a silent Discord terminal delivers held native MEDIA once without the SILE
 		expect(messages()).toHaveLength(1);
 		expect(messages()[0]!.payload.text).toBe(`MEDIA:${attachment}`);
 		expect(messages()[0]!.payload.text).not.toContain("[SILENT]");
+		expect(database.core.metaGet(`held-media:${send.opRef}`)).toBeUndefined();
+	} finally {
+		client.close();
+	}
+});
+
+test("a Discord terminal silent note after its own MEDIA still delivers held MEDIA", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-held-media-discord-silent-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	await mkdir(join(directory, "workspace"), { recursive: true });
+	const heldAttachment = join(directory, "workspace", "held.txt");
+	const terminalAttachment = join(directory, "workspace", "terminal.txt");
+	await writeFile(heldAttachment, "held");
+	await writeFile(terminalAttachment, "terminal");
+	const database = await Store.open(config.dbPath);
+	const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	const origin = { platform: "discord", kind: "dm", conversationId: "held-media-silent", peerId: "p1" } as const;
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "discord-media-silent",
+			verb: "chat.send",
+			params: {
+				origin,
+				text: "Prepare a report",
+				messageId: "discord-media-silent",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await waitFrame(client.frames, "discord-media-silent");
+		for (let attempt = 0; attempt < 200 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
+		const send = sessionPort.sends[0]!;
+		const messages = () =>
+			client.frames.filter(
+				(frame) => frame.event === "chat.message" && frame.payload.origin.conversationId === origin.conversationId,
+			);
+		sessionPort.emitAssistant(send.sessionId, `MEDIA:${heldAttachment}`, "discord-media-held", send.opRef);
+		await Bun.sleep(100);
+		expect(JSON.parse(database.core.metaGet(`held-media:${send.opRef}`) ?? "[]")).toEqual([heldAttachment]);
+		sessionPort.complete(send.opRef, `MEDIA:${terminalAttachment}\n[SILENT] routine note`);
+		await waitForCompletedSend(database, sessionPort, 0);
+		for (let attempt = 0; attempt < 200 && messages().length === 0; attempt++) await Bun.sleep(5);
+		const delivered = messages()
+			.map((frame) => frame.payload.text as string)
+			.join("\n");
+		expect(delivered).toContain(`MEDIA:${terminalAttachment}`);
+		expect(delivered).toContain(`MEDIA:${heldAttachment}`);
+		expect(delivered).not.toContain("[SILENT]");
+		expect(delivered).not.toContain("routine note");
 		expect(database.core.metaGet(`held-media:${send.opRef}`)).toBeUndefined();
 	} finally {
 		client.close();

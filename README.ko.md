@@ -1,7 +1,7 @@
 # gajae-way
 
 **Agent to Employee. Do you even need a UI?**  
-인턴을 뽑아놓고 인턴을 조작하는 전용 칸반 UI를 만들지는 않습니다. **gajae-way**는 **Slack · Discord · Telegram**에 바로 풀어두는 팀원형 AI 에이전트입니다 — 평문 마크다운 영속 기억, 격리된 백그라운드 `git worktree` 작업 레인, 그리고 기억을 잃지 않고 갈아 끼우는 교체형 런타임(`agy`, `gjc`, Claude Code · Codex 예정).
+인턴을 뽑아놓고 인턴을 조작하는 전용 칸반 UI를 만들지는 않습니다. **gajae-way**는 **Slack · Discord · Telegram**에 바로 풀어두는 팀원형 AI 에이전트입니다 — 평문 마크다운 영속 기억, 격리된 백그라운드 `git worktree` 작업 레인, 그리고 기억을 잃지 않고 갈아 끼우는 교체형 런타임(`agy`, `gjc`, Claude Code, Codex).
 
 <p align="center">
   <img src="assets/og-social.png" alt="gajae-way — Agent to Employee" width="760">
@@ -22,7 +22,48 @@
 
 ---
 
-## 90초 빠른 시작
+## 빠른 시작: 맥 앱 (1.0 베타)
+
+macOS 14 이상인 Apple Silicon 맥에서 한 줄이면 설치되고 바로 열립니다:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
+```
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/images/app-1-start.png" alt=""><br><b>1. 채용하기.</b> <b>가재 만들기</b>를 누르세요. 첫 가재는 가상 컴퓨터를 한 번 준비하느라 몇 분 걸려요.</td>
+    <td width="50%" valign="top"><img src="docs/images/app-2-ai.png" alt=""><br><b>2. AI 연결하기.</b> ChatGPT나 Claude로 로그인하거나 내 API를 넣고, 모델을 고르세요.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/images/app-3-slack.png" alt=""><br><b>3. 메신저 연결하기.</b> Slack, Discord, Telegram 중 하나를 안내대로 연결하세요. Slack 앱은 자동으로 만들어져요.</td>
+    <td width="50%" valign="top"><img src="docs/images/app-4-ready.png" alt=""><br><b>4. 인사하기.</b> DM을 보내 보세요. <b>화면</b>을 누르면 가재의 컴퓨터를 직접 보고 대신 로그인해 줄 수 있어요.</td>
+  </tr>
+</table>
+
+가재마다 전용 리눅스 VM에서 살고, 내 맥의 폴더는 공유되지 않습니다. [Aside](https://aside.com) 브라우저가 있으면 가재가 내 로그인 그대로 쓸 수 있으니, 다른 사람도 가재와 대화한다면 **브라우저**에서 꺼 두세요.
+
+> **베타입니다.** 맥을 재시동하면 가재가 저절로 켜지지 않으니 앱에서 켜 주세요. 업데이트한 뒤 키체인 접근을 다시 물을 수 있습니다. 업데이트는 같은 명령을 다시 실행하면 됩니다. 자세한 내용은 [배포 가이드](docs/deployment.md#fleet-one-isolated-machine-per-gajae)에 있습니다.
+
+<details>
+<summary>버전을 골라 설치하거나 소스에서 설치하기</summary>
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | GAJAE_APP_VERSION=v1.0.0-beta.1 sh
+```
+
+소스 체크아웃에서 설치하려면 Bun과 Xcode Command Line Tools가 필요합니다:
+
+```sh
+bun install && sh scripts/build-macos-app.sh
+GAJAE_APP_URL="file://$PWD/dist/Gajae-macos-arm64.zip" sh scripts/install-app.sh
+```
+
+가재는 앱과 같은 버전의 릴리스를 설치하므로, 아직 릴리스되지 않은 버전으로 빌드한 앱은 새 가재를 준비할 수 없습니다.
+
+</details>
+
+## 빠른 시작: 명령줄
 
 딱 두 줄이면 끝납니다 — Bun · Docker · Redis · Postgres 불필요 (macOS Apple Silicon, Linux x64/arm64):
 
@@ -35,6 +76,18 @@ $HOME/.local/bin/gajaeway up --engine agy --open
 ```
 
 Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면, 설정이 아직 없는 홈에서 `$HOME/.local/bin/gajaeway up --engine agy --open`이 Slack **1클릭 App Manifest** 페이지를 열고, 로컬 레포를 스캔해 `SOUL.md` · `USER.md` · `AGENTS.md`를 생성한 뒤 브로커·게이트웨이·어댑터를 백그라운드로 띄우고 헬스체크까지 마칩니다.
+
+여기서 1.0 베타를 쓰려면 첫 명령의 `sh` 앞에 버전을 적으세요: `| GAJAEWAY_VERSION=v1.0.0-beta.1 sh`.
+
+**도구 연결** — GitHub와 Google Workspace(Gmail · Calendar · Drive · Docs · Sheets · Tasks)를 1.0 베타부터 기본 지원합니다:
+
+```sh
+gajaeway connect github
+gajaeway connect google
+gajaeway connect status
+```
+
+필요하면 공식 CLI(`gh`, `gws`)를 설치하고 로그인 화면을 엽니다. 자세한 내용은 [배포 가이드](docs/deployment.md#built-in-integrations-github-and-google-workspace)를 참고하세요.
 
 > **이미 설정이 있는 경우:** `gajaeway up`의 설정 플래그(`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`)는 `$GAJAEWAY_HOME/config.json`이 없을 때만 setup으로 전달되며, 설정이 이미 있으면 무시됩니다. 설정을 바꾸려면 먼저 `gajaeway setup --engine agy --open`을 실행한 뒤 `gajaeway up`으로 스택을 시작하거나 재조정하세요.
 
@@ -103,13 +156,13 @@ Slack / Discord / Telegram  (팀 채널 · 스레드 · DM — 전용 UI 제로)
           ┌─────────────────────┼─────────────────────┐
           ▼                     ▼                     ▼
      GJC 런타임       Antigravity CLI (agy)    Claude Code / Codex
-   (engine: "gjc")       (engine: "agy")           (지원 예정)
+   (engine: "gjc")       (engine: "agy")       ("claude", "codex")
 ```
 
 - **전용 UI 제로 — 슬랙·디스코드 네이티브.** 개발뿐 아니라 비즈·세일즈 팀도 새 대시보드를 배울 필요 없이 쓰던 슬랙에서 바로 협업합니다. 진행 상태는 메시지 리액션으로 조용히 표시됩니다.
 - **시끄러운 팀방 → 병렬 `git worktree` 처리.** 대화 흐름은 막히지 않으면서 실제 코딩 작업은 백그라운드 `work` 레인에서 실행됩니다(`--repo`는 격리 worktree 생성, `--cwd`는 지정 체크아웃 사용).
 - **`cat`과 `git diff`로 읽는 평문 마크다운 기억.** 정체성(`SOUL.md`, `USER.md`, `AGENTS.md`)과 장기 기억(`$GAJAEWAY_HOME/memory`)이 블랙박스 DB가 아니라 100% 감시 가능한 평문 마크다운입니다.
-- **교체 가능한 백엔드 (`gjc` ↔ `agy`, Claude Code · Codex 예정).** 에이전트의 기억·채널·모니터는 게이트웨이에 남고, 밑단 런타임만 자유롭게 바꿀 수 있습니다.
+- **교체 가능한 백엔드 (`gjc` ↔ `agy` ↔ Claude Code ↔ Codex).** 에이전트의 기억·채널·모니터는 게이트웨이에 남고, 밑단 런타임만 자유롭게 바꿀 수 있습니다.
 - **단독 바이너리, 외부 인프라 제로.** SQLite 파일 하나, 마크다운 폴더 하나, `launchd`/`systemd`만으로 동작합니다(Docker · Redis · Postgres 불필요).
 
 > **보안 안내:** 대화 `origin` 격리는 대화 맥락 격리이며 멀티 테넌트 보안 격리가 아닙니다. 같은 배포의 모든 방은 워크스페이스·메모리·호스트 권한을 공유합니다(`mention-open`은 작성자별 허용 목록이 아닙니다). 신뢰할 수 있는 팀원과 사용하거나 신뢰 경계별로 배포를 분리하세요.
@@ -124,7 +177,7 @@ Slack / Discord / Telegram  (팀 채널 · 스레드 · DM — 전용 UI 제로)
 | **다중 발화 팀방** | 턴 꼬임 & 답장 스팸 | 메신저 네이티브 아님 | **origin 격리, 연타 직렬화 & 침묵 판단** |
 | **백그라운드 코딩** | 대화 차단 또는 컨텍스트 오염 | UI 작업과 대화 단절 | **상주 페르소나 + 격리 `git worktree` 워크레인** |
 | **기억 & 감사** | 휘발성 또는 불투명 DB | 벤더 종속 상태 | **평문 마크다운 (`cat`/`git diff`) + 자가 감사 모니터** |
-| **런타임 이식성** | 단일 하네스 종속 | 단일 벤더 SaaS | **런타임 완전 분리 (`agy`, `gjc`; Claude Code · Codex 예정)** |
+| **런타임 이식성** | 단일 하네스 종속 | 단일 벤더 SaaS | **런타임 완전 분리 (`agy`, `gjc`, Claude Code, Codex)** |
 | **운영 복잡도** | 스크립트 + 외부 DB 스택 | 호스티드 전용 | **단독 컴파일 바이너리 + SQLite** |
 
 ---

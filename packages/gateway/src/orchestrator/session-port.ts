@@ -1,6 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
-import { stat } from "node:fs/promises";
-import { containsSilenceToken, isSilenceToken, type PromptImage } from "@gajae-gateway/protocol";
+import { realpathSync } from "node:fs";
+import { readdir, readFile, readlink, stat } from "node:fs/promises";
+import { resolve, sep } from "node:path";
+import {
+	containsSilenceToken,
+	isShutupToken,
+	isSilenceToken,
+	isSilentOutput,
+	markdownCodeRanges,
+	type PromptImage,
+	parseFileReply,
+	splitBreakParts,
+} from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -42,7 +53,6 @@ import {
 	type FailedTurnEvidence,
 	type FailedTurnEvidenceInput,
 	locateSavedTranscript,
-	readFailedTransportCause,
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
 import { gjcMaySupportSessionExitReceipts, isSessionGoneCode } from "./gjc-contract";
@@ -53,6 +63,14 @@ import {
 	parseObserverSnapshot,
 } from "./observer-snapshot";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
+import {
+	parseSessionCgroupRecord,
+	SessionCgroupManager,
+	type SessionContainmentStatus,
+	sessionCgroupIdentity,
+	sessionCgroupMetaKey,
+	sessionContainmentStatus,
+} from "./session-cgroup";
 import { SESSION_PRINCIPAL_ENV, sessionPrincipalToken } from "./session-principal";
 import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn } from "./sweep-limiter";
 import {
@@ -331,22 +349,73 @@ function isUnsupportedOperationFailure(error: unknown): boolean {
 }
 
 /**
+ * `#readLiveness` adds `unprovenDead` for a dead row that is not exclusive to
+ * this session. Retirement ignores such a row, and cold-create readiness keeps
+ * polling it, because it is no proof the created session is dead.
+ */
+type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true; readonly hostPid?: number };
+
+/**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
- * `[REPLY:id]` markers stripped, and every part that is or carries a silence
- * token dropped whole.
+ * `[REPLY:id]` markers stripped, and every part that is or begins/ends with a
+ * silence marker dropped whole. A silence marker in one part never discards
+ * another part.
  */
 export function spokenParts(text: string): string[] {
-	return text
-		.split(/\n\s*\[BREAK\]\s*\n?/)
+	return splitBreakParts(text)
 		.map((part) => part.trim())
 		.filter((part) => part.length > 0 && !isSilenceToken(part) && !containsSilenceToken(part))
-		.map((part) => part.replace(/\[REPLY:[^\]\s]+\]/g, "").trim())
+		.map((part) => stripReplyTargets(part).trim())
 		.filter((part) => part.length > 0);
+}
+
+/** Remove [REPLY:<id>] routing tokens outside Markdown code; quoted examples stay intact. */
+function stripReplyTargets(text: string): string {
+	const code = markdownCodeRanges(text);
+	let out = "";
+	let cursor = 0;
+	for (const match of text.matchAll(/\[REPLY:[^\]\s]+\]/g)) {
+		if (code.some(([start, end]) => match.index >= start && match.index < end)) continue;
+		out += text.slice(cursor, match.index);
+		cursor = match.index + match[0].length;
+	}
+	return out + text.slice(cursor);
 }
 
 /** True when nothing in `text` would be posted. */
 export function isSilentReply(text: string): boolean {
 	return spokenParts(text).length === 0;
+}
+
+/**
+ * True when delivery would post something from `text`. A silent reply still
+ * carries a deliverable attachment when a `[BREAK]` part has a standalone
+ * `MEDIA:` directive: normal delivery drops the silent prose but preserves the
+ * file, so recovery and transcript selection must not discard the reply.
+ */
+export function isDeliverableReply(text: string): boolean {
+	if (!isSilentReply(text)) return true;
+	return splitBreakParts(text)
+		.map((part) => part.trim())
+		.some((part) => part.length > 0 && (parseFileReply(part)?.paths.length ?? 0) > 0);
+}
+
+/**
+ * `isDeliverableReply` for a speech-gated turn, where delivery drops the files of a
+ * silent part with its prose and sends a file-only part only beside other prose or
+ * when nothing was dropped. The gate model's own verdict is not known here.
+ */
+export function isSpeechGatedDeliverableReply(text: string): boolean {
+	let dropped = false;
+	let hasFiles = false;
+	for (const part of splitBreakParts(text).map((part) => part.trim())) {
+		if (part.length === 0) continue;
+		const body = stripReplyTargets(parseFileReply(part)?.body ?? part).trim();
+		if ([part, body].some((value) => isSilentOutput(value) || isShutupToken(value))) dropped = true;
+		else if (body.length > 0) return true;
+		else if (parseFileReply(part)) hasFiles = true;
+	}
+	return hasFiles && !dropped;
 }
 
 export interface SessionPort {
@@ -392,6 +461,49 @@ export interface SessionPort {
 	 * signals a process. BrokerAuthorityError is rethrown.
 	 */
 	hostExited?(input: { sessionId: string; repo: string }): Promise<boolean>;
+	/**
+	 * Read-only positive exclusion of a session's writer processes: true only
+	 * when the exact broker-selected host pid is gone (OS `ps`), no live
+	 * process belongs to the session's inherited containment scope, and no
+	 * same-UID process still holds the worktree (or its quarantine) as cwd or
+	 * an open descriptor. False when any host, writer job, descendant, or
+	 * unverifiable process remains. Never signals a process.
+	 */
+	hostWritersExcluded?(input: {
+		sessionId: string;
+		repo: string;
+		/** Additional paths (for example the quarantine path) still owned by the same writer set. */
+		paths?: readonly string[];
+	}): Promise<boolean>;
+	/**
+	 * Explicit OS-enforced containment/termination capability proof: true only
+	 * when the port proves the session host and every detached descendant are
+	 * confined to an operating-system boundary that has been terminated and
+	 * verified empty, so no escaped process can reopen the worktree or its
+	 * quarantine path. Process-table scans and inherited environment markers
+	 * are point-in-time observations, not an OS boundary, and are never proof.
+	 * Reclamation retains the worktree when this capability is absent or false.
+	 */
+	hostWritersContainmentProven?(input: {
+		sessionId: string;
+		repo: string;
+		/** Additional paths (for example the quarantine path) still owned by the same writer set. */
+		paths?: readonly string[];
+	}): Promise<boolean>;
+	/**
+	 * Retires the persisted per-session containment boundaries once their lane
+	 * is durably reclaimed. Until then the records are the crash-recovery proof
+	 * `hostWritersContainmentProven` re-verifies. Only exact, empty boundaries
+	 * are removed; a populated or replaced one keeps its record for a retry.
+	 */
+	releaseSessionContainment?(input: { sessionIds: readonly string[] }): Promise<void>;
+	/**
+	 * Read-only capability of the OS-enforced writer-containment boundary
+	 * reclamation requires. `available: false` means every eligible terminal
+	 * worktree is retained; the reason is reported to operators instead of
+	 * silently retrying an impossible proof on this host.
+	 */
+	sessionContainmentStatus?(): Promise<SessionContainmentStatus>;
 	/** True when the session's prompt queue has no pending messages (queue.messages.list empty). */
 	queueEmpty?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean>;
 	/** Live execution/queued-turn state from context.get; undefined is not idle proof. */
@@ -495,7 +607,9 @@ export interface SessionPort {
 	 * a silent row is returned only when no spoken row qualifies. The default
 	 * lower bound tolerates TURN_FLOOR_SKEW_MS of clock skew; callers attributing
 	 * a row to a specific turn from host-stamped bounds pass `strictLowerBound`
-	 * to exclude earlier-row answers stamped just before the floor.
+	 * to exclude earlier-row answers stamped just before the floor. Callers whose
+	 * downstream projection differs from ordinary delivery can pass `deliverable`
+	 * to decide which rows qualify as spoken.
 	 */
 	fetchAssistantSince?(input: {
 		sessionId: string;
@@ -505,6 +619,7 @@ export interface SessionPort {
 		relay?: TailHandle;
 		preferSpoken?: boolean;
 		strictLowerBound?: boolean;
+		deliverable?: (text: string) => boolean;
 	}): Promise<LastAssistantResult | undefined>;
 	attachTail(input: TailAttachInput): Promise<TailHandle>;
 	runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult>;
@@ -946,6 +1061,12 @@ export interface BrokerSessionPortOptions {
 	readonly gjcVersion?: () => string | undefined;
 	/** Called after a host is launched or resumed with the current principal credential. */
 	readonly onSessionPrincipalDelivered?: () => void;
+	/** Per-session OS containment boundary; defaults to this process's cgroup v2 delegation. */
+	readonly sessionCgroups?: SessionCgroupManager;
+	/** Test seam: platform used for containment-provider discovery. */
+	readonly platform?: NodeJS.Platform;
+	/** Test seam: overrides the OS process table scan used to verify writer exclusion. */
+	readonly processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
 	/**
 	 * Whether the live gjc runtime accepts the conditional terminal turn.abort
 	 * fields. Boot derives this from the detected runtime version; without a
@@ -1072,7 +1193,11 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #retiredCreateReconciliations = new Map<string, Promise<void>>();
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
+	readonly #fixedSessionCgroups?: SessionCgroupManager;
+	readonly #platform: NodeJS.Platform;
+	#discoveredSessionCgroups?: Promise<SessionCgroupManager | undefined>;
 	readonly #onSessionPrincipalDelivered?: () => void;
+	readonly #processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
 	readonly #conditionalAbortSupported: () => boolean;
 	/** Broker generation whose GJC rejected the exit receipt operations as unknown. */
 	#exitReceiptsUnsupportedGeneration: number | undefined;
@@ -1082,6 +1207,9 @@ export class BrokerSessionPort implements SessionPort {
 		this.#database = options.database;
 		this.#authority = { ...options.authority };
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
+		this.#fixedSessionCgroups = options.sessionCgroups;
+		this.#platform = options.platform ?? process.platform;
+		this.#processRows = options.processRows;
 		this.#conditionalAbortSupported = options.conditionalAbortSupported ?? (() => false);
 		this.#database.bindings.assertAuthority(this.#authority);
 		const run: CliRunner = async (args, commandOptions) => {
@@ -1243,6 +1371,7 @@ export class BrokerSessionPort implements SessionPort {
 			env: {
 				...(lane?.env ?? {}),
 				[SESSION_PRINCIPAL_ENV]: sessionPrincipalToken(this.#database, originKey, epoch),
+				...(lane ? { [WORK_LANE_SCOPE_ENV]: workLaneScopeToken(this.#authority.canonicalAgentDir, originKey) } : {}),
 			},
 			unsetEnv: lane?.unsetEnv ?? [],
 		};
@@ -1290,7 +1419,7 @@ export class BrokerSessionPort implements SessionPort {
 				// indexing (or startup model configuration) did not finish. Keep
 				// waiting on this known cold session instead of treating an
 				// unindexed ID as a dead reusable binding and rotating the epoch.
-				await this.#awaitIndexed(existing.sessionId, input.repo);
+				const indexed = await this.#awaitIndexed(existing.sessionId, input.repo);
 				if (typeof input.model === "string") {
 					const { thinking } = splitThinkingSuffix(input.model);
 					if (thinking) await this.#setThinking(this.#cliTransport(existing.sessionId), thinking);
@@ -1298,18 +1427,21 @@ export class BrokerSessionPort implements SessionPort {
 				this.#markSessionPrincipalDelivered(input.originKey, input.epoch, existing.sessionId);
 				this.#releaseOperation(pendingCreate);
 				this.#resetCreateRotations(input.originKey);
-				return {
+				const binding = {
 					sessionId: existing.sessionId,
 					originKey: input.originKey,
 					epoch: input.epoch,
 					repo: input.repo,
 					...(input.model ? { startupModelApplied: true } : {}),
 				};
+				await this.#ensureWorkSessionContainment(binding, indexed?.hostPid, true);
+				return binding;
 			}
 			this.#assertOwned({ sessionId: existing.sessionId, repo: input.repo });
 			// Only owned bindings may be inspected, resumed, or replaced.
 			let indexed = true;
 			let principalRefreshAttempted = false;
+			let inspectionPid: number | undefined;
 			try {
 				// Judge the raw envelope: a persisted id is reusable if live, and
 				// resumable if it still has saved authority. Monitor authoring reaches
@@ -1318,7 +1450,15 @@ export class BrokerSessionPort implements SessionPort {
 				const result = await this.#cli(["sdk", "session", "inspect", existing.sessionId]);
 				const envelope = JSON.parse(result.stdout) as {
 					ok?: unknown;
-					result?: { session?: { live?: unknown; deleted?: unknown } };
+					result?: {
+						session?: {
+							sessionId?: unknown;
+							ambiguous?: unknown;
+							live?: unknown;
+							deleted?: unknown;
+							pid?: unknown;
+						};
+					};
 					error?: { code?: unknown; message?: unknown };
 				};
 				if (envelope.ok === false && envelope.error?.code === "broker_unavailable")
@@ -1327,6 +1467,16 @@ export class BrokerSessionPort implements SessionPort {
 							"broker unavailable",
 					);
 				if (envelope.ok === false) indexed = !isSessionGoneCode(envelope.error?.code);
+				const inspectedSession = envelope.result?.session;
+				if (
+					envelope.ok === true &&
+					inspectedSession?.sessionId === existing.sessionId &&
+					inspectedSession.ambiguous !== true &&
+					typeof inspectedSession.pid === "number" &&
+					Number.isSafeInteger(inspectedSession.pid) &&
+					inspectedSession.pid > 1
+				)
+					inspectionPid = inspectedSession.pid;
 				// A previous gateway may have resumed this host and crashed before
 				// invalidating the prior incarnation's close intent.
 				if (envelope.ok === true && envelope.result?.session?.live === true) {
@@ -1375,7 +1525,14 @@ export class BrokerSessionPort implements SessionPort {
 			}
 			if (indexed) {
 				this.#resetCreateRotations(input.originKey);
-				return { sessionId: existing.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+				const binding = {
+					sessionId: existing.sessionId,
+					originKey: input.originKey,
+					epoch: input.epoch,
+					repo: input.repo,
+				};
+				await this.#ensureWorkSessionContainment(binding, inspectionPid, false);
+				return binding;
 			}
 			const rebound = this.#database.transaction((tx) => this.#database.bindings.rotateEpoch(tx, input.originKey));
 			console.info(
@@ -1510,7 +1667,7 @@ export class BrokerSessionPort implements SessionPort {
 		// session.create returns once the host is admitted; the Router indexes it
 		// a moment later. A tail/send before that answers session_unavailable, so
 		// wait until the broker reports the id live before handing the binding out.
-		await this.#awaitIndexed(sessionId, input.repo);
+		const indexed = await this.#awaitIndexed(sessionId, input.repo);
 		// Apply a model selector's thinking level while the newly-created host is
 		// ready and before the binding escapes; a later turn can hit endpoint_stale.
 		if (typeof input.model === "string") {
@@ -1520,13 +1677,15 @@ export class BrokerSessionPort implements SessionPort {
 		this.#markSessionPrincipalDelivered(input.originKey, input.epoch, sessionId);
 		this.#releaseOperation(intent);
 		this.#resetCreateRotations(input.originKey);
-		return {
+		const binding = {
 			sessionId,
 			originKey: input.originKey,
 			epoch: input.epoch,
 			repo: input.repo,
 			...(input.model ? { startupModelApplied: true } : {}),
 		};
+		await this.#ensureWorkSessionContainment(binding, indexed?.hostPid, true);
+		return binding;
 	}
 
 	#operationCutoff() {
@@ -1654,7 +1813,7 @@ export class BrokerSessionPort implements SessionPort {
 	#createChain: Promise<unknown> = Promise.resolve();
 
 	/** Wait for the broker to index a created session; broker outages must reach the caller's readiness retry. */
-	async #awaitIndexed(sessionId: string, repo: string): Promise<void> {
+	async #awaitIndexed(sessionId: string, repo: string): Promise<InspectedLiveness | undefined> {
 		this.#assertOwned({ sessionId, repo });
 		const deadline = this.#now() + SESSION_READY_TIMEOUT_MS;
 		let lastCode: string | undefined;
@@ -1662,7 +1821,7 @@ export class BrokerSessionPort implements SessionPort {
 			try {
 				const state = await this.#readLiveness({ sessionId, repo });
 				// A dead row that is not exclusive to this session proves nothing: keep asking.
-				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
+				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return state;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
 				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
@@ -1802,7 +1961,7 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */
-	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
+	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<InspectedLiveness> {
 		this.#assertOwned(input);
 		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], {
 			timeoutMs: 10_000,
@@ -1816,6 +1975,7 @@ export class BrokerSessionPort implements SessionPort {
 					ambiguous?: unknown;
 					live?: unknown;
 					deleted?: unknown;
+					pid?: unknown;
 					locator?: { cwd?: unknown };
 					activity?: { state?: unknown; at?: unknown };
 					hostIncarnation?: unknown;
@@ -1844,6 +2004,7 @@ export class BrokerSessionPort implements SessionPort {
 		const at = session?.activity?.at;
 		const workspace = session?.locator?.cwd;
 		const host = session?.hostIncarnation;
+		const pid = session?.pid;
 		return {
 			live: typeof live === "boolean" ? live : undefined,
 			disowned: false,
@@ -1851,6 +2012,7 @@ export class BrokerSessionPort implements SessionPort {
 			...(session?.deleted === true && exclusive ? { deleted: true } : {}),
 			...(typeof workspace === "string" ? { workspace } : {}),
 			...(typeof host === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(host) ? { hostIncarnation: host } : {}),
+			...(exclusive && typeof pid === "number" && Number.isSafeInteger(pid) && pid > 1 ? { hostPid: pid } : {}),
 			...(typeof state === "string" && typeof at === "number" && Number.isFinite(at) && at > 0
 				? { activity: { state, at } }
 				: {}),
@@ -1896,6 +2058,146 @@ export class BrokerSessionPort implements SessionPort {
 				host.pid !== undefined &&
 				(await processCommand(host.pid)).outcome === "gone"
 			);
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return false;
+		}
+	}
+
+	async #sessionCgroupManager(): Promise<SessionCgroupManager | undefined> {
+		if (this.#fixedSessionCgroups !== undefined) return this.#fixedSessionCgroups;
+		this.#discoveredSessionCgroups ??= SessionCgroupManager.discover({ platform: this.#platform }).catch(
+			() => undefined,
+		);
+		return await this.#discoveredSessionCgroups;
+	}
+
+	/** Reports whether this host can prove writer containment, never a bypass. */
+	async sessionContainmentStatus(): Promise<SessionContainmentStatus> {
+		return sessionContainmentStatus(await this.#sessionCgroupManager(), this.#platform);
+	}
+
+	/**
+	 * Places a work-lane session host and its current descendants inside the
+	 * session's dedicated cgroup. Best-effort at bind time: when the kernel
+	 * boundary cannot be established (non-Linux, unwritable delegation, no host
+	 * pid), no record is persisted and reclamation fails closed later.
+	 */
+	async #ensureWorkSessionContainment(
+		binding: SessionBinding,
+		hostPid: number | undefined,
+		allowEstablish: boolean,
+	): Promise<void> {
+		if (!binding.originKey.startsWith("work/task/")) return;
+		const metaKey = sessionCgroupMetaKey(this.#authority.canonicalAgentDir, binding.sessionId);
+		const existing = parseSessionCgroupRecord(this.#database.core.metaGet(metaKey));
+		const dropRecord = () => {
+			if (existing !== undefined) this.#database.core.metaDelete(metaKey);
+		};
+		try {
+			const manager = await this.#sessionCgroupManager();
+			if (manager === undefined || hostPid === undefined || hostPid === process.pid) {
+				dropRecord();
+				return;
+			}
+			const inspection = await processCommand(hostPid);
+			if (inspection.outcome !== "live" || /\b(broker|daemon)-internal\b/.test(inspection.command)) {
+				dropRecord();
+				return;
+			}
+			// Retrospective enrollment of an already-running host cannot prove an
+			// escaped pre-upgrade or failed-containment worker was ever inside the
+			// boundary. Only a fresh launch (or an already persisted launch proof)
+			// may establish containment evidence.
+			if (existing === undefined && !allowEstablish) return;
+			const scopeToken = workLaneScopeToken(this.#authority.canonicalAgentDir, binding.originKey);
+			const record = await manager.contain({
+				identity: sessionCgroupIdentity(this.#authority.canonicalAgentDir, binding.sessionId),
+				hostPid,
+				...(existing === undefined ? {} : { existing }),
+				scope: { envName: WORK_LANE_SCOPE_ENV, envValue: scopeToken },
+			});
+			if (record !== undefined) this.#database.core.metaSet(metaKey, JSON.stringify(record));
+			else dropRecord();
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			// Fail-closed proof remains absent; bind itself stays usable.
+			dropRecord();
+		}
+	}
+
+	/**
+	 * OS-enforced writer containment proof for a broker-hosted work-lane
+	 * session: the host was migrated into a dedicated cgroup v2 boundary at
+	 * launch, the boundary is the same persisted kernel object, the current
+	 * host pid (when still live) belongs to it, and cgroup.kill plus
+	 * cgroup.events prove it terminated empty. Any missing, unwritable,
+	 * replaced, or unpopulated boundary returns false fail-closed.
+	 */
+	async hostWritersContainmentProven(input: {
+		sessionId: string;
+		repo: string;
+		paths?: readonly string[];
+	}): Promise<boolean> {
+		try {
+			const binding = this.#database.bindings.assertOwnedSession(input.sessionId, input.repo, this.#authority);
+			if (!binding.originKey.startsWith("work/task/")) return false;
+			const manager = await this.#sessionCgroupManager();
+			if (manager === undefined) return false;
+			const metaKey = sessionCgroupMetaKey(this.#authority.canonicalAgentDir, input.sessionId);
+			const record = parseSessionCgroupRecord(this.#database.core.metaGet(metaKey));
+			if (record === undefined || !(await manager.verify(record))) return false;
+			const host = await this.#inspectHost({ sessionId: input.sessionId });
+			if (!host.ok) {
+				if (!isSessionGoneCode(host.code)) return false;
+			} else {
+				if (!host.succeeded || !host.exclusive) return false;
+				if (host.pid !== undefined) {
+					const inspection = await processCommand(host.pid);
+					if (inspection.outcome === "unreadable") return false;
+					if (inspection.outcome === "live" && !(await manager.isMember(record, host.pid))) return false;
+				} else if (host.live === true) return false;
+			}
+			return await manager.terminateAndVerify(record);
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return false;
+		}
+	}
+
+	async releaseSessionContainment(input: { sessionIds: readonly string[] }): Promise<void> {
+		try {
+			const manager = await this.#sessionCgroupManager();
+			if (manager === undefined) return;
+			for (const sessionId of input.sessionIds) {
+				const metaKey = sessionCgroupMetaKey(this.#authority.canonicalAgentDir, sessionId);
+				const record = parseSessionCgroupRecord(this.#database.core.metaGet(metaKey));
+				if (record === undefined) continue;
+				// The record is the durable proof until the boundary is gone; a failed
+				// removal leaves both for the next reclamation pass to retry.
+				if (!(await manager.release(record))) continue;
+				this.#database.core.metaDelete(metaKey);
+			}
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			// A missing boundary, unwritable cgroupfs, or authority failure leaves the
+			// records intact; cleanup is best effort after durable reclamation.
+		}
+	}
+
+	async hostWritersExcluded(input: { sessionId: string; repo: string; paths?: readonly string[] }): Promise<boolean> {
+		try {
+			const binding = this.#database.bindings.assertOwnedSession(input.sessionId, input.repo, this.#authority);
+			// The hosted process gets a per-session containment scope at launch. Without
+			// that scope proof this host cannot positively exclude detached writers.
+			if (!binding.originKey.startsWith("work/task/")) return false;
+			const scope = workLaneScopeToken(this.#authority.canonicalAgentDir, binding.originKey);
+			const host = await this.#inspectHost(input);
+			if (!host.ok || !host.succeeded || !host.exclusive || host.pid === undefined) return false;
+			if ((await processCommand(host.pid)).outcome !== "gone") return false;
+			return await hostWritersContained(host.pid, scope, [binding.repo, ...(input.paths ?? [])], {
+				...(this.#processRows === undefined ? {} : { processRows: this.#processRows }),
+			});
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return false;
@@ -2140,6 +2442,7 @@ export class BrokerSessionPort implements SessionPort {
 			throw new Error(`cannot resume session ${input.sessionId}: saved authority is unavailable`);
 		const launched = !existing.live;
 		let resumeConflict = false;
+		let liveHostPid = existing.hostPid;
 		if (!existing.live) {
 			// `session.resume` is a global lifecycle op, not a session control
 			// (gjc broker/lifecycle.ts launchInput): it needs the workspace `cwd`
@@ -2209,13 +2512,16 @@ export class BrokerSessionPort implements SessionPort {
 					`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=true`,
 				);
 			}
+			liveHostPid = resumed.hostPid;
 		}
 		// A conflict means the live host came from an earlier request under this key,
 		// which may predate principal-token delivery. Do not claim the token reached it.
 		if (launched && !resumeConflict) this.#markSessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId);
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
-		return { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+		const binding = { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+		await this.#ensureWorkSessionContainment(binding, liveHostPid, false);
+		return binding;
 	}
 
 	async ensureSessionPrincipal(input: {
@@ -3052,13 +3358,20 @@ export class BrokerSessionPort implements SessionPort {
 		relay?: TailHandle;
 		preferSpoken?: boolean;
 		strictLowerBound?: boolean;
+		deliverable?: (text: string) => boolean;
 	}): Promise<LastAssistantResult | undefined> {
 		this.#assertOwned(input);
 		return await this.#overRelay(input, "transcript.list", async (sdk) => await this.#assistantSince(input, sdk));
 	}
 
 	async #assistantSince(
-		input: { notBeforeMs: number; notAfterMs?: number; preferSpoken?: boolean; strictLowerBound?: boolean },
+		input: {
+			notBeforeMs: number;
+			notAfterMs?: number;
+			preferSpoken?: boolean;
+			strictLowerBound?: boolean;
+			deliverable?: (text: string) => boolean;
+		},
 		sdk: SdkTransport,
 	): Promise<LastAssistantResult | undefined> {
 		let cursor: string | undefined;
@@ -3094,7 +3407,7 @@ export class BrokerSessionPort implements SessionPort {
 				if (input.notAfterMs !== undefined && at > input.notAfterMs) continue;
 				latest = row;
 				const text = rowText(row);
-				if (text.trim() && !isSilentReply(text)) latestSpoken = row;
+				if (text.trim() && (input.deliverable ?? isDeliverableReply)(text)) latestSpoken = row;
 			}
 			if (page.complete === true) {
 				const chosen = (input.preferSpoken ? latestSpoken : undefined) ?? latest;
@@ -3895,11 +4208,249 @@ async function waitForProcessExit(
 	}
 }
 
+/** Environment marker applied to every work-lane hosted process and inherited by its descendants. */
+export const WORK_LANE_SCOPE_ENV = "GAJAEWAY_LANE_SCOPE";
+
+/** Stable per-work-session identity inherited by every process the session host starts. */
+export function workLaneScopeToken(canonicalAgentDir: string, originKey: string): string {
+	return createHash("sha256")
+		.update(JSON.stringify([canonicalAgentDir, originKey]))
+		.digest("hex");
+}
+
+export interface ProcessTableRow {
+	readonly pid: number;
+	readonly ppid: number;
+	readonly pgid: number;
+	readonly uid: number;
+	readonly stat: string;
+}
+
 /**
- * `ps` is the portable process read on macOS and Linux. Gone is a clean
- * no-match, or a zombie without live threads: it runs nothing, and its pid
- * cannot be reused until its parent reaps it.
+ * Positive writer exclusion using the session's inherited containment scope.
+ * A detached, reparented descendant keeps the scope variable inherited from the
+ * hosted process, and a process that stripped it still cannot retain the
+ * worktree as its cwd/open directory unnoticed. An unreadable process table or
+ * inspection failure is treated as a possible writer (fail closed).
  */
+export interface HostWriterScanOptions {
+	readonly rows?: readonly ProcessTableRow[];
+	readonly processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
+	readonly scopeState?: (pid: number, scopeToken: string) => Promise<ProcessCheckState>;
+	readonly pathState?: (pid: number, pathPrefixes: readonly string[]) => Promise<ProcessCheckState>;
+}
+
+export async function readProcessRows(): Promise<ProcessTableRow[] | undefined> {
+	const args =
+		process.platform === "darwin"
+			? ["ps", "-axo", "pid=,ppid=,pgid=,uid=,stat="]
+			: ["ps", "-eo", "pid=,ppid=,pgid=,uid=,stat="];
+	const proc = Bun.spawn(args, {
+		stdout: "pipe",
+		stderr: "pipe",
+		env: { ...process.env, LC_ALL: "C" },
+	});
+	const [stdout, _stderr, exitCode] = await Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	if (exitCode !== 0) return undefined;
+	const rows: ProcessTableRow[] = [];
+	for (const line of stdout.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (trimmed.length === 0) continue;
+		const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)$/.exec(trimmed);
+		if (!match) return undefined;
+		rows.push({
+			pid: Number(match[1]),
+			ppid: Number(match[2]),
+			pgid: Number(match[3]),
+			uid: Number(match[4]),
+			stat: match[5]!,
+		});
+	}
+	return rows;
+}
+
+export async function hostWritersContained(
+	rootPid: number,
+	scopeToken: string,
+	protectedPaths: readonly string[],
+	options: HostWriterScanOptions = {},
+): Promise<boolean> {
+	try {
+		const rows = options.rows ?? (await (options.processRows ?? readProcessRows)());
+		if (rows === undefined) return false;
+		const ownUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+		const pathPrefixes = protectedPathPrefixes(protectedPaths);
+		const scopeState = options.scopeState ?? processScopeState;
+		const pathState = options.pathState ?? processPathState;
+		// (resolved once: the worktree may be absent while its quarantine exists)
+		for (const row of rows) {
+			if (row.stat.startsWith("Z")) continue;
+			if (row.pid === rootPid) continue;
+			if (row.ppid === rootPid || row.pgid === rootPid) return false;
+			// Other-UID processes cannot be inspected without privileges, and a
+			// same-UID hosted writer is the writer this fence guards against.
+			if (ownUid !== undefined && row.uid !== ownUid) continue;
+			const environment = await scopeState(row.pid, scopeToken);
+			if (environment === "gone") continue;
+			if (environment === "unreadable") return false;
+			if (environment === "match") return false;
+			if (row.pid === process.pid) continue;
+			// A clear or inaccessible environment is not proof of writer absence.
+			// Always inspect cwd and open descriptors; only gone/clear is safe.
+			const references = await pathState(row.pid, pathPrefixes);
+			if (references === "gone" || references === "clear") continue;
+			return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+type ProcessCheckState = "clear" | "match" | "gone" | "unreadable" | "inaccessible";
+
+export interface ProcessPathProbe {
+	readlink(path: string): Promise<string>;
+	readdir(path: string): Promise<string[]>;
+}
+
+async function processScopeState(pid: number, scopeToken: string): Promise<ProcessCheckState> {
+	const expected = `${WORK_LANE_SCOPE_ENV}=${scopeToken}`;
+	if (process.platform === "linux") {
+		try {
+			const raw = await readFile(`/proc/${pid}/environ`, "utf8");
+			return raw.split("\0").includes(expected) ? "match" : "clear";
+		} catch (error) {
+			if (isMissingProcessError(error)) return "gone";
+			if ((error as NodeJS.ErrnoException).code === "EACCES") return "inaccessible";
+			return "unreadable";
+		}
+	}
+	try {
+		const proc = Bun.spawn(["ps", "-wwE", "-o", "command=", "-p", String(pid)], {
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		if (exitCode !== 0) {
+			if (exitCode === 1 && stdout.trim().length === 0 && stderr.trim().length === 0) return "gone";
+			return "unreadable";
+		}
+		return stdout.includes(expected) ? "match" : "clear";
+	} catch {
+		return "unreadable";
+	}
+}
+
+/** Parses `lsof -Fn` output and reports whether a protected path is still referenced. */
+export function lsofReferencesProtectedPath(output: string, pathPrefixes: readonly string[]): boolean {
+	for (const line of output.split(/\r?\n/)) {
+		if (!line.startsWith("n")) continue;
+		if (pathMatchesPrefixes(line.slice(1), pathPrefixes)) return true;
+	}
+	return false;
+}
+
+async function darwinProcessPathState(pid: number, pathPrefixes: readonly string[]): Promise<ProcessCheckState> {
+	const lsof = Bun.which("lsof") ?? "/usr/sbin/lsof";
+	try {
+		const proc = Bun.spawn([lsof, "-a", "-n", "-P", "-p", String(pid), "-d", "cwd,fd", "-Fn"], {
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const [stdout, _stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		if (exitCode !== 0) {
+			if ((await processCommand(pid)).outcome === "gone") return "gone";
+			return "unreadable";
+		}
+		return lsofReferencesProtectedPath(stdout, pathPrefixes) ? "match" : "clear";
+	} catch {
+		return "unreadable";
+	}
+}
+
+async function processPathState(pid: number, pathPrefixes: readonly string[]): Promise<ProcessCheckState> {
+	if (pathPrefixes.length === 0) return "clear";
+	if (process.platform === "darwin") return darwinProcessPathState(pid, pathPrefixes);
+	if (process.platform !== "linux") return "clear";
+	return await linuxProcessPathState(pid, pathPrefixes);
+}
+
+export async function linuxProcessPathState(
+	pid: number,
+	pathPrefixes: readonly string[],
+	probe: ProcessPathProbe = { readlink, readdir },
+): Promise<ProcessCheckState> {
+	try {
+		const cwd = await probe.readlink(`/proc/${pid}/cwd`);
+		if (pathMatchesPrefixes(cwd, pathPrefixes)) return "match";
+	} catch (error) {
+		if (isMissingProcessError(error)) return "gone";
+		if ((error as NodeJS.ErrnoException).code === "EACCES") return "inaccessible";
+		return "unreadable";
+	}
+	let descriptors: string[];
+	try {
+		descriptors = await probe.readdir(`/proc/${pid}/fd`);
+	} catch (error) {
+		if (isMissingProcessError(error)) return "gone";
+		if ((error as NodeJS.ErrnoException).code === "EACCES") return "inaccessible";
+		return "unreadable";
+	}
+	for (const descriptor of descriptors) {
+		try {
+			const target = await probe.readlink(`/proc/${pid}/fd/${descriptor}`);
+			if (pathMatchesPrefixes(target, pathPrefixes)) return "match";
+		} catch (error) {
+			if (isMissingProcessError(error)) continue;
+			if ((error as NodeJS.ErrnoException).code === "EACCES") return "inaccessible";
+			return "unreadable";
+		}
+	}
+	return "clear";
+}
+
+function isMissingProcessError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code === "ENOENT" || code === "ESRCH" || code === "ENOTDIR";
+}
+
+function protectedPathPrefixes(paths: readonly string[]): string[] {
+	const prefixes = new Set<string>();
+	for (const path of paths) {
+		const resolved = resolve(path);
+		prefixes.add(resolved);
+		try {
+			prefixes.add(realpathSync(resolved));
+		} catch {
+			/* Missing path: its resolved form is still compared. */
+		}
+	}
+	return [...prefixes];
+}
+
+function pathMatchesPrefixes(target: string, prefixes: readonly string[]): boolean {
+	const normalized = target.endsWith(" (deleted)") ? target.slice(0, -" (deleted)".length) : target;
+	for (const prefix of prefixes) {
+		if (normalized === prefix || normalized.startsWith(prefix.endsWith(sep) ? prefix : `${prefix}${sep}`)) return true;
+	}
+	return false;
+}
+
 export async function processCommand(pid: number): Promise<ProcessCommandInspection> {
 	try {
 		const proc = Bun.spawn(["ps", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command=", "-p", String(pid)], {

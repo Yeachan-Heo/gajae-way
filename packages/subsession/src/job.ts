@@ -53,15 +53,24 @@ export class LaneJobError extends Error {
 }
 
 /**
- * Wire/storage version of the persisted LaneJobRecord. Version 2 added the
- * optional repository identity; version 3 added the managed repository path.
- * Version 4 added private hold receipts; version 5 added retained report
- * receipts and dispositions so v4 writers cannot silently drop them; version 6
- * adds the explicit unproven execution-end marker on dispositions so v5
- * writers cannot silently drop it.
+ * Wire/storage version of the persisted LaneJobRecord.
+ *
+ * Version 2 added the optional repository identity; version 3 added the
+ * managed repository path. Versions 4, 5, and 6 are dev's meanings: v4 added
+ * private hold receipts (#934), v5 added retained report receipts and
+ * dispositions (#945) so v4 writers cannot silently drop them, and v6 added
+ * the explicit unproven execution-end marker on dispositions so v5 writers
+ * cannot silently drop it.
+ *
+ * Version 7 is #834's combined schema: it keeps dev v4/v5/v6 fields and adds
+ * terminal-worktree reclamation and integration provenance (`integrationRef` /
+ * `integrationUrl`). Records carrying those #834 fields are written as v7 so
+ * dev v6 readers refuse them instead of normalizing and silently dropping the
+ * landing-proof state. Dev v4/v5/v6 records remain readable and upgrade to v7
+ * on parse; earlier records remain readable without newer fields.
  */
-export const LANE_JOB_SCHEMA_VERSION = 6 as const;
-const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, 5, LANE_JOB_SCHEMA_VERSION];
+export const LANE_JOB_SCHEMA_VERSION = 7 as const;
+const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, 5, 6, LANE_JOB_SCHEMA_VERSION];
 
 /** Issue #9's exact evidence vocabulary. No synonyms. */
 export type WorkEvidenceClass = "work_committed_report_lost" | "work_in_progress_uncommitted" | "no_work_produced";
@@ -255,6 +264,27 @@ export type LaneJobRecord = {
 	 * checkpoints only ever record moves BEYOND this SHA.
 	 */
 	readonly baselineSha?: string;
+	/** Set only after the lane worktree has been removed; prevents resume from recreating it. */
+	readonly reclaimedAt?: string;
+	/** Durable intent persisted immediately before worktree removal so a crash can finalize reclamation. */
+	readonly reclaimIntentAt?: string;
+	/** Exact terminal record state bound to {@link reclaimIntentAt}. */
+	readonly reclaimIntentState?: LaneJobState;
+	/** Exact record revision timestamp bound to {@link reclaimIntentAt}. */
+	readonly reclaimIntentUpdatedAt?: string;
+	/** Exact durable lane branch tip proven and authorized for removal with {@link reclaimIntentAt}. */
+	readonly reclaimHeadSha?: string;
+	/**
+	 * Set immediately before recursive deletion of the quarantined worktree. Once
+	 * set, crash recovery may finish an interrupted deletion by accepting only
+	 * missing committed entries that match the exact expected tree; surviving
+	 * entries must still match that tree and unexpected files still refuse.
+	 */
+	readonly reclaimDeletingAt?: string;
+	/** The integration branch this lane's work lands on (recorded by work.start). */
+	readonly integrationRef?: string;
+	/** Trusted original fetch URL for the integration repository, without credentials. */
+	readonly integrationUrl?: string;
 	/** Queue operation that created this checkout before the first session bind. */
 	readonly creationOpRef?: string;
 	/**
@@ -262,6 +292,8 @@ export type LaneJobRecord = {
 	 * and kept through a re-steered attempt so its retries carry over.
 	 */
 	readonly awaitingChecks?: AwaitingChecks;
+	/** Exact HEAD whose green PR checks settled the job into `done`; reclamation requires proof before removing a different HEAD. */
+	readonly doneHeadSha?: string;
 	/** Present only between a failed completion check and the settlement that ends its cycle. */
 	readonly completionCheck?: CompletionCheckState;
 };
@@ -273,6 +305,10 @@ export type CreateLaneJobInput = {
 	readonly sessionId?: string;
 	/** The worktree HEAD at creation; the baseline progress is measured against. */
 	readonly baselineSha?: string;
+	/** The integration branch the worktree was created from; omitted for SHA/tag bases. */
+	readonly integrationRef?: string;
+	/** Trusted original fetch URL for the integration repository, without credentials. */
+	readonly integrationUrl?: string;
 	readonly creationOpRef?: string;
 	/** Repository identity (absolute local path or Git URL) used for worktree creation and push target (issue #480). */
 	readonly repository?: string;
@@ -297,6 +333,8 @@ export function createLaneJobRecord(input: CreateLaneJobInput): LaneJobRecord {
 	if (input.baselineSha !== undefined && !/^[0-9a-f]{40}$/.test(input.baselineSha)) {
 		throw new LaneJobError(`baselineSha is not a full commit sha`);
 	}
+	if (input.integrationRef !== undefined) assertIntegrationRef(input.integrationRef);
+	if (input.integrationUrl !== undefined) asString(input.integrationUrl);
 	if (input.repository !== undefined && typeof input.repository !== "string") {
 		throw new LaneJobError(`repository must be a string`);
 	}
@@ -323,6 +361,8 @@ export function createLaneJobRecord(input: CreateLaneJobInput): LaneJobRecord {
 		checkpoints: Object.freeze([]),
 		stalledContinuations: 0,
 		...(input.baselineSha !== undefined ? { baselineSha: input.baselineSha } : {}),
+		...(input.integrationRef !== undefined ? { integrationRef: input.integrationRef } : {}),
+		...(input.integrationUrl !== undefined ? { integrationUrl: input.integrationUrl } : {}),
 		...(input.creationOpRef !== undefined ? { creationOpRef: input.creationOpRef } : {}),
 		escalations: Object.freeze([]),
 	});
@@ -343,6 +383,31 @@ function assertSessionIdShape(sessionId: string): string {
 }
 
 const SLASH_SAFE_BRANCH = /^[A-Za-z0-9._/-]+$/;
+/**
+ * A git ref we will pass to `git fetch` verbatim. It accepts valid Git branch
+ * names (including `+` and other ordinary ref characters), while rejecting
+ * option-like, traversal, wildcard, and control shapes: the ref must never
+ * become a git flag, a glob, or escape its namespace.
+ */
+export function isValidIntegrationRef(value: string): boolean {
+	if (typeof value !== "string" || value.length === 0 || value.length > 200) return false;
+	if (value === "@" || value.startsWith("-") || value.startsWith("/") || value.endsWith("/")) return false;
+	for (let index = 0; index < value.length; index++) {
+		const code = value.charCodeAt(index);
+		if (code <= 0x20 || code === 0x7f) return false;
+	}
+	if (/[~^:?*[\\]/.test(value)) return false;
+	if (value.includes("..") || value.includes("@{") || value.includes("//")) return false;
+	for (const part of value.split("/")) {
+		if (part.length === 0 || part.startsWith(".") || part.endsWith(".") || part.endsWith(".lock")) return false;
+	}
+	return true;
+}
+
+function assertIntegrationRef(value: string): string {
+	if (!isValidIntegrationRef(value)) throw new LaneJobError(`integrationRef is not a valid ref name`);
+	return value;
+}
 
 /**
  * Parses persisted JSON fail-closed.
@@ -431,9 +496,53 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 	const stalledContinuations = parseCounter(record.stalledContinuations, "stalledContinuations");
 	const escalations = parseEscalations(record.escalations);
 	const awaitingChecks = record.awaitingChecks === undefined ? undefined : parseAwaitingChecks(record.awaitingChecks);
+	const doneHeadSha =
+		record.doneHeadSha === undefined ? undefined : assertFullSha(asString(record.doneHeadSha), "doneHeadSha");
+	if (doneHeadSha !== undefined && record.state !== "done") throw new LaneJobError("doneHeadSha requires a done job");
+	const reclaimedAt =
+		record.reclaimedAt === undefined ? undefined : assertRequiredTimestamp(record.reclaimedAt, "reclaimedAt");
+	const reclaimIntentAt =
+		record.reclaimIntentAt === undefined
+			? undefined
+			: assertRequiredTimestamp(record.reclaimIntentAt, "reclaimIntentAt");
+	const reclaimIntentState =
+		record.reclaimIntentState === undefined
+			? undefined
+			: LANE_JOB_STATES.has(record.reclaimIntentState as LaneJobState)
+				? (record.reclaimIntentState as LaneJobState)
+				: (() => {
+						throw new LaneJobError(`unknown reclaimIntentState ${JSON.stringify(record.reclaimIntentState)}`);
+					})();
+	const reclaimIntentUpdatedAt =
+		record.reclaimIntentUpdatedAt === undefined
+			? undefined
+			: assertRequiredTimestamp(record.reclaimIntentUpdatedAt, "reclaimIntentUpdatedAt");
+	const reclaimHeadSha =
+		record.reclaimHeadSha === undefined ? undefined : assertFullSha(asString(record.reclaimHeadSha), "reclaimHeadSha");
+	const reclaimDeletingAt =
+		record.reclaimDeletingAt === undefined
+			? undefined
+			: assertRequiredTimestamp(record.reclaimDeletingAt, "reclaimDeletingAt");
+	if (
+		reclaimDeletingAt !== undefined &&
+		(reclaimIntentAt === undefined ||
+			reclaimIntentState === undefined ||
+			reclaimIntentUpdatedAt === undefined ||
+			reclaimHeadSha === undefined)
+	)
+		throw new LaneJobError("reclaimDeletingAt requires a complete reclaim intent");
+	const integrationRef =
+		record.integrationRef === undefined ? undefined : assertIntegrationRef(asString(record.integrationRef));
+	const integrationUrl = record.integrationUrl === undefined ? undefined : asString(record.integrationUrl);
 	if (record.state === "awaiting_checks" && awaitingChecks === undefined) {
 		throw new LaneJobError("awaiting_checks job is missing its awaitingChecks block");
 	}
+	if (
+		reclaimedAt !== undefined &&
+		((record.state !== "done" && record.state !== "attempt_ended") ||
+			attempts.some((attempt) => attempt.endedAt === undefined))
+	)
+		throw new LaneJobError("reclaimed lane must be a settled done or attempt_ended job");
 	const completionCheck =
 		record.completionCheck === undefined ? undefined : parseCompletionCheck(record.completionCheck);
 
@@ -460,11 +569,20 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		...(record.baselineSha === undefined
 			? {}
 			: { baselineSha: assertFullSha(asString(record.baselineSha), "baselineSha") }),
+		...(reclaimedAt === undefined ? {} : { reclaimedAt }),
+		...(reclaimIntentAt === undefined ? {} : { reclaimIntentAt }),
+		...(reclaimIntentState === undefined ? {} : { reclaimIntentState }),
+		...(reclaimIntentUpdatedAt === undefined ? {} : { reclaimIntentUpdatedAt }),
+		...(reclaimHeadSha === undefined ? {} : { reclaimHeadSha }),
+		...(reclaimDeletingAt === undefined ? {} : { reclaimDeletingAt }),
 		escalations,
+		...(integrationRef === undefined ? {} : { integrationRef }),
+		...(integrationUrl === undefined ? {} : { integrationUrl }),
 		...(record.holdEvents === undefined ? {} : { holdEvents: parseHoldEvents(record.holdEvents) }),
 		...(record.retainedReports === undefined ? {} : { retainedReports: parseRetainedReports(record.retainedReports) }),
 		...(record.holdReportIds === undefined ? {} : { holdReportIds: parseHoldReportIds(record.holdReportIds) }),
 		...(awaitingChecks === undefined ? {} : { awaitingChecks }),
+		...(doneHeadSha === undefined ? {} : { doneHeadSha }),
 		...(completionCheck === undefined ? {} : { completionCheck }),
 	});
 }
@@ -950,8 +1068,23 @@ export function appendAttempt(record: LaneJobRecord, attempt: JobAttempt): LaneJ
 			`attempt ${open.opRef} is still open on ${record.jobId}; close it before appending ${attempt.opRef}`,
 		);
 	}
+	// The deletion marker is bound to its intent, so it cannot be reset piecemeal:
+	// clearing the intent alone would persist a record that no longer parses. A
+	// lane caught mid-deletion must be reclaimed or explicitly repaired as a whole.
+	if (record.reclaimDeletingAt !== undefined) {
+		throw new LaneJobError(
+			`lane ${record.jobId} entered worktree deletion at ${record.reclaimDeletingAt}; reclamation must settle before an attempt can open`,
+		);
+	}
+	const {
+		reclaimIntentAt: _reclaimIntentAt,
+		reclaimIntentState: _reclaimIntentState,
+		reclaimIntentUpdatedAt: _reclaimIntentUpdatedAt,
+		reclaimHeadSha: _reclaimHeadSha,
+		...rest
+	} = record;
 	return Object.freeze({
-		...record,
+		...rest,
 		sessions: record.sessions.includes(attempt.sessionId)
 			? record.sessions
 			: Object.freeze([...record.sessions, attempt.sessionId]),
@@ -1154,8 +1287,15 @@ export function settleAwaitingChecks(record: LaneJobRecord, at: string, outcome:
 	if (record.state !== "awaiting_checks") {
 		throw new LaneJobError(`${record.jobId} is not awaiting checks`);
 	}
+	const doneHeadSha = record.awaitingChecks?.headSha;
 	const rest = clearAwaitingChecks(record);
-	if (outcome.kind === "passed") return Object.freeze({ ...rest, state: "done", updatedAt: at });
+	if (outcome.kind === "passed")
+		return Object.freeze({
+			...rest,
+			state: "done",
+			...(doneHeadSha === undefined ? {} : { doneHeadSha }),
+			updatedAt: at,
+		});
 	return Object.freeze({
 		...rest,
 		state: outcome.kind === "failed" ? "awaiting_operator" : "attempt_ended",

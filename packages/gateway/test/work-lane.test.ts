@@ -25,6 +25,7 @@ import {
 	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
+import { DeliveryService } from "../src/delivery/delivery";
 import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import type {
@@ -67,17 +68,24 @@ import {
 	assertOutsideServiceDirectory,
 	type CheckStatusClient,
 	type CheckStatusSnapshot,
+	DIRECTIVE_RECOVERY_LOG_INTERVAL_MS,
 	fitRelayPreamble,
 	getServiceDirectory,
 	laneLastCommits,
 	laneSystemNotice,
 	reportText,
-	utf8Prefix,
+	resolveServiceDirectory,
 	WorkLaneManager,
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
 import { BrokerAuthorityError, Store } from "../src/store";
-import { WorkAttemptStateError, workAttemptDeliveryId, workAttemptReportId } from "../src/store/groups/work";
+import {
+	laneJobDatabaseId,
+	WorkAttemptStateError,
+	workAttemptDeliveryId,
+	workAttemptReportId,
+} from "../src/store/groups/work";
+import { reclassifyLegacyWorkReportText, utf8Prefix, visibleWorkOutput } from "../src/work-output";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 import {
 	createOwnedSessionFixture,
@@ -4356,12 +4364,13 @@ test("quarantine lift refuses terminal_uncertain recovery history until executio
 		await send(input);
 		throw new Error("lost send receipt after broker acceptance");
 	};
-	f.port.status = async () => {
-		throw new Error("offline");
-	};
-	f.port.liveness = async () => {
-		throw new Error("offline");
-	};
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "unknown" },
+		summaryCompleted: false,
+	});
+	// A broker verdict without process-exit proof ends the attempt as uncertain.
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
 	await expect(f.manager.start({ name: "interrupted", text: "work", cwd: f.directory })).rejects.toMatchObject({
 		code: "verb_failed",
 		detail: { reasonCode: "send_acceptance_uncertain" },
@@ -4371,7 +4380,13 @@ test("quarantine lift refuses terminal_uncertain recovery history until executio
 	const attempt = f.job("interrupted").attempts[0]!;
 	const runtime = f.db.work.workAttemptGet(attempt.opRef)!;
 	expect(runtime.sendPhase).not.toBe("accepted");
-	expect(runtime.terminal?.reasonCode).toBe("recovery_indeterminate");
+	expect(runtime.terminal?.reasonCode).toBe("session_disowned");
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
 	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("interrupted"), ""));
 	const jobId = laneJobIdentity("interrupted").jobId;
 	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
@@ -4461,6 +4476,272 @@ test("quarantine lift checks pending dispatch under the attempt's prior broker a
 		}),
 	).rejects.toThrow("dispatch pending");
 	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+});
+
+test("cutover-quarantined terminal_uncertain lane lifts and disposes with local-operator acceptUnprovenExit (#1022)", async () => {
+	const f = await disposableFixture(true, { name: "clawhip-pr374-fixforward" });
+	const { name, opRef } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	const attempt = f.job(name).attempts[0]!;
+	const priorAuthority = f.db.bindings.brokerAuthority();
+	if (!priorAuthority) throw new Error("fixture authority missing");
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: priorAuthority,
+			targetAuthority: { canonicalAgentDir: join(f.directory, "agent-next"), identity: "gjc-next" },
+			evidence: "operator authorized archive",
+			disposition: "quarantine",
+		}),
+	);
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	expect(f.db.bindings.isRetiredSession(attempt.sessionId)).toBe(true);
+	// A real SessionPort under the new authority rejects probes of the prior authority's
+	// retired session with BrokerAuthorityError("unowned_session").
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	f.port.liveness = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	f.port.hostExited = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+
+	const liftParams = {
+		name,
+		reason: "historical cutover lane settled",
+		evidence: "https://example.test/review/clawhip-pr374-fixforward",
+		key: "lift-clawhip-pr374",
+	};
+	await expect(liftAsOperator(f, { ...liftParams, acceptUnprovenExit: "true" })).rejects.toThrow(
+		"acceptUnprovenExit must be boolean",
+	);
+	await expect(liftAsOperator(f, liftParams)).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "quarantine_lift_execution_unproven" },
+	});
+	await expect(liftAsOperator(f, liftParams)).rejects.toThrow("acceptUnprovenExit");
+	const dryLift = await liftAsOperator(f, { ...liftParams, dryRun: true, acceptUnprovenExit: true });
+	expect(dryLift).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: true,
+		lift: { actor: "local-operator", executionEndUnproven: true },
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+
+	const lifted = await liftAsOperator(f, { ...liftParams, acceptUnprovenExit: true });
+	expect(lifted).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: false,
+		lift: { actor: "local-operator", executionEndUnproven: true },
+	});
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+	// Idempotent replay preserves executionEndUnproven even without repeating the flag.
+	await expect(liftAsOperator(f, liftParams)).resolves.toEqual(lifted);
+	await expect(liftAsOperator(f, { ...liftParams, reason: "different" })).rejects.toThrow(
+		"conflicting quarantine lift",
+	);
+
+	// After lifting, work.dispose also handles the cutover-retired session cleanly.
+	await expect(f.manager.dispose(f.params, LOCAL_OPERATOR_CONNECTION)).rejects.toThrow("acceptUnprovenExit");
+	const disposed = await f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION);
+	expect(disposed).toMatchObject({
+		jobId,
+		eligible: true,
+		dryRun: false,
+		disposition: { actor: "local-operator", opRef, executionEndUnproven: true },
+	});
+	expect(f.job(name).state).toBe("disposed");
+});
+
+test("quarantine lift acceptUnprovenExit handles disowned sessions and still refuses live, unprovenDead, unanswerable, and authority errors (#1022)", async () => {
+	const f = await disposableFixture(false, { name: "lift-disowned" });
+	const { name } = f.params;
+	const jobId = laneJobIdentity(name).jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, jobId));
+	const params = {
+		name,
+		reason: "evicted session reviewed",
+		evidence: "https://example.test/review/lift-disowned",
+		key: "lift-disowned-1",
+	};
+
+	const refusedLiveness: Array<{
+		label: string;
+		live: { live: boolean | undefined; disowned: boolean; unprovenDead?: true };
+	}> = [
+		{ label: "live", live: { live: true, disowned: false } },
+		{ label: "live-disowned", live: { live: true, disowned: true } },
+		{ label: "unprovenDead", live: { live: undefined, disowned: false, unprovenDead: true } },
+		{ label: "unprovenDead-disowned", live: { live: undefined, disowned: true, unprovenDead: true } },
+		{ label: "unanswerable", live: { live: undefined, disowned: false } },
+	];
+	for (const entry of refusedLiveness) {
+		f.port.status = async () => {
+			throw new Error("offline");
+		};
+		f.port.liveness = async () => entry.live;
+		await expect(
+			liftAsOperator(f, { ...params, acceptUnprovenExit: true }),
+			`expected refusal for ${entry.label}`,
+		).rejects.toThrow("execution end unproven");
+		expect(f.db.bindings.isQuarantined("work", jobId)).toBe(true);
+	}
+
+	// Correlated accepted/in_flight operation refuses even when liveness is disowned.
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	for (const status of ["accepted", "in_flight"] as const) {
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status, clientRef: input.opRef },
+			summaryCompleted: false,
+		});
+		await expect(liftAsOperator(f, { ...params, acceptUnprovenExit: true })).rejects.toThrow("execution end unproven");
+	}
+
+	// Non-retired unowned_session and authority_mismatch still rethrow BrokerAuthorityError.
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	await expect(liftAsOperator(f, { ...params, acceptUnprovenExit: true })).rejects.toBeInstanceOf(BrokerAuthorityError);
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("authority_mismatch");
+	};
+	await expect(liftAsOperator(f, { ...params, acceptUnprovenExit: true })).rejects.toBeInstanceOf(BrokerAuthorityError);
+
+	// Broker-evicted disowned session succeeds with acceptUnprovenExit and records executionEndUnproven.
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	await expect(liftAsOperator(f, params)).rejects.toThrow("acceptUnprovenExit");
+	const lifted = await liftAsOperator(f, { ...params, acceptUnprovenExit: true });
+	expect(lifted.lift).toMatchObject({ actor: "local-operator", executionEndUnproven: true });
+	expect(f.db.bindings.isQuarantined("work", jobId)).toBe(false);
+
+	// Real proof never sets executionEndUnproven even when acceptUnprovenExit is passed.
+	const provenFixture = await disposableFixture(false, { name: "lift-proven" });
+	const provenJobId = laneJobIdentity("lift-proven").jobId;
+	provenFixture.db.transaction((tx) => provenFixture.db.bindings.quarantineInvalidWork(tx, provenJobId));
+	provenFixture.port.liveness = async () => ({ live: false, disowned: false });
+	const provenLift = await liftAsOperator(provenFixture, {
+		name: "lift-proven",
+		reason: "proven dead",
+		evidence: "https://example.test/review/lift-proven",
+		key: "lift-proven-1",
+		acceptUnprovenExit: true,
+	});
+	expect("executionEndUnproven" in provenLift.lift).toBe(false);
+});
+
+test("dispose uses persisted broker terminal receipt across cutover and still rethrows authority errors for non-retired sessions (#1022)", async () => {
+	const f = await disposableFixture(true, { name: "cutover-receipt" });
+	const { name, opRef } = f.params;
+	const attempt = f.job(name).attempts[0]!;
+	const priorAuthority = f.db.bindings.brokerAuthority();
+	if (!priorAuthority) throw new Error("fixture authority missing");
+	// Non-retired unowned_session still rethrows BrokerAuthorityError.
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	await expect(
+		f.manager.dispose({ ...f.params, acceptUnprovenExit: true }, LOCAL_OPERATOR_CONNECTION),
+	).rejects.toBeInstanceOf(BrokerAuthorityError);
+
+	// Persist a correlated broker terminal receipt, then cut over and lift quarantine.
+	const identity = laneJobIdentity(name);
+	const settledJob = f.job(name);
+	const openRecord = appendAttempt(
+		createLaneJobRecord({
+			jobId: identity.jobId,
+			branch: managedLaneBranchName(name),
+			worktreePath: f.directory,
+		}),
+		{ opRef, sessionId: attempt.sessionId, startedAt: attempt.startedAt },
+	);
+	const runtime = {
+		opRef,
+		jobId: identity.jobId,
+		laneKey: identity.laneKey,
+		sessionKey: workSessionKey(name),
+		sessionId: attempt.sessionId,
+		epoch: 0,
+		cwd: f.directory,
+		startedAt: attempt.startedAt,
+		mode: "historical" as const,
+		sendPhase: "uncertain" as const,
+		sendEvidence: null,
+		terminal: null,
+		output: {
+			disposition: "pending" as const,
+			reads: 0,
+			nextReadAt: null,
+			excerpt: null,
+			proof: null,
+			knownSilence: null,
+		},
+		parent: null,
+		authorizationOwner: null,
+		reportId: workAttemptReportId(f.db.instanceId, identity.jobId, opRef),
+		wakeReportId: null,
+		noticeHash: null,
+		deliveryId: workAttemptDeliveryId(f.db.instanceId, identity.jobId, opRef),
+		decision: "undecided" as const,
+		settledAt: null,
+		version: 0,
+	};
+	f.db.transaction((tx) => {
+		f.db.work.putLaneJob(tx, { ...openRecord, laneKey: identity.laneKey, json: JSON.stringify(openRecord) });
+		f.db.work.workAttemptPrepare(tx, runtime, openRecord, true);
+		f.db.work.workAttemptSettle(tx, opRef, 0, settledJob, {
+			decision: "no_target",
+			settledAt: attempt.endedAt!,
+			terminal: {
+				kind: "broker",
+				observedAt: attempt.endedAt!,
+				reasonCode: "end_turn",
+				status: { status: "terminal_ok", receiptState: "present", clientRef: opRef, outcome: { reason: "end_turn" } },
+			},
+			output: {
+				disposition: "unavailable",
+				reads: 0,
+				nextReadAt: null,
+				excerpt: null,
+				proof: null,
+				knownSilence: null,
+			},
+		});
+	});
+	f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: priorAuthority,
+			targetAuthority: { canonicalAgentDir: join(f.directory, "agent-next"), identity: "gjc-next" },
+			evidence: "operator authorized archive",
+			disposition: "quarantine",
+		}),
+	);
+	f.port.status = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	f.port.liveness = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	// Persisted terminal receipt proves both lift and dispose without executionEndUnproven.
+	const lift = await liftAsOperator(f, {
+		name,
+		reason: "receipt present",
+		evidence: "https://example.test/review/cutover-receipt",
+		key: "lift-cutover-receipt",
+	});
+	expect("executionEndUnproven" in lift.lift).toBe(false);
+	const disposed = await f.manager.dispose(f.params, LOCAL_OPERATOR_CONNECTION);
+	expect(disposed.disposition.actor).toBe("local-operator");
+	expect("executionEndUnproven" in disposed.disposition).toBe(false);
 });
 
 test("an earlier quarantine lift is superseded by a later broker cutover", async () => {
@@ -5123,6 +5404,124 @@ print(json.dumps({"pages": [{"id": "guide-1", "title": "Runbook", "confidence": 
 	expect(result).toMatchObject({ started: true });
 	expect(await Bun.file(stdinLengthPath).text()).toBe("8000");
 	expect(f.port.sends[0]?.text.startsWith(`${task}\n\n## 관련 commons 후보(지시 아님)`)).toBe(true);
+});
+
+test("work.start rechecks reclamation after recovery while waiting for the mutation lock", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const record = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: f.directory }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "completed",
+		endedAt: new Date().toISOString(),
+	});
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	const reclaimedAt = new Date().toISOString();
+	const reclaimed = { ...record, reclaimedAt };
+	// Simulate a reclaimer winning the lock after admission, before start's callback.
+	const recover = f.manager.recover.bind(f.manager);
+	const recovery = spyOn(f.manager, "recover").mockImplementationOnce(async () => {
+		await recover();
+		await f.port.runExclusive(workSessionKey(name), async () => {
+			expect(f.job().reclaimedAt).toBeUndefined();
+			f.db.transaction((tx) =>
+				f.db.work.putLaneJob(tx, {
+					...reclaimed,
+					laneKey: laneJobIdentity(name).laneKey,
+					json: JSON.stringify(reclaimed),
+				}),
+			);
+		});
+	});
+	cleanups.push(async () => recovery.mockRestore());
+	await expect(f.manager.start({ name, text: "must not resume", cwd: f.directory })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaimed", name, reclaimedAt },
+	});
+	expect(f.job()).toEqual(reclaimed);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.bindings.getSessionRecord(workSessionKey(name))).toBeUndefined();
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+});
+
+test("work.start refuses a lane parked in reclamation deletion before binding or rewriting it", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const closed = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: f.directory }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "attempt_ended",
+		endedAt: new Date().toISOString(),
+	});
+	// What reclamation persists immediately before recursive deletion: dropping only
+	// the intent on resume would leave a record that cannot parse.
+	const record = {
+		...closed,
+		reclaimIntentAt: new Date().toISOString(),
+		reclaimIntentState: closed.state,
+		reclaimIntentUpdatedAt: closed.updatedAt,
+		reclaimHeadSha: "a".repeat(40),
+		reclaimDeletingAt: new Date().toISOString(),
+	};
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	await expect(f.manager.start({ name, text: "must not resume", cwd: f.directory })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaim_incomplete", name, reclaimDeletingAt: record.reclaimDeletingAt },
+	});
+	expect(f.job()).toEqual(record);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.bindings.getSessionRecord(workSessionKey(name))).toBeUndefined();
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+});
+
+test("work.start refuses a lane with a live reclaim intent and quarantined worktree before binding", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const missingWorktree = `${f.directory}-quarantined`;
+	const closed = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: missingWorktree }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "attempt_ended",
+		endedAt: new Date().toISOString(),
+	});
+	const record = {
+		...closed,
+		reclaimIntentAt: new Date().toISOString(),
+		reclaimIntentState: closed.state,
+		reclaimIntentUpdatedAt: closed.updatedAt,
+		reclaimHeadSha: "a".repeat(40),
+	};
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	await expect(
+		f.manager.start({ name, text: "must not resume a quarantined worktree", cwd: missingWorktree }),
+	).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaim_incomplete", name, reclaimIntentAt: record.reclaimIntentAt },
+	});
+	expect(f.job()).toEqual(record);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
 });
 
 test("observer polling reads in sweep scope; a work.status read stays ordinary work", async () => {
@@ -7054,6 +7453,843 @@ for (const [label, text] of [
 	});
 }
 
+test("a fenced [BREAK]/[SILENT] example keeps visible prose after the fence in work output", () => {
+	const raw = ["Protocol example:", "```text", "[BREAK]", "[SILENT]", "```", "visible answer after the fence"].join(
+		"\n",
+	);
+	expect(visibleWorkOutput(raw)).toBe(raw);
+	const report = `[lane a] completed: ${raw}`;
+	const output = {
+		disposition: "available" as const,
+		excerpt: raw,
+		proof: { byteLength: Buffer.byteLength(raw, "utf8") },
+	};
+	expect(reclassifyLegacyWorkReportText(report, output)).toBe(report);
+});
+
+test("fresh mixed [BREAK] output classifies each part before persistence and fallback formatting", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT] internal note\n[BREAK]\nvisible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.disposition).toBe("available");
+	expect(runtime.output.knownSilence).toBeNull();
+	expect(runtime.output.excerpt).toBe("[SILENT] internal note\n[BREAK]\nvisible answer");
+	expect(runtime.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+	expect(f.notices[0]?.text).not.toContain("internal note");
+	const rows = f.db.outbox.rows();
+	expect(rows).toHaveLength(1);
+	expect((JSON.parse(rows[0]!.payload_json) as { text: string }).text).toBe("[lane a] completed: visible answer");
+});
+
+test("clipped mixed work output omits a silent [BREAK] tail from reports and revalidation", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });
+	const result = await started(f, "a", origin);
+	const hidden = "h".repeat(3000);
+	f.port.complete(result.opRef, `visible answer\n[BREAK]\n${hidden}[SILENT]`);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.disposition).toBe("available");
+	expect(runtime.output.excerpt).toBe("visible answer");
+	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
+	expect(f.notices[0]?.text).not.toContain(hidden.slice(0, 64));
+	const rows = f.db.outbox.rows();
+	expect(rows).toHaveLength(1);
+	expect((JSON.parse(rows[0]!.payload_json) as { text: string }).text).toBe("[lane a] completed: visible answer");
+	expect(reclassifyLegacyWorkReportText("[lane a] completed: visible answer", runtime.output)).toBe(
+		"[lane a] completed: visible answer",
+	);
+});
+
+test("restart recovery reclassifies a base-era mixed excerpt under a persona hold before fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[SILENT] internal note\n[BREAK]\nvisible answer";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "available", excerpt: raw, proof, knownSilence: null },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "sdk_unavailable" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe(raw);
+	expect(settled.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: visible answer");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+	expect(f.db.outbox.rows()).toHaveLength(1);
+});
+
+test("restart recovery treats a base-era available legacy silent excerpt as silent before persona fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[SILENT] routine report";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		// Base persisted leading-[SILENT] output as available without a silence proof.
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", excerpt: raw, proof, knownSilence: null },
+			}),
+			runtime.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "quarantined_turn" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("silent");
+	expect(settled.output.knownSilence).not.toBeNull();
+	expect(settled.decision).toBe("suppressed");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery withholds a clipped base-era available silent excerpt before persona fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[SILENT] routine report\n" + "x".repeat(3000);
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.excerpt).not.toBeNull();
+	expect(Buffer.byteLength(runtime.output.excerpt!, "utf8")).toBeLessThan(runtime.output.proof!.byteLength);
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", knownSilence: null },
+			}),
+			runtime.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "sdk_unavailable" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("unavailable");
+	expect(settled.output.excerpt).toBeNull();
+	expect(settled.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: output_unavailable");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+});
+
+test("restart recovery withholds a clipped available excerpt whose complete part ends on a closing silent marker", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "routine report [SILENT]\n[BREAK]\nvisible hidden";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const clippedExcerpt = "routine report [SILENT]\n[BREAK]\n";
+	expect(Buffer.byteLength(clippedExcerpt, "utf8")).toBeLessThan(runtime.output.proof!.byteLength);
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", excerpt: clippedExcerpt, knownSilence: null },
+			}),
+			runtime.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart({ personaHold: () => "sdk_unavailable" });
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("unavailable");
+	expect(settled.output.excerpt).toBeNull();
+	expect(settled.decision).toBe("fallback");
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.text).toBe("[lane a] completed: output_unavailable");
+	expect(f.notices[0]?.text).not.toContain("[SILENT]");
+});
+
+test("restart recovery reclassifies base-era stale whole-text silence of mixed [BREAK] output", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "visible answer\n[BREAK]\n[SILENT]";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "silent", excerpt: raw, proof, knownSilence: proof },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe(raw);
+	expect(settled.decision).toBe("reported");
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery reclassifies base-era stale whole-text silence of a complete single-part excerpt", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const raw = "[summary] [SILENT] [note]";
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, raw);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof;
+	expect(proof).not.toBeNull();
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "silent", excerpt: raw, proof, knownSilence: proof },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe(raw);
+	expect(settled.decision).toBe("reported");
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: [summary] [SILENT] [note]");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery promotes only complete visible parts of a clipped base-era silent work result", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const fullText = `visible answer\n[BREAK]\n${"private narration ".repeat(150)}\n[SILENT]`;
+	const clippedExcerpt = utf8Prefix(fullText);
+	expect(clippedExcerpt).toContain("private narration");
+	expect(clippedExcerpt).not.toContain("[SILENT]");
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, fullText);
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.proof !== null);
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const proof = runtime.output.proof!;
+	expect(proof.byteLength).toBe(Buffer.byteLength(fullText, "utf8"));
+	// Simulate base-era persistence: complete result classified silent with raw utf8Prefix excerpt.
+	expect(
+		f.db.transaction((tx) =>
+			f.db.work.workAttemptUpdate(tx, runtime.opRef, runtime.version, {
+				output: { ...runtime.output, disposition: "silent", excerpt: clippedExcerpt, proof, knownSilence: proof },
+			}),
+		),
+	).toBeDefined();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.output.disposition).toBe("available");
+	expect(settled.output.knownSilence).toBeNull();
+	expect(settled.output.excerpt).toBe("visible answer");
+	expect(settled.decision).toBe("reported");
+	const reportBody = f.db.inbox.pendingOldest(originKey(origin))?.body ?? "";
+	expect(reportBody).toBe("[lane a] completed: visible answer");
+	expect(reportBody).not.toContain("private narration");
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery suppresses a settled base-era lane report after formatting hides its leading marker", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.decision).toBe("reported");
+	const reportId = settled.reportId;
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
+	await f.manager.stop();
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...settled,
+				output: { ...settled.output, disposition: "available", excerpt: "[SILENT] private prose", knownSilence: null },
+			}),
+			result.opRef,
+		]);
+		sql.run("UPDATE inbound_messages SET body = ? WHERE message_id = ?", [
+			"[lane a] failed: terminal_uncertain: [SILENT] private prose",
+			reportId,
+		]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	expect(f.db.inbox.pendingOldest(originKey(origin))).toBeUndefined();
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("restart recovery rewrites a settled base-era mixed report from its raw output", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	const reportId = settled.reportId;
+	await f.manager.stop();
+	const raw = `visible answer\n[BREAK]\n[SILENT] private prose ${"x".repeat(1990)}`;
+	const head = "[lane a] completed: ";
+	const clipped = `${head}${utf8Prefix(raw, 2048 - Buffer.byteLength(head, "utf8"))}`;
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...settled,
+				output: { ...settled.output, disposition: "available", excerpt: raw, knownSilence: null },
+			}),
+			result.opRef,
+		]);
+		sql.run("UPDATE inbound_messages SET body = ? WHERE message_id = ?", [clipped, reportId]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	expect(f.db.inbox.pendingOldest(originKey(origin))?.body).toBe("[lane a] completed: visible answer");
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+});
+
+test("restart recovery suppresses a settled base-era pending lane report before steering or fallback", async () => {
+	const f = await fixture();
+	const result = await started(f);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const reportId = `lane-report-${"e".repeat(64)}`;
+	f.db.transaction((tx) => {
+		f.db.work.laneReportInsert(
+			tx,
+			{
+				reportId,
+				parentName: "parent",
+				childName: "a",
+				childOpRef: result.opRef,
+				body: "[lane a] completed: [SILENT] private prose",
+				root: null,
+			},
+			new Date().toISOString(),
+		);
+	});
+	await f.manager.stop();
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...runtime,
+				output: { ...runtime.output, disposition: "available", excerpt: "[SILENT] private prose", knownSilence: null },
+			}),
+			result.opRef,
+		]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	expect(f.db.work.laneReportGet(reportId)?.state).toBe("undeliverable");
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("replay suppresses a settled base-era fallback outbox after formatting hides its leading marker", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "sdk_unavailable" });
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "visible answer");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const settled = f.db.work.workAttemptGet(result.opRef)!;
+	expect(settled.decision).toBe("fallback");
+	const rows = f.db.outbox.rows();
+	expect(rows).toHaveLength(1);
+	const deliveryId = rows[0]!.delivery_id;
+	const payload = JSON.parse(rows[0]!.payload_json) as { text: string };
+	expect(payload.text).toBe("[lane a] completed: visible answer");
+	await f.manager.stop();
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...settled,
+				output: { ...settled.output, disposition: "available", excerpt: "[SILENT] private prose", knownSilence: null },
+			}),
+			result.opRef,
+		]);
+		payload.text = "[lane a] completed: [SILENT] private prose";
+		sql.run("UPDATE deliveries SET payload_json = ? WHERE delivery_id = ?", [JSON.stringify(payload), deliveryId]);
+	} finally {
+		sql.close();
+	}
+	await f.restart();
+	const delivery = new DeliveryService(f.db);
+	const sweep = delivery.sweep(Date.now(), false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(deliveryId)?.state).toBe("expired");
+});
+
+test("legacy report revalidation preserves facts suffix for mixed and reported-silence bodies", () => {
+	const proofFor = (text: string) => ({ byteLength: Buffer.byteLength(text, "utf8") });
+	const suffix = " head=1234567890ab pushed=true completion_check_waiting";
+	const mixed = "visible answer\n[BREAK]\n[SILENT] private prose";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${mixed}${suffix}`, {
+			disposition: "available",
+			excerpt: mixed,
+			proof: proofFor(mixed),
+		}),
+	).toBe(`[lane a] completed: visible answer${suffix}`);
+	const silent = "[SILENT] private prose";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${silent}${suffix}`, {
+			disposition: "unavailable",
+			excerpt: silent,
+			proof: proofFor(silent),
+			reportedSilence: true,
+		}),
+	).toBe(`[lane a] completed: lane ended with no text${suffix}`);
+	expect(
+		reclassifyLegacyWorkReportText(
+			`[lane a] completed: ${silent} head=1234567890ab pushed=true completion_check_error exit=unknown`,
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+		),
+	).toBe(
+		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_error exit=unknown",
+	);
+	expect(
+		reclassifyLegacyWorkReportText(
+			`[lane a] completed: ${silent} head=1234567890ab pushed=true completion_check_timeout_containment_incomplete`,
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+		),
+	).toBe(
+		"[lane a] completed: lane ended with no text head=1234567890ab pushed=true completion_check_timeout_containment_incomplete",
+	);
+	for (const token of [
+		"completion_check_timeout_containment_incomplete",
+		"completion_check_error exit=2_containment_incomplete",
+	]) {
+		expect(
+			reclassifyLegacyWorkReportText(`[lane a] completed: ${silent} head=1234567890ab pushed=true ${token}`, {
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: null,
+				reportedSilence: true,
+			}),
+		).toBe(`[lane a] completed: lane ended with no text ${token}`);
+	}
+	const clippedPrefix = `HEAD:${Array.from({ length: 1000 }, () => "가").join("")}`;
+	const status = " head=1234567890ab pushed=true completion_check_waiting";
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${clippedPrefix}${status}`, {
+			disposition: "unavailable",
+			excerpt: clippedPrefix,
+			proof: { byteLength: Buffer.byteLength(clippedPrefix + "[SILENT]", "utf8") },
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text completion_check_waiting");
+	const clippedHead = "[lane a] completed: ";
+	const clippedTail = " checks=red(private-hidden) head=1234567890ab completion_check_waiting";
+	const clippedBody = `${clippedHead}[SILENT] ${"x".repeat(
+		2048 -
+			Buffer.byteLength(clippedHead, "utf8") -
+			Buffer.byteLength("[SILENT] ", "utf8") -
+			Buffer.byteLength(clippedTail, "utf8"),
+	)}${clippedTail}`;
+	expect(Buffer.byteLength(clippedBody, "utf8")).toBe(2048);
+	expect(
+		reclassifyLegacyWorkReportText(clippedBody, {
+			disposition: "unavailable",
+			excerpt: "[SILENT] raw-clipped-prose",
+			proof: { byteLength: 4096 },
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text completion_check_waiting");
+	const closingHead = "[lane a] completed: ";
+	const closingPrefix = "Nothing to report. ";
+	const closingSuffix = " head=1234567890ab pushed=true";
+	const closingBody = `${closingHead}${closingPrefix}${"x".repeat(
+		2048 -
+			Buffer.byteLength(closingHead, "utf8") -
+			Buffer.byteLength(closingPrefix, "utf8") -
+			Buffer.byteLength("[SILENT]", "utf8") -
+			Buffer.byteLength(closingSuffix, "utf8"),
+	)}[SILENT]${closingSuffix}`;
+	expect(Buffer.byteLength(closingBody, "utf8")).toBe(2048);
+	expect(
+		reclassifyLegacyWorkReportText(closingBody, {
+			disposition: "unavailable",
+			excerpt: "Nothing to report. [SILENT]",
+			proof: { byteLength: 4096 },
+		}),
+	).toBeUndefined();
+	const closingCompletionBody = `${closingHead}${closingPrefix}${"x".repeat(
+		2048 -
+			Buffer.byteLength(closingHead, "utf8") -
+			Buffer.byteLength(closingPrefix, "utf8") -
+			Buffer.byteLength("[SILENT]", "utf8") -
+			Buffer.byteLength(" head=1234567890ab completion_check_waiting", "utf8"),
+	)}[SILENT] head=1234567890ab completion_check_waiting`;
+	expect(Buffer.byteLength(closingCompletionBody, "utf8")).toBe(2048);
+	expect(
+		reclassifyLegacyWorkReportText(closingCompletionBody, {
+			disposition: "unavailable",
+			excerpt: "Nothing to report. [SILENT]",
+			proof: { byteLength: 4096 },
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text completion_check_waiting");
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] completed: Nothing to report. [SILENT] head=1234567890ab pushed=true", {
+			disposition: "unavailable",
+			excerpt: "Nothing to report. [SILENT]",
+			proof: null,
+		}),
+	).toBeUndefined();
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] completed: lane ended with no text head=1234567890ab", {
+			disposition: "unavailable",
+			excerpt: silent,
+			proof: proofFor(silent),
+			reportedSilence: true,
+		}),
+	).toBe("[lane a] completed: lane ended with no text head=1234567890ab");
+	expect(
+		reclassifyLegacyWorkReportText(`[lane a] completed: ${silent} head=1234567890ab`, {
+			disposition: "available",
+			excerpt: `${silent} head=1234567890ab`,
+			proof: proofFor(`${silent} head=1234567890ab`),
+		}),
+	).toBeUndefined();
+	expect(
+		reclassifyLegacyWorkReportText(
+			"[lane a] failed: awaiting_checks failed head=1234567890ab",
+			{
+				disposition: "unavailable",
+				excerpt: silent,
+				proof: proofFor(silent),
+				reportedSilence: true,
+			},
+			false,
+		),
+	).toBe("[lane a] failed: awaiting_checks failed head=1234567890ab");
+});
+
+test("legacy report revalidation keeps worker prose that begins with a reason word", () => {
+	const body = "refusal: [SILENT] is not a refusal code";
+	const text = `[lane a] completed: ${body}`;
+	const output = {
+		disposition: "available" as const,
+		excerpt: body,
+		proof: { byteLength: Buffer.byteLength(body, "utf8") },
+	};
+	expect(reclassifyLegacyWorkReportText(text, output)).toBe(text);
+	expect(reclassifyLegacyWorkReportText(text, output, true, "end_turn")).toBe(text);
+	// A genuine report reason prefix stays metadata when the raw excerpt starts after it.
+	const silent = "[SILENT] private prose";
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] attempt_ended: refusal: [SILENT] private prose", {
+			disposition: "available",
+			excerpt: silent,
+			proof: { byteLength: Buffer.byteLength(silent, "utf8") },
+		}),
+	).toBeUndefined();
+	expect(
+		reclassifyLegacyWorkReportText("[lane a] completed: refusal: [SILENT] private prose", {
+			disposition: "available",
+			excerpt: silent,
+			proof: { byteLength: Buffer.byteLength(silent, "utf8") },
+		}),
+	).toBeUndefined();
+});
+
+test("legacy report proof-null revalidation fails closed only when a reason prefix hides filtered parts", () => {
+	for (const excerpt of [null, ""]) {
+		const output = { disposition: "pending" as const, excerpt, proof: null };
+		expect(
+			reclassifyLegacyWorkReportText("[lane a] attempt_ended: refusal: [SILENT] private prose", output),
+		).toBeUndefined();
+		const visible = "[lane a] attempt_ended: refusal: visible prose";
+		expect(reclassifyLegacyWorkReportText(visible, output)).toBe(visible);
+	}
+});
+
+test("utf8-shortened legacy reports stay deliverable with or without a facts suffix", () => {
+	const name = "a";
+	const reportOutput = (excerpt: string) => ({
+		disposition: "available" as const,
+		reads: 0,
+		nextReadAt: null,
+		excerpt,
+		proof: null,
+		knownSilence: null,
+	});
+	const headSha = "a".repeat(40);
+	const facts = {
+		headSha,
+		dirtyFiles: 0,
+		pushed: true,
+		remoteHeadSha: headSha,
+		checkStatus: { prNumber: 7, headSha, status: "green" as const, failingChecks: [] },
+	};
+	for (const suffixFacts of [undefined, facts]) {
+		const probe = reportText(name, "completed", "end_turn", "op-ref", reportOutput(""), suffixFacts);
+		const bodyBudget = 2048 - Buffer.byteLength(probe, "utf8");
+		for (const unused of [1, 2, 3]) {
+			const body = `${String.fromCharCode(120).repeat(bodyBudget - 8 - unused)}[SILENT]\u{1F600} and explanation`;
+			const text = reportText(name, "completed", "end_turn", "op-ref", reportOutput(body), suffixFacts);
+			expect(Buffer.byteLength(text, "utf8")).toBe(2048 - unused);
+			const result = reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt: utf8Prefix(body),
+				proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			});
+			expect(result).toBeDefined();
+			expect(result).toContain("[SILENT]");
+		}
+	}
+});
+
+test("silent-part projection preserves clipping so a visible tail is not reclassified silent", () => {
+	const head = "[lane a] completed: ";
+	for (const repeat of [2010, 2011]) {
+		const source = `[SILENT] private note\n[BREAK]\n${"x".repeat(repeat)}[SILENT] and explanation`;
+		const excerpt = utf8Prefix(source);
+		const proof = { byteLength: Buffer.byteLength(source, "utf8") };
+		const output = {
+			disposition: "available" as const,
+			reads: 0,
+			nextReadAt: null,
+			excerpt,
+			proof,
+			knownSilence: null,
+		} as unknown as Parameters<typeof reportText>[4];
+		const text = reportText("a", "completed", "end_turn", "op-ref", output);
+		expect(Buffer.byteLength(text, "utf8")).toBe(2038);
+		expect(text.startsWith(head)).toBe(true);
+		if (repeat === 2010) expect(text.endsWith("[SILENT]")).toBe(true);
+		expect(
+			reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt,
+				proof,
+			}),
+		).toBe(text);
+	}
+});
+
+test("complete near-limit legacy reports ending in a closing marker stay silent", () => {
+	const head = "[lane a] completed: ";
+	const headBytes = Buffer.byteLength(head, "utf8");
+	for (const total of [2045, 2046, 2047]) {
+		const body = `${"x".repeat(total - headBytes - 8)}[SILENT]`;
+		const text = `${head}${body}`;
+		expect(Buffer.byteLength(text, "utf8")).toBe(total);
+		expect(
+			reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt: body,
+				proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			}),
+		).toBeUndefined();
+	}
+});
+
+test("fact-shaped worker prose at the byte limit is not trusted as a report suffix", () => {
+	const head = "[lane a] completed: ";
+	const headBytes = Buffer.byteLength(head, "utf8");
+	const suffix = " head=1234567890ab pushed=true";
+	for (const total of [2045, 2046, 2047]) {
+		const body = `${"x".repeat(total - headBytes - 8 - Buffer.byteLength(suffix, "utf8"))}[SILENT]${suffix}`;
+		const text = `${head}${body}`;
+		expect(Buffer.byteLength(text, "utf8")).toBe(total);
+		expect(
+			reclassifyLegacyWorkReportText(text, {
+				disposition: "available",
+				excerpt: body,
+				proof: { byteLength: Buffer.byteLength(body, "utf8") },
+			}),
+		).toBeUndefined();
+	}
+});
+
+test("legacy report revalidation keeps unvalidated fact-shaped worker parts visible per BREAK", () => {
+	const head = "[lane a] completed: ";
+	const proofFor = (text: string) => ({ byteLength: Buffer.byteLength(text, "utf8") });
+	for (const workerPart of ["pr=123", "pr=123 head=1234567890ab pushed=true"]) {
+		const body = `[SILENT] private\n[BREAK]\n${workerPart}`;
+		expect(
+			reclassifyLegacyWorkReportText(`${head}${body}`, {
+				disposition: "available",
+				excerpt: body,
+				proof: proofFor(body),
+			}),
+		).toBe(`${head}${workerPart}`);
+	}
+	const workerBody = "[SILENT] private\n[BREAK]\npr=123";
+	const realSuffix = " head=1234567890ab pushed=true completion_check_waiting";
+	expect(
+		reclassifyLegacyWorkReportText(`${head}${workerBody}${realSuffix}`, {
+			disposition: "available",
+			excerpt: workerBody,
+			proof: proofFor(workerBody),
+		}),
+	).toBe(`${head}pr=123${realSuffix}`);
+});
+
+test("legacy delivery revalidation ignores non-work text that starts with a lane header", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	await started(f);
+	const deliveryId = "nonwork-lane-prefix";
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: deliveryId,
+			originKey: originKey(origin),
+			coordinatorOriginKey: originKey(origin),
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[lane a] completed: ordinary reply",
+				turnId: deliveryId,
+				deliveryId,
+			}),
+		});
+	});
+	const sweep = new DeliveryService(f.db).sweep(Date.now(), false, true);
+	expect(sweep.payloads.map((payload) => payload.deliveryId)).toContain(deliveryId);
+	expect(f.db.outbox.get(deliveryId)?.state).toBe("pending");
+});
+
+test("legacy work fallback delivery with a missing lane job is suppressed", async () => {
+	const f = await fixture();
+	const jobId = laneJobDatabaseId("missing");
+	const opRef = `gw-work-missing-${crypto.randomUUID()}`;
+	const deliveryId = workAttemptDeliveryId(f.db.instanceId, jobId, opRef);
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: opRef,
+			originKey: originKey(origin),
+			coordinatorOriginKey: originKey(origin),
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[lane missing] completed: [SILENT] private prose",
+				turnId: opRef,
+				deliveryId,
+			}),
+		});
+	});
+	const sweep = new DeliveryService(f.db).sweep(Date.now(), false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(deliveryId)?.state).toBe("expired");
+});
+
 test("unavailable output preserves completed outcome without prior assistant fallback", async () => {
 	const f = await fixture();
 	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "identity_mismatch" });
@@ -7801,6 +9037,130 @@ test("dead restart settles uncertainty into a sticky hold, never replacement bin
 	});
 	expect(f.notices[0]?.text).toBe("[lane a] attempt_ended: session_dead: output_unavailable");
 });
+
+/** The gateway restarts without a saved receipt and with every read failing. By default the broker has the prompt. */
+async function unprovenAcceptanceRestart(
+	sendPhase: "prepared" | "uncertain",
+	delivered = true,
+	options: Partial<WorkLaneManagerOptions> = {},
+) {
+	const f = await fixture({ pollMs: 1, ...options });
+	const send = f.port.send.bind(f.port);
+	const status = f.port.status.bind(f.port);
+	const liveness = f.port.liveness.bind(f.port);
+	let opRef = "";
+	f.port.send = async (input) => {
+		opRef = input.opRef;
+		if (delivered) await send(input);
+		// Stopping here revokes the observer before the send outcome is saved.
+		if (sendPhase === "prepared") void f.manager.stop();
+		throw new Error("lost send receipt");
+	};
+	let offlineReads = 0;
+	f.port.status = async () => {
+		offlineReads++;
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toBeDefined();
+	await f.manager.stop();
+	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({ sendPhase, sendEvidence: null, terminal: null });
+	await f.restart();
+	const reads = offlineReads;
+	await until(() => offlineReads > reads + 2 || f.db.work.workAttemptGet(opRef)?.settledAt != null);
+	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({
+		sendPhase,
+		sendEvidence: null,
+		terminal: null,
+		settledAt: null,
+	});
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	expect(f.port.sends).toHaveLength(delivered ? 1 : 0);
+	return { ...f, opRef, sessionId: f.job().attempts[0]!.sessionId, status, liveness };
+}
+
+for (const sendPhase of ["prepared", "uncertain"] as const) {
+	test(`restart holds a ${sendPhase} attempt while status and liveness are unreadable, then settles it`, async () => {
+		const f = await unprovenAcceptanceRestart(sendPhase);
+		f.port.liveness = f.liveness;
+		f.port.status = f.status;
+		f.port.complete(f.opRef, "finished after the outage");
+		await until(() => f.db.work.workAttemptGet(f.opRef)?.settledAt != null);
+		expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+			sendPhase: "accepted",
+			sendEvidence: { source: "status" },
+			terminal: { kind: "broker", reasonCode: "end_turn" },
+		});
+		expect(f.job().attempts).toHaveLength(1);
+		expect(f.job().attempts[0]?.endState).toBe("completed");
+		expect(f.port.sends).toHaveLength(1);
+		expect(f.port.binds).toHaveLength(1);
+		expect(f.port.resumes).toHaveLength(0);
+	});
+}
+
+for (const sendPhase of ["prepared", "uncertain"] as const) {
+	test(`a held ${sendPhase} attempt whose prompt never reached the broker stays open on an idle live host`, async () => {
+		const f = await unprovenAcceptanceRestart(sendPhase, false);
+		// Completed journal rows are pruned, so a missing row does not prove the prompt was never sent.
+		const port: SessionPort = f.port;
+		port.promptIntentAbsent = () => true;
+		f.port.setActivity(f.sessionId, "idle");
+		let livenessReads = 0;
+		f.port.liveness = async (input) => {
+			livenessReads++;
+			return f.liveness(input);
+		};
+		let unknownReads = 0;
+		f.port.status = async (input) => {
+			unknownReads++;
+			return f.status(input);
+		};
+		await until(() => unknownReads > 10);
+		// At most one read notices that liveness is back and one belongs to the recovery pass; it never loops.
+		expect(livenessReads).toBeLessThanOrEqual(2);
+		expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+			sendPhase,
+			sendEvidence: null,
+			terminal: null,
+			settledAt: null,
+		});
+		expect(f.job().state).toBe("awaiting_operator");
+		expect(f.job().attempts).toHaveLength(1);
+		expect(f.port.sends).toHaveLength(0);
+		expect(f.port.resumes).toHaveLength(0);
+	});
+}
+
+for (const [ending, sendPhase] of [
+	["send_rejected", "uncertain"],
+	["session_dead", "prepared"],
+	["host_lost", "uncertain"],
+] as const) {
+	test(`a held ${sendPhase} attempt still ends as ${ending} once reads return`, async () => {
+		const f = await unprovenAcceptanceRestart(sendPhase, false, { hostLostGraceMs: 1 });
+		const port: SessionPort = f.port;
+		if (ending === "send_rejected") port.promptRefusal = () => "busy";
+		else f.port.setSessionState(f.sessionId, { live: false });
+		f.port.liveness = f.liveness;
+		f.port.status =
+			ending === "host_lost"
+				? async () => {
+						throw sessionUnavailable();
+					}
+				: f.status;
+		await until(() => f.db.work.workAttemptGet(f.opRef)?.settledAt != null);
+		expect(f.db.work.workAttemptGet(f.opRef)).toMatchObject({
+			sendPhase,
+			sendEvidence: null,
+			terminal: { kind: "local", reasonCode: ending },
+		});
+		expect(f.port.sends).toHaveLength(0);
+	});
+}
 
 test("force-retiring an open dead lane settles its runtime and permits later work", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
@@ -8883,6 +10243,7 @@ test("issue #480: repo URL creates a cwd-independent worktree with the bound pus
 		const job = f.job("remote-binding");
 		expect(job.lane.worktreePath).toBe(managedLaneWorktreePath(f.gajaewayHome, "remote-binding"));
 		expect(job.lane.repository).toBe(repositoryUrl);
+		expect(job.integrationUrl).toBe(repositoryUrl);
 		expect(job.lane.repositoryPath).toBe(managedLaneRepositoryPath(f.gajaewayHome, "remote-binding"));
 		expect(job.baselineSha).toMatch(/^[0-9a-f]{40}$/);
 		const originUrl = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "remote", "get-url", "origin"], {
@@ -8898,6 +10259,36 @@ test("issue #480: repo URL creates a cwd-independent worktree with the bound pus
 	} finally {
 		await rm(repoDir, { recursive: true, force: true });
 		await rm(bareRepo, { recursive: true, force: true });
+	}
+});
+
+test("work.start persists a username-free scp remote as integration provenance", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("scp-remote-provenance");
+	const gitHome = await mkdtemp(join(tmpdir(), "scp-remote-gitconfig-"));
+	const configPath = join(gitHome, "gitconfig");
+	const original = process.env.GIT_CONFIG_GLOBAL;
+	try {
+		// A scp-like remote has no host the URL parser recognizes, but it is a
+		// supported remote: persistence must record it exactly like a scheme URL.
+		const remoteUrl = "vcs.example:project.git";
+		const configured = Bun.spawnSync(["git", "config", "--file", configPath, `url.${bareRepo}.insteadOf`, remoteUrl]);
+		expect(configured.exitCode).toBe(0);
+		process.env.GIT_CONFIG_GLOBAL = configPath;
+		const f = await fixture();
+		const name = "scp-remote-provenance";
+		const result = await f.manager.start({ name, text: "work", repo: remoteUrl });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		expect(job.lane.repository).toBe(remoteUrl);
+		expect(job.integrationUrl).toBe(remoteUrl);
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(gitTest(repository, "remote", "get-url", "origin").stdout.trim()).toBe(remoteUrl);
+	} finally {
+		if (original === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = original;
+		await rm(gitHome, { recursive: true, force: true });
+		await cleanup();
 	}
 });
 
@@ -11323,6 +12714,7 @@ for (const persistedCorrelation of [true, false] as const) {
 		const recoveredTail = f.port
 			.tailsOf(result.sessionId)
 			.find((tail) => tail.opRef === result.opRef && tail !== originalTail)!;
+		const correlated = spyOn(recoveredTail, "correlate");
 		// Status correlation is still unavailable; a different turn's correlated end
 		// reaches the recovered tail before its own identity is established.
 		const foreignEnd = {
@@ -11348,10 +12740,19 @@ for (const persistedCorrelation of [true, false] as const) {
 		expect(f.notices).toEqual([]);
 		// Once status names this attempt's own correlation, a matching end proves it.
 		statusReadable = true;
-		for (let i = 0; i < 10; i++) {
+		await until(() => {
+			if (
+				correlated.mock.calls.some(
+					([opRef, correlation]) =>
+						opRef === result.opRef &&
+						correlation.commandId === `command-${result.opRef}` &&
+						correlation.turnId === `turn-${result.opRef}`,
+				)
+			)
+				return true;
 			now += 1_000;
-			await Bun.sleep(10);
-		}
+			return false;
+		});
 		recoveredTail.emit({
 			kind: "agent_end",
 			rawKind: "agent_end",
@@ -11662,6 +13063,25 @@ test("#924 transcript recovery rejects a previous turn's answer inside the skew 
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 	expect(f.db.work.workAttemptGet(result.opRef)?.output).toMatchObject({ disposition: "unavailable", excerpt: null });
 	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: output_unavailable"]);
+});
+
+test("#924 transcript recovery skips a leading-silent MEDIA row for an earlier deliverable row", async () => {
+	let now = Date.now();
+	const f = await fixture({ now: () => now });
+	const result = await started(f, "a", origin);
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.port.complete(result.opRef, "unused operation output");
+	const at = Date.now();
+	f.port.appendAssistant(result.sessionId, "earlier spoken row", at, "stop");
+	f.port.appendAssistant(result.sessionId, "[SILENT] routine note\nMEDIA:/absolute/report.txt", at + 1, "stop");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 1);
+	now += 1000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.reads === 2);
+	now += 5000;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.excerpt).toBe("earlier spoken row");
+	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] completed: earlier spoken row"]);
 });
 
 test("#924 missing-receipt lane settlement prefers the transcript over final_response_missing", async () => {
@@ -13871,6 +15291,75 @@ test("rejected nested wake settles wake_unaccepted and falls back the child exac
 	expect(wakeSendAttempts).toBe(1);
 });
 
+test("refused nested wake revalidates a base-era silent lane report before fallback", async () => {
+	const f = await fixture({ allowNested: () => true });
+	f.setOwnerTarget(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent first result");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	f.notices.length = 0;
+	const wakeStarted = deferred();
+	const releaseRefusal = deferred();
+	const send = f.port.send.bind(f.port);
+	f.port.send = async (input) => {
+		if (input.opRef.includes("-lr-")) {
+			wakeStarted.resolve(undefined);
+			await releaseRefusal.promise;
+			throw new GjcCliError("refused", 0, "", { code: "busy" });
+		}
+		return send(input);
+	};
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	f.port.complete(child.opRef, "child result");
+	await wakeStarted.promise;
+	const report = f.db.work.laneReportsByParent("parent")[0]!;
+	expect(report.state).toBe("claimed");
+	expect(report.root_json).not.toBeNull();
+	const childRuntime = f.db.work.workAttemptGet(child.opRef)!;
+	const proof = childRuntime.output.proof;
+	expect(proof).not.toBeNull();
+	const legacyExcerpt = "[SILENT] private prose";
+	const sql = new Database(join(f.directory, "gateway.db"));
+	try {
+		// Base persisted a leading-[SILENT] reply as available and formatted it
+		// behind the lane header, hiding the marker from the generic classifier.
+		sql.run("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?", [
+			JSON.stringify({
+				...childRuntime,
+				output: {
+					...childRuntime.output,
+					disposition: "available",
+					excerpt: legacyExcerpt,
+					proof,
+					knownSilence: null,
+				},
+			}),
+			child.opRef,
+		]);
+		sql.run("UPDATE lane_reports SET body = ? WHERE report_id = ?", [
+			"[lane child] completed: [SILENT] private prose",
+			report.report_id,
+		]);
+	} finally {
+		sql.close();
+	}
+	releaseRefusal.resolve(undefined);
+	await until(() => f.db.work.laneReportsByParent("parent")[0]?.state !== "claimed");
+	const settledReport = f.db.work.laneReportsByParent("parent")[0]!;
+	expect(settledReport.state).toBe("undeliverable");
+	expect(f.db.work.workAttemptGet(settledReport.claim_ref!)?.decision).toBe("wake_unaccepted");
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+});
+
 test("uncertain nested wake keeps its claim and consumes after status acceptance without resend", async () => {
 	const f = await fixture({ allowNested: () => true });
 	f.setOwnerTarget(origin);
@@ -14596,6 +16085,7 @@ test("#481 a local checkout lane pushes to its configured origin push URL", asyn
 		const job = f.job(name);
 		const branch = managedLaneBranchName(name);
 		expect(git(job.lane.worktreePath, "remote", "get-url", "origin")).toBe(fetchUrl);
+		expect(job.integrationUrl).toBe(fetchUrl);
 		expect(git(job.lane.worktreePath, "remote", "get-url", "--push", "origin")).toBe(bareRepo);
 		git(job.lane.worktreePath, "commit", "-q", "--allow-empty", "-m", "lane work");
 		git(job.lane.worktreePath, "push", "-u", "origin", branch);
@@ -16417,11 +17907,29 @@ test("work.start normalizes a nested local repository path to its checkout root"
 		expect(sourceHead.exitCode).toBe(0);
 		expect(job.baselineSha).toBe(sourceHead.stdout?.toString().trim());
 		expect(job.lane.repository).toBe(nestedPath);
+		expect(job.integrationUrl).toBeUndefined();
 		const originUrl = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "remote", "get-url", "origin"], {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
 		expect(originUrl.stdout?.toString().trim()).toBe(repoDir);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("work.start persists a local bare repository target when its configured origin is not safe provenance", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("bare-provenance");
+	try {
+		// bareRepo is a bare clone of a non-bare checkout, so its configured origin
+		// points at that non-bare checkout and cannot be used as landing proof.
+		const f = await fixture();
+		const name = "bare-provenance";
+		const result = await f.manager.start({ name, text: "work", repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		expect(job.lane.repository).toBe(bareRepo);
+		expect(job.integrationUrl).toBe(bareRepo);
 	} finally {
 		await cleanup();
 	}
@@ -17196,7 +18704,11 @@ test("#439 relay non-transport failure is not caught as transport failure", asyn
 	expect(f.port.statusReads.filter((read) => read.opRef === result.opRef).every((read) => read.relayUsed)).toBe(true);
 });
 
-test("work.start resolves origin bases from local remote-tracking refs", async () => {
+test.each([
+	"origin/dev",
+	"refs/heads/dev",
+	"refs/remotes/origin/dev",
+])("work.start persists dev as the integration ref for %s", async (base) => {
 	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("remote-tracking-base");
 	const env = {
 		...process.env,
@@ -17219,22 +18731,23 @@ test("work.start resolves origin bases from local remote-tracking refs", async (
 		git("push", "-q", "-u", "origin", "dev");
 		const remoteDevSha = git("rev-parse", "refs/remotes/origin/dev");
 		git("checkout", "-q", defaultBranch);
-		git("branch", "-D", "dev");
+		if (base === "origin/dev" || base === "refs/remotes/origin/dev") git("branch", "-D", "dev");
 		const localDevBranch = Bun.spawnSync(["git", "-C", repoDir, "show-ref", "--verify", "refs/heads/dev"], {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		expect(localDevBranch.exitCode).not.toBe(0);
+		expect(localDevBranch.exitCode === 0).toBe(base === "refs/heads/dev");
 
 		const f = await fixture();
 		const result = await f.manager.start({
 			name: "remote-tracking-base",
 			text: "work",
 			repo: repoDir,
-			base: "origin/dev",
+			base,
 		});
 		if (!result.started) throw new Error("work did not start");
 		const job = f.job("remote-tracking-base");
+		expect(job.integrationRef).toBe("dev");
 		expect(job.baselineSha).toBe(remoteDevSha);
 		expect(git("rev-parse", "refs/remotes/origin/dev")).toBe(remoteDevSha);
 		const worktreeHead = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "rev-parse", "HEAD"], {
@@ -17242,6 +18755,57 @@ test("work.start resolves origin bases from local remote-tracking refs", async (
 			stderr: "pipe",
 		});
 		expect(worktreeHead.stdout?.toString().trim()).toBe(remoteDevSha);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("work.start refuses branch provenance when a short base name is shadowed by a tag", async () => {
+	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("tag-branch-collision");
+	const env = {
+		...process.env,
+		GIT_AUTHOR_NAME: "test",
+		GIT_AUTHOR_EMAIL: "test@test",
+		GIT_COMMITTER_NAME: "test",
+		GIT_COMMITTER_EMAIL: "test@test",
+	};
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", "-C", repoDir, ...args], { env, stdout: "pipe", stderr: "pipe" });
+		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+		return result.stdout.toString().trim();
+	};
+	try {
+		const defaultBranch = git("branch", "--show-current");
+		git("remote", "add", "origin", bareRepo);
+		git("push", "-q", "-u", "origin", defaultBranch);
+		git("checkout", "-q", "-b", "collision");
+		git("commit", "-q", "--allow-empty", "-m", "collision commit");
+		git("push", "-q", "-u", "origin", "collision");
+		const collisionSha = git("rev-parse", "HEAD");
+		// Same-name tag and branch at the same commit: short `collision` resolves
+		// ambiguously/to the tag, so it must not record refs/heads/collision.
+		git("tag", "collision", collisionSha);
+
+		const f = await fixture();
+		const shadowed = await f.manager.start({
+			name: "tag-branch-collision",
+			text: "work",
+			repo: repoDir,
+			base: "collision",
+		});
+		if (!shadowed.started) throw new Error("work did not start");
+		const shadowedJob = f.job("tag-branch-collision");
+		expect(shadowedJob.baselineSha).toBe(collisionSha);
+		expect(shadowedJob.integrationRef).toBeUndefined();
+
+		const explicit = await f.manager.start({
+			name: "explicit-heads-collision",
+			text: "work",
+			repo: repoDir,
+			base: "refs/heads/collision",
+		});
+		if (!explicit.started) throw new Error("work did not start");
+		expect(f.job("explicit-heads-collision").integrationRef).toBe("collision");
 	} finally {
 		await cleanup();
 	}
@@ -17828,6 +19392,82 @@ test("issue #480: the production service directory is this source checkout, not 
 	expect(getServiceDirectory()).not.toBe(dirname(process.execPath));
 });
 
+test("issue #480: a source-mode git timeout retains the verified checkout root", () => {
+	const sourceModuleDir = join(import.meta.dir, "../src/orchestrator");
+	const root = Bun.spawnSync(["git", "-C", import.meta.dir, "rev-parse", "--show-toplevel"])
+		.stdout.toString()
+		.trim();
+	const serviceDirectory = resolveServiceDirectory(sourceModuleDir, {
+		gitTopLevel: () => {
+			throw new Error("git rev-parse timed out");
+		},
+	});
+	expect(serviceDirectory).toBe(root);
+	expect(serviceDirectory).not.toBe(sourceModuleDir);
+	expect(() => assertOutsideServiceDirectory(serviceDirectory, root, "probe")).toThrow();
+});
+
+test("issue #480: source outside any checkout still resolves when git fails", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-unverified-"));
+	try {
+		const moduleDir = join(directory, "packages", "gateway", "src", "orchestrator");
+		await mkdir(moduleDir, { recursive: true });
+		const serviceDirectory = resolveServiceDirectory(moduleDir, {
+			gitTopLevel: () => {
+				throw new Error("not a git repository");
+			},
+		});
+		expect(serviceDirectory).toBe(moduleDir);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("issue #480: an embedded git timeout resolves the executable's nearest checkout root", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-embedded-"));
+	try {
+		const checkout = join(directory, "checkout");
+		const dist = join(checkout, "dist");
+		await mkdir(dist, { recursive: true });
+		await mkdir(join(checkout, ".git"));
+		const binary = join(dist, "gajaeway-gateway");
+		await writeFile(binary, "");
+		const installedAt = join(directory, "bin", "gajaeway-gateway");
+		await mkdir(dirname(installedAt), { recursive: true });
+		await symlink(binary, installedAt);
+		const serviceDirectory = resolveServiceDirectory("/$bunfs/root", {
+			execPath: installedAt,
+			gitTopLevel: () => {
+				throw new Error("git rev-parse timed out");
+			},
+		});
+		const root = await realpath(checkout);
+		expect(serviceDirectory).toBe(root);
+		expect(() => assertOutsideServiceDirectory(serviceDirectory, root, "probe")).toThrow();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("issue #480: an embedded binary outside any checkout still resolves its own directory", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gw-480-standalone-"));
+	try {
+		const binDir = join(directory, "bin");
+		await mkdir(binDir, { recursive: true });
+		const binary = join(binDir, "gajaeway-gateway");
+		await writeFile(binary, "");
+		const serviceDirectory = resolveServiceDirectory("/$bunfs/root", {
+			execPath: binary,
+			gitTopLevel: () => {
+				throw new Error("not a git repository");
+			},
+		});
+		expect(serviceDirectory).toBe(await realpath(binDir));
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("issue #579: a compiled binary resolves the service directory from its own path, not the virtual module root", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gw-579-"));
 	try {
@@ -17952,6 +19592,24 @@ test("#604: an operator directive reaches a running lane before its next step an
 	await g.manager.directive({ action: "remove", id: removed.directives[0]!.id });
 	await started(g, "after-removal");
 	expect(g.port.sends.at(-1)!.text).toBe("work");
+});
+
+test("a directive is not retried against an engine that cannot steer a running lane", async () => {
+	const f = await fixture();
+	const result = await started(f, "running");
+	Object.defineProperty(f.port, "supportsLiveSteer", { value: false });
+	let attempts = 0;
+	f.port.steer = async () => {
+		attempts++;
+		throw new GjcCliError("live steering is unavailable", 0, "", { code: "steer_refused", refused: true });
+	};
+	const added = await f.manager.directive({ action: "add", text: "Do not render video." });
+	expect(added.propagated).toEqual([{ name: "running", steered: false, reason: "steer_refused:steer_refused" }]);
+	await Bun.sleep(700);
+	expect(attempts).toBe(1);
+	f.port.complete(result.opRef, "done");
+	await started(f, "later");
+	expect(f.port.sends.at(-1)!.text).toContain("Do not render video.");
 });
 
 test("#604: a conversation's directive binds only the lanes that conversation started, and lanes cannot set one", async () => {
@@ -18199,7 +19857,19 @@ test("completion check: a waiting verdict settles with completion_check_waiting 
 
 for (const [outcome, token] of [
 	[{ kind: "unavailable", cause: "timeout" }, "completion_check_timeout"],
+	[
+		{ kind: "unavailable", cause: "timeout", containment: "incomplete" },
+		"completion_check_timeout_containment_incomplete",
+	],
 	[{ kind: "unavailable", cause: "abnormal_exit", exitCode: 2, detail: "usage" }, "completion_check_error exit=2"],
+	[
+		{ kind: "unavailable", cause: "abnormal_exit", exitCode: 2, containment: "incomplete" },
+		"completion_check_error exit=2_containment_incomplete",
+	],
+	[
+		{ kind: "unavailable", cause: "abnormal_exit", containment: "incomplete" },
+		"completion_check_error exit=unknown_containment_incomplete",
+	],
 	[{ kind: "unavailable", cause: "spawn_failed", detail: "ENOENT" }, "completion_check_spawn_failed"],
 ] as const) {
 	test(`completion check: ${outcome.cause} fails open and marks the report with ${token}`, async () => {
@@ -18778,11 +20448,13 @@ test("#712 review: accepted hold-open attempt reconciles directives with unknown
 	};
 	const added = await f.manager.directive({ action: "add", text: "Pending during unknown liveness." });
 	expect(added.propagated).toEqual([{ name: "active", steered: false, reason: "steer_acceptance_uncertain" }]);
-	expect(f.port.steers).toHaveLength(1);
+	expect(f.port.steers.length).toBeGreaterThanOrEqual(1);
 	const clientRef = f.port.steers[0]!.clientRef;
+	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
+	const steeredBeforeRestart = f.port.steers.length;
 	f.port.liveness = async () => ({ live: undefined, disowned: false });
 	await f.restart();
-	expect(f.port.steers.length).toBeGreaterThanOrEqual(2);
+	expect(f.port.steers.length).toBeGreaterThan(steeredBeforeRestart);
 	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
 	expect(f.job("active").state).toBe("awaiting_operator");
 	expect(f.port.sends).toHaveLength(1);
@@ -18846,6 +20518,141 @@ test("#712 Finding 3: new directives have unique rollback-compatible 8-hex IDs a
 	expect(directives.map(({ text }) => text).sort()).toEqual(["first", "second", "third"]);
 	await f.restart();
 	expect((await f.manager.directive({ action: "list" })).directives).toEqual(directives);
+});
+
+test("#1145 repeated directive recovery failures fold per lane into one initial line and a counted summary", async () => {
+	let now = Date.parse("2027-01-01T00:00:00.000Z");
+	const f = await fixture({ pollMs: 1, now: () => now });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const lanes = [
+		{ name: "alpha", result: await started(f, "alpha") },
+		{ name: "beta", result: await started(f, "beta") },
+	];
+	const steer = f.port.steer.bind(f.port);
+	const remaining = new Map<string, number>();
+	const failedRecoverySteers = new Map<string, number>();
+	for (const lane of lanes) {
+		remaining.set(lane.result.sessionId, 3);
+		failedRecoverySteers.set(lane.result.sessionId, 0);
+	}
+	f.port.steer = async (input) => {
+		if (input.text.startsWith("[New standing directive from your operator."))
+			throw new Error("directive transport unavailable");
+		if (input.text.startsWith("[Standing directives from your operator (re-delivered after gateway restart).")) {
+			const left = remaining.get(input.sessionId) ?? 0;
+			if (left > 0) {
+				remaining.set(input.sessionId, left - 1);
+				failedRecoverySteers.set(input.sessionId, (failedRecoverySteers.get(input.sessionId) ?? 0) + 1);
+				throw new Error("directive transport unavailable");
+			}
+		}
+		return await steer(input);
+	};
+	const added = await f.manager.directive({ action: "add", text: "Pending during recovery." });
+	const propagated = added.propagated ?? [];
+	expect(propagated).toHaveLength(2);
+	for (const entry of propagated) expect(entry).toMatchObject({ steered: false, reason: "steer_acceptance_uncertain" });
+	const missed = added.directives[0]!;
+	await until(() => {
+		const confirmed = lanes.every(({ result }) => {
+			const raw = f.db.core.metaGet(`work_delivery:${result.opRef}:${missed.id}`);
+			return raw !== undefined && JSON.parse(raw).state === "confirmed";
+		});
+		if (!confirmed) now += 1_000;
+		return confirmed;
+	});
+	await Bun.sleep(20);
+	const lines = errors.mock.calls
+		.map((call) => String(call[0]))
+		.filter((line) => line.startsWith("work_directive_recovery_unconfirmed"));
+	expect(lines).toHaveLength(4);
+	for (const { name, result } of lanes) {
+		const laneLines = lines.filter((line) => line.includes(`opRef=${result.opRef} `));
+		expect(laneLines).toHaveLength(2);
+		expect(laneLines[0]).toBe(`work_directive_recovery_unconfirmed opRef=${result.opRef} lane=${name}`);
+		const failed = failedRecoverySteers.get(result.sessionId) ?? 0;
+		expect(failed).toBe(3);
+		expect(laneLines[1]).toMatch(
+			new RegExp(
+				`^work_directive_recovery_unconfirmed opRef=${result.opRef} lane=${name} x${failed - 1} \\(identical, first=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z last=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\)$`,
+			),
+		);
+	}
+});
+
+test("#1145 directive recovery log flushes a cumulative folded summary when the interval passes", async () => {
+	let now = Date.parse("2027-01-01T00:00:00.000Z");
+	const f = await fixture({ pollMs: 1, now: () => now });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const result = await started(f, "active");
+	const steer = f.port.steer.bind(f.port);
+	let allowedRecoveryFailures = 4;
+	let failedRecoverySteers = 0;
+	f.port.steer = async (input) => {
+		if (input.text.startsWith("[New standing directive from your operator."))
+			throw new Error("directive transport unavailable");
+		if (input.text.startsWith("[Standing directives from your operator (re-delivered after gateway restart)."))
+			if (allowedRecoveryFailures > 0) {
+				allowedRecoveryFailures--;
+				failedRecoverySteers++;
+				throw new Error("directive transport unavailable");
+			}
+		return await steer(input);
+	};
+	const added = await f.manager.directive({ action: "add", text: "Interval flush directive." });
+	const missed = added.directives[0]!;
+	const advanceUntil = (predicate: () => boolean) =>
+		until(() => {
+			const done = predicate();
+			if (!done) now += 1_000;
+			return done;
+		});
+	await advanceUntil(() => failedRecoverySteers >= 3);
+	now += DIRECTIVE_RECOVERY_LOG_INTERVAL_MS;
+	await advanceUntil(() => failedRecoverySteers >= 4);
+	now += 1_000;
+	await advanceUntil(() => {
+		const raw = f.db.core.metaGet(`work_delivery:${result.opRef}:${missed.id}`);
+		return raw !== undefined && JSON.parse(raw).state === "confirmed";
+	});
+	await Bun.sleep(20);
+	const lines = errors.mock.calls
+		.map((call) => String(call[0]))
+		.filter((line) => line.startsWith("work_directive_recovery_unconfirmed"));
+	expect(lines).toHaveLength(2);
+	expect(lines[0]).toBe(`work_directive_recovery_unconfirmed opRef=${result.opRef} lane=active`);
+	expect(lines[1]).toMatch(
+		new RegExp(
+			`^work_directive_recovery_unconfirmed opRef=${result.opRef} lane=active x3 \\(identical, first=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z last=\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\)$`,
+		),
+	);
+});
+
+test("#1145 re-adopting an attempt keeps folding its directive recovery failures", async () => {
+	const now = Date.parse("2027-01-01T00:00:00.000Z");
+	const f = await fixture({ pollMs: 60_000, now: () => now });
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const result = await started(f, "active");
+	let failedRecoverySteers = 0;
+	f.port.steer = async (input) => {
+		if (input.text.startsWith("[Standing directives from your operator (re-delivered after gateway restart)."))
+			failedRecoverySteers++;
+		throw new Error("directive transport unavailable");
+	};
+	await f.manager.directive({ action: "add", text: "Pending across re-adoption." });
+	for (let generation = 0; generation < 3; generation++) await f.manager.onBrokerGeneration();
+	expect(failedRecoverySteers).toBeGreaterThanOrEqual(3);
+	const lines = () =>
+		errors.mock.calls
+			.map((call) => String(call[0]))
+			.filter((line) => line.startsWith("work_directive_recovery_unconfirmed"));
+	expect(lines()).toEqual([`work_directive_recovery_unconfirmed opRef=${result.opRef} lane=active`]);
+	await f.manager.stop();
+	expect(lines()).toHaveLength(2);
+	expect(lines()[1]).toContain(` lane=active x${failedRecoverySteers - 1} (identical, `);
 });
 
 test("work.progress keeps an unconfirmed ended attempt's pending tool call unknown", async () => {

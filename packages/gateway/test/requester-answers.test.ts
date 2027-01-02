@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -553,6 +554,206 @@ test("a linked inflight requester answer expires after a full ack window from ha
 	expect(delivery.get(id)?.state).toBe("expired");
 });
 
+test("replay suppression of a legacy silent requester answer releases the open obligation for a corrected resolve", async () => {
+	const f = await fixture();
+	await f.start();
+	const answer = required(f.db.answers.get("request-1"));
+	const legacyId = "requester-answer-base-silent";
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId: legacyId,
+			turnId: legacyId,
+			originKey: key,
+			coordinatorOriginKey: key,
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[SILENT] private prose",
+				turnId: legacyId,
+				deliveryId: legacyId,
+			}),
+		});
+		f.db.answers.put(tx, {
+			...answer,
+			deliveryId: legacyId,
+			blocker: "delivery_unconfirmed",
+			nextAction: "reconcile_delivery",
+		});
+	});
+	const delivery = new DeliveryService(f.db);
+	// Sweep after the delivery freshness TTL so revalidation runs before age expiry.
+	const sweep = delivery.sweep(Date.now() + 25 * 60 * 60 * 1000, false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(legacyId)?.state).toBe("expired");
+	expect(f.db.answers.get("request-1")).toMatchObject({
+		state: "open",
+		deliveryId: null,
+		blocker: "answer_unverified",
+		nextAction: "retrieve_result_or_blocker",
+	});
+	const resolved = f.answers({ action: "resolve", requestIds: ["request-1"], text: "Corrected answer" });
+	const corrected = resolved.answers.find((row) => row.requestId === "request-1");
+	if (!corrected?.deliveryId) throw new Error("corrected answer delivery is missing");
+	const correctedId = corrected.deliveryId;
+	expect(correctedId).not.toBe(legacyId);
+	expect(f.sent).toHaveLength(1);
+	expect(f.sent[0]).toMatchObject({ deliveryId: correctedId, text: "Corrected answer" });
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, correctedId));
+	f.db.transaction((tx) => f.db.answers.reconcileConfirmed(tx));
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "delivered", deliveryId: correctedId });
+});
+
+test("ACK-timeout expiry of a legacy silent inflight requester answer keeps the open obligation linked", async () => {
+	const f = await fixture();
+	await f.start();
+	const answer = required(f.db.answers.get("request-1"));
+	const legacyId = "requester-answer-base-ack-silent";
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId: legacyId,
+			turnId: legacyId,
+			originKey: key,
+			coordinatorOriginKey: key,
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[SILENT] private prose",
+				turnId: legacyId,
+				deliveryId: legacyId,
+			}),
+		});
+		f.db.answers.put(tx, {
+			...answer,
+			deliveryId: legacyId,
+			blocker: "delivery_unconfirmed",
+			nextAction: "reconcile_delivery",
+		});
+	});
+	const delivery = new DeliveryService(f.db);
+	delivery.markInflight(legacyId);
+	const sweep = delivery.sweep(Date.now() + ACK_TIMEOUT_MS + 5_000, false, false);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(legacyId)?.state).toBe("expired");
+	// markInflight proves an adapter may already have received the payload, so
+	// the obligation stays linked instead of being released to a new delivery.
+	expect(f.db.answers.get("request-1")).toMatchObject({
+		state: "open",
+		deliveryId: legacyId,
+		blocker: "delivery_unconfirmed",
+		nextAction: "reconcile_delivery",
+	});
+});
+
+test("suppressing a legacy silent requester answer with a handoff fence keeps the obligation linked", async () => {
+	const f = await fixture();
+	await f.start();
+	const answer = required(f.db.answers.get("request-1"));
+	const legacyId = "requester-answer-base-handed-off-silent";
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId: legacyId,
+			turnId: legacyId,
+			originKey: key,
+			coordinatorOriginKey: key,
+			payloadJson: JSON.stringify({
+				origin,
+				text: "[SILENT] private prose",
+				turnId: legacyId,
+				deliveryId: legacyId,
+			}),
+		});
+		f.db.answers.put(tx, {
+			...answer,
+			deliveryId: legacyId,
+			blocker: "delivery_unconfirmed",
+			nextAction: "reconcile_delivery",
+		});
+	});
+	const sql = new Database(join(f.cwd, "..", "gateway.db"));
+	try {
+		sql.run("UPDATE deliveries SET handed_off = 1 WHERE delivery_id = ?", [legacyId]);
+	} finally {
+		sql.close();
+	}
+	const delivery = new DeliveryService(f.db);
+	const sweep = delivery.sweep(Date.now() + 25 * 60 * 60 * 1000, false, true);
+	expect(sweep.payloads).toHaveLength(0);
+	expect(f.db.outbox.get(legacyId)?.state).toBe("expired");
+	expect(f.db.answers.get("request-1")).toMatchObject({
+		state: "open",
+		deliveryId: legacyId,
+		blocker: "delivery_unconfirmed",
+		nextAction: "reconcile_delivery",
+	});
+});
+
+test("same-text retry of a base-era mixed requester answer preserves its durable delivery ID across upgrade", async () => {
+	const f = await fixture();
+	await f.start();
+	const rawText = "[SILENT] internal note\n[BREAK]\nvisible answer";
+	const hmacKey = "11".repeat(32);
+	const legacyId = `requester-answer-${createHmac("sha256", hmacKey)
+		.update(JSON.stringify([key, ["request-1"], rawText]))
+		.digest("hex")}`;
+	const answer = required(f.db.answers.get("request-1"));
+	f.db.core.metaSet("requester-answer-hmac-key", hmacKey);
+	f.db.transaction((tx) => {
+		f.db.outbox.enqueue(tx, {
+			deliveryId: legacyId,
+			turnId: legacyId,
+			originKey: key,
+			coordinatorOriginKey: key,
+			payloadJson: JSON.stringify({
+				deliveryId: legacyId,
+				turnId: legacyId,
+				origin,
+				role: "assistant",
+				text: rawText,
+				final: true,
+			}),
+		});
+		f.db.answers.put(tx, {
+			...answer,
+			deliveryId: legacyId,
+			blocker: "delivery_unconfirmed",
+			nextAction: "reconcile_delivery",
+		});
+	});
+	await f.restart();
+	// Retry before startup sweep rewrites the legacy payload: preserves legacyId without duplicating outbox rows.
+	const beforeSweep = f.answers({ action: "resolve", requestIds: ["request-1"], text: rawText });
+	expect(beforeSweep.answers.find((row) => row.requestId === "request-1")).toMatchObject({
+		state: "open",
+		deliveryId: legacyId,
+	});
+	expect(f.db.outbox.rows().map((row) => row.delivery_id)).toEqual([legacyId]);
+	expect(f.sent).toHaveLength(0);
+	// Startup sweep sanitizes the pending payload in place while keeping the same legacyId.
+	const sweep = new DeliveryService(f.db).sweep(Date.now() + 1_000, false, true);
+	expect(sweep.payloads).toHaveLength(1);
+	expect(sweep.payloads[0]).toMatchObject({ deliveryId: legacyId, text: "visible answer" });
+	// Retry after sweep still preserves legacyId and stays idempotent.
+	const afterSweep = f.answers({ action: "resolve", requestIds: ["request-1"], text: rawText });
+	expect(afterSweep.answers.find((row) => row.requestId === "request-1")).toMatchObject({
+		state: "open",
+		deliveryId: legacyId,
+	});
+	expect(f.db.outbox.rows().map((row) => row.delivery_id)).toEqual([legacyId]);
+	expect(f.sent).toHaveLength(0);
+	// Confirm + retain outbox row, then restart and retry the same raw text: must stay idempotent without resending.
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, legacyId));
+	const future = new Date(Date.now() + 90 * 86400_000);
+	f.db.sweep(future);
+	expect(f.db.outbox.get(legacyId)).toBeUndefined();
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "delivered", deliveryId: legacyId });
+	await f.restart();
+	const afterRetention = f.answers({ action: "resolve", requestIds: ["request-1"], text: rawText });
+	expect(afterRetention.answers.find((row) => row.requestId === "request-1")).toMatchObject({
+		state: "delivered",
+		deliveryId: legacyId,
+	});
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.sent).toHaveLength(0);
+});
+
 test("ambiguous correlated delivery stays open and is not blindly retried", async () => {
 	const f = await fixture();
 	await f.start();
@@ -668,6 +869,66 @@ test("mixed-owner text resolution and unknown IDs roll back the entire send", as
 	expect(f.sent).toHaveLength(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
 	expect(f.answers().answers[0].deliveryId).toBeNull();
+});
+
+test("requester answer drops silent [BREAK] parts and keeps the speakable part", async () => {
+	const f = await fixture();
+	const started = await f.start();
+	if (!started.started) throw new Error("not started");
+	expect(() =>
+		f.answers({
+			action: "resolve",
+			requestIds: ["request-1"],
+			text: "[SILENT] internal note\n[BREAK]\n[SILENT] second silent part",
+		}),
+	).toThrow();
+	expect(f.sent).toHaveLength(0);
+	f.answers({
+		action: "resolve",
+		requestIds: ["request-1"],
+		text: "[SILENT] internal note\n[BREAK]\nvisible requester answer",
+	});
+	expect(f.sent).toHaveLength(1);
+	expect(f.sent[0]?.text).toBe("visible requester answer");
+	expect(f.db.answers.get("request-1")?.deliveryId).toBe(f.sent[0]?.deliveryId);
+
+	const longHidden = await fixture();
+	const longStarted = await longHidden.start();
+	if (!longStarted.started) throw new Error("not started");
+	longHidden.answers({
+		action: "resolve",
+		requestIds: ["request-1"],
+		text: `[SILENT] ${"x".repeat(16010)}\n[BREAK]\nshort visible answer`,
+	});
+	expect(longHidden.sent).toHaveLength(1);
+	expect(longHidden.sent[0]?.text).toBe("short visible answer");
+
+	const oversized = await fixture();
+	const oversizedStarted = await oversized.start();
+	if (!oversizedStarted.started) throw new Error("not started");
+	expect(() =>
+		oversized.answers({
+			action: "resolve",
+			requestIds: ["request-1"],
+			text: "visible".repeat(2300),
+		}),
+	).toThrow();
+	expect(oversized.sent).toHaveLength(0);
+});
+
+test("requester answer keeps the MEDIA path of a silent part, as an ordinary reply does", async () => {
+	for (const [text, expected] of [
+		[
+			"[SILENT] note\nMEDIA:/absolute/report.txt\n[BREAK]\nvisible answer",
+			"visible answer\nMEDIA:/absolute/report.txt",
+		],
+		["[SILENT] note\nMEDIA:/absolute/report.txt", "MEDIA:/absolute/report.txt"],
+	] as const) {
+		const f = await fixture();
+		await f.start();
+		f.answers({ action: "resolve", requestIds: ["request-1"], text });
+		expect(f.sent.map((payload) => payload.text)).toEqual([expected]);
+	}
 });
 
 test("journal repair retains ambiguous answer correlation and text retry without resending", async () => {

@@ -163,6 +163,9 @@ describe("durable single broker authority", () => {
 		expect(database.transaction((tx) => database.bindings.recordOwnedBinding(tx, binding()))).toBe(true);
 		expect(database.transaction((tx) => database.bindings.recordOwnedBinding(tx, binding()))).toBe(true);
 		expect(database.bindings.assertOwnedSession(SESSION, "/work", GLOBAL)).toEqual(binding());
+		expect(Number.isFinite(database.bindings.ownedBindingCreatedAt(SESSION, "/work", GLOBAL))).toBe(true);
+		expect(() => database.bindings.ownedBindingCreatedAt(SESSION, "/other", GLOBAL)).toThrow("unowned_session");
+		expect(() => database.bindings.ownedBindingCreatedAt(SESSION, "/work", PRIVATE)).toThrow("authority_mismatch");
 		expect(() => database.bindings.assertOwnedSession(NEXT_SESSION, "/work", GLOBAL)).toThrow("unowned_session");
 		expect(() => database.bindings.assertOwnedSession(SESSION, "/other", GLOBAL)).toThrow("unowned_session");
 		expect(() => database.bindings.assertOwnedSession(SESSION, "/work", PRIVATE)).toThrow("authority_mismatch");

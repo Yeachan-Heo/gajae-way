@@ -5,7 +5,7 @@ const [statePath, restartLog] = process.argv.slice(2);
 if (!statePath || !restartLog) throw new Error("usage: healthcheck-race <state-path> <restart-log>");
 await runHealthcheck({
 	statePath,
-	probe: async () => false,
+	probe: async () => ({ outcome: "failed" }),
 	restart: async () => {
 		await appendFile(restartLog, `${process.pid}\n`);
 		await Bun.sleep(250);

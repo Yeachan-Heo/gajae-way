@@ -14,8 +14,11 @@ import { isDefinitiveSteerRejection } from "../src/orchestrator/persona-session"
 import {
 	BrokerSessionPort,
 	CREATE_HOLD_BASE_MS,
+	hostWritersContained,
 	isPermanentBindFailure,
 	isPermanentRefusal,
+	linuxProcessPathState,
+	lsofReferencesProtectedPath,
 	MAX_POISONED_CREATE_ROTATIONS,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
@@ -25,6 +28,8 @@ import {
 	SessionCreateHeldError,
 	SessionReadinessTimeoutError,
 	SessionRequestTimeoutError,
+	spokenParts,
+	WORK_LANE_SCOPE_ENV,
 } from "../src/orchestrator/session-port";
 import {
 	RelayClosedError,
@@ -48,6 +53,12 @@ import {
 
 let home = "";
 let database: Store | undefined;
+
+test("spokenParts keeps [REPLY:] examples inside fenced code", () => {
+	const reply = ["Example:", "```text", "[REPLY:123]", "```", "visible answer"].join("\n");
+	expect(spokenParts(reply)).toEqual([reply]);
+	expect(spokenParts("[REPLY:123] visible answer")).toEqual(["visible answer"]);
+});
 
 test("opt-in fake ownership records only successful binds and refuses unknown saved sessions", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-fake-ownership-"));
@@ -1551,6 +1562,7 @@ function assertLaneLaunch(args: string[]) {
 	const input = JSON.parse(args[args.indexOf("--json-input") + 1]!);
 	expect(input.unsetEnv).toEqual(expect.arrayContaining(["GH_TOKEN", "GITHUB_TOKEN"]));
 	expect(input.env.GH_CONFIG_DIR.startsWith(join(home, "lane-gh") + "/")).toBe(true);
+	expect(input.env[WORK_LANE_SCOPE_ENV]).toMatch(/^[0-9a-f]{64}$/);
 	expect(typeof input.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
 	const result = Bun.spawnSync(["/bin/sh", "-c", "gh pr merge --help"], { env: input.env });
 	expect(result.exitCode).not.toBe(0);
@@ -1575,6 +1587,106 @@ test("work and persona launches on the same SDK port use distinct host environme
 	expect(typeof persona.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
 	expect(persona.env.GAJAEWAY_SESSION_TOKEN).not.toBe(lane.env.GAJAEWAY_SESSION_TOKEN);
 	expect(persona.unsetEnv).toEqual([]);
+});
+
+test("lsof path references detect retained cwd and descriptors under protected prefixes", () => {
+	const worktree = "/tmp/worktree-abc";
+	expect(
+		lsofReferencesProtectedPath(
+			["p123", "fcwd", "n/tmp/home", "f3", "n/tmp/worktree-abc/src/file.ts", "f4", "n/dev/null"].join("\n"),
+			[worktree],
+		),
+	).toBe(true);
+	expect(lsofReferencesProtectedPath(["p123", "fcwd", "n/tmp/home", "f3", "n/dev/null"].join("\n"), [worktree])).toBe(
+		false,
+	);
+	expect(lsofReferencesProtectedPath(["p123", "fcwd", "n/tmp/worktree-abc-old"].join("\n"), [worktree])).toBe(false);
+	expect(lsofReferencesProtectedPath(["p123", "fcwd", "n/tmp/worktree-abc (deleted)"].join("\n"), [worktree])).toBe(
+		true,
+	);
+});
+
+test("linux procfs path inspection treats EACCES as inaccessible rather than writer-free", async () => {
+	const prefixes = ["/tmp/worktree-abc"];
+	const errno = (code: string) => Object.assign(new Error(code), { code });
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async () => {
+				throw errno("EACCES");
+			},
+			readdir: async () => [],
+		}),
+	).toBe("inaccessible");
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async () => "/",
+			readdir: async () => {
+				throw errno("EACCES");
+			},
+		}),
+	).toBe("inaccessible");
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async (path) => {
+				if (path === "/proc/42/fd/3") throw errno("EACCES");
+				return "/";
+			},
+			readdir: async () => ["3", "4"],
+		}),
+	).toBe("inaccessible");
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async (path) => (path === "/proc/42/fd/4" ? "/tmp/worktree-abc/src/file.ts" : "/"),
+			readdir: async () => ["3", "4"],
+		}),
+	).toBe("match");
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async () => "/tmp/home",
+			readdir: async () => ["3"],
+		}),
+	).toBe("clear");
+});
+
+test("inaccessible pre-existing processes must prove path state clear before writer exclusion", async () => {
+	const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+	const rows = [
+		{ pid: 100, ppid: 1, pgid: 100, uid, stat: "S" },
+		{ pid: 200, ppid: 1, pgid: 200, uid, stat: "S" },
+	];
+	const seen: number[] = [];
+	expect(
+		await hostWritersContained(100, "scope", ["/tmp/worktree"], {
+			rows,
+			scopeState: async (pid) => {
+				seen.push(pid);
+				return "inaccessible";
+			},
+			pathState: async () => "clear",
+		}),
+	).toBe(true);
+	expect(seen).toContain(200);
+	expect(
+		await hostWritersContained(100, "scope", ["/tmp/worktree"], {
+			rows,
+			scopeState: async () => "inaccessible",
+			pathState: async () => "inaccessible",
+		}),
+	).toBe(false);
+	expect(
+		await hostWritersContained(100, "scope", ["/tmp/worktree"], {
+			rows,
+			scopeState: async () => "clear",
+			pathState: async (pid) => (pid === 200 ? "match" : "clear"),
+		}),
+	).toBe(false);
+	expect(
+		await hostWritersContained(100, "scope", ["/tmp/worktree"], {
+			rows,
+			scopeState: async () => "clear",
+			pathState: async () => "unreadable",
+		}),
+	).toBe(false);
 });
 
 test("reusing a pre-feature live host refreshes its principal credential via idle close and resume", async () => {
@@ -2197,6 +2309,21 @@ test("fetchAssistantSince with preferSpoken skips a trailing silent row and hono
 			row(4_000, "[SILENT]"),
 		];
 		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("the real answer");
+		// A trailing silent reply that carries a MEDIA directive is deliverable, not skipped for an earlier row.
+		items = [row(1_000, "interim"), row(2_000, "[SILENT] routine note\nMEDIA:/absolute/report.txt")];
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe(
+			"[SILENT] routine note\nMEDIA:/absolute/report.txt",
+		);
+		// A silent reply with no attachment stays silent and is still skipped for the earlier spoken row.
+		items = [row(1_000, "interim"), row(2_000, "[SILENT] routine note")];
+		expect((await port.fetchAssistantSince({ ...target, preferSpoken: true }))?.text).toBe("interim");
+		items = [
+			row(-60_000, "before the turn"),
+			row(1_000, "interim"),
+			row(2_000, "the real answer"),
+			row(3_000, "nothing to add.\n\n[SILENT]"),
+			row(4_000, "[SILENT]"),
+		];
 		// Without the preference the newest row wins, silent or not (unchanged contract).
 		expect((await port.fetchAssistantSince(target))?.text).toBe("[SILENT]");
 		// Only silent rows since the floor: the silent row is still reported, never an older turn's answer.

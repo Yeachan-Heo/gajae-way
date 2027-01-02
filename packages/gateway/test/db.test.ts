@@ -623,6 +623,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 				[73],
 				[74],
 				[75],
+				[76],
 			]);
 		} finally {
 			migrated.close();

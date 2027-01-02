@@ -3,7 +3,13 @@ import { join } from "node:path";
 import { acquireLease, clearGatewayStoppingMarker, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 import { isCliEngine } from "@gajae-gateway/protocol";
 
-import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, DEFAULT_WORK_MAX_LANES, loadConfig } from "./config";
+import {
+	type ConfigOverrides,
+	DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+	DEFAULT_WORK_MAX_LANES,
+	loadConfig,
+	runtimePoolSize,
+} from "./config";
 import { DeliveryService } from "./delivery/delivery";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
 import { seedDefaultMonitors } from "./monitors/defaults";
@@ -147,7 +153,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				liveOutageLimitMs: options.broker?.liveOutageLimitMs,
 				onLiveOutageExceeded: options.broker?.onLiveOutageExceeded,
 				log: options.broker?.log,
-				maxPoolSize: config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+				maxPoolSize: runtimePoolSize(config),
 				onUnavailable: (at) => {
 					sloRecorder?.note("broker_unavailable", at);
 					options.broker?.onUnavailable?.(at);
@@ -187,7 +193,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				pinnedVersion,
 				// The effective host cap (persona default when unset), so the CLI pool
 				// is never smaller than the session hosts it serves.
-				maxPoolSize: config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+				maxPoolSize: runtimePoolSize(config),
 				onUnavailable: (at) => {
 					sloRecorder?.note("broker_unavailable", at);
 					options.broker?.onUnavailable?.(at);
@@ -240,7 +246,17 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 					}),
 					database,
 				);
-			const ledger = new DeliveryService(database);
+			const secretGuard = new SecretGuard({
+				// SecretGuard's GJC database source stays tied to the configured GJC agent
+				// directory independently of broker authority (a CLI engine's agentDir is
+				// its stateDir, not the GJC agentDir holding credentials).
+				...secretSourcesFromEnv(process.env, config.gjc.agentDir, config.home),
+				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
+			});
+			const ledger = new DeliveryService(database, (text) => secretGuard.redactProgress(text).text);
+			// Repair settled cross-post projections before the first prune can drop
+			// their ledger rows; the quarantined captures purge on memory startup.
+			ledger.repairSettledPostProjections();
 			// Holds escalated by an older gateway have no retention link yet; link
 			// them before the first prune, or a confirmed notice near the cutoff is
 			// lost before persona recovery gets to it.
@@ -257,13 +273,6 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			const supervisor = broker;
 			const maxLiveHosts = config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS;
 			const maxWorkLanes = config.work?.maxLanes ?? DEFAULT_WORK_MAX_LANES;
-			const secretGuard = new SecretGuard({
-				// SecretGuard's GJC database source stays tied to the configured GJC agent
-				// directory independently of broker authority (a CLI engine's agentDir is
-				// its stateDir, not the GJC agentDir holding credentials).
-				...secretSourcesFromEnv(process.env, config.gjc.agentDir, config.home),
-				sessionPrincipalVerifier: (candidate) => verifySessionPrincipalToken(database, candidate) !== undefined,
-			});
 			let sessionPort: SessionPort;
 			if (isCliEngine(engine) && cliClient) {
 				sessionPort = createCliSessionPort(engine, config, {

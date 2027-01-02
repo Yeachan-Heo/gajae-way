@@ -160,6 +160,62 @@ test("a handoff from A to B runs exactly one turn in B, answered in B, and A get
 	expect(pointer[0]).not.toContain("please triage the relay");
 });
 
+test("a handoff whose note leads with [SILENT] is not dispatched", async () => {
+	const { client, turns, database } = await gateway({
+		[KEY_A]: () => "[HANDOFF:gajae-way-dev] [SILENT] do not relay this [HANDOFFDONE]",
+	});
+	say(client, A, "m1", "work item");
+	await settle();
+
+	expect(turns.map((turn) => turn.originKey)).toEqual([KEY_A]);
+	expect(delivered(client, "chan-b")).toEqual([]);
+	expect(delivered(client, "chan-a")).toEqual([]);
+	expect(database.outbox.rows()).toHaveLength(0);
+});
+
+test("a handoff whose note leads with [SILENT] keeps unrelated visible handoffs", async () => {
+	const { client, turns } = await gateway({
+		[KEY_A]: () =>
+			"Local analysis.\n[HANDOFF:gajae-way-dev] [SILENT] hidden task [HANDOFFDONE]\n[HANDOFF:ops] please triage the alert [HANDOFFDONE]",
+		[KEY_C]: () => "Handled.",
+	});
+	say(client, A, "m1", "work item");
+	await settle();
+
+	expect(turns.filter((turn) => turn.originKey === KEY_B)).toHaveLength(0);
+	const opsTurns = turns.filter((turn) => turn.originKey === KEY_C);
+	expect(opsTurns).toHaveLength(1);
+	expect(opsTurns[0]?.text ?? "").toContain("please triage the alert");
+	expect(opsTurns[0]?.text ?? "").not.toContain("[SILENT]");
+	const deliveredA = delivered(client, "chan-a");
+	expect(deliveredA.some((text) => text.includes("Local analysis."))).toBe(true);
+	expect(deliveredA.some((text) => text.includes("ops"))).toBe(true);
+	expect(deliveredA.some((text) => text.includes("hidden task") || text.includes("[SILENT]"))).toBe(false);
+});
+
+test("same-target handoff blocks apply silence before merging in either order", async () => {
+	const { client, turns } = await gateway({
+		[KEY_A]: () =>
+			"[HANDOFF:gajae-way-dev] first visible [HANDOFFDONE]\n[HANDOFF:gajae-way-dev] [SILENT] hidden second [HANDOFFDONE]\n[HANDOFF:ops] [SILENT] hidden third [HANDOFFDONE]\n[HANDOFF:ops] fourth visible [HANDOFFDONE]",
+		[KEY_B]: () => "Got B.",
+		[KEY_C]: () => "Got C.",
+	});
+	say(client, A, "m1", "work item");
+	await settle();
+
+	const targetTurns = (key: string) => turns.filter((turn) => turn.originKey === key);
+	const bTurns = targetTurns(KEY_B);
+	expect(bTurns).toHaveLength(1);
+	expect(bTurns[0]?.text ?? "").toContain("first visible");
+	expect(bTurns[0]?.text ?? "").not.toContain("hidden second");
+	expect(bTurns[0]?.text ?? "").not.toContain("[SILENT]");
+	const cTurns = targetTurns(KEY_C);
+	expect(cTurns).toHaveLength(1);
+	expect(cTurns[0]?.text ?? "").toContain("fourth visible");
+	expect(cTurns[0]?.text ?? "").not.toContain("hidden third");
+	expect(cTurns[0]?.text ?? "").not.toContain("[SILENT]");
+});
+
 test("live locale reload changes handoff fallback without overriding English requests", async () => {
 	const { client, config } = await gateway({ [KEY_A]: () => "[HANDOFF:nowhere]\nplease take this" });
 	async function reload(id: string, locale?: "ko") {
@@ -319,6 +375,9 @@ test("post and send blocks become [POST:] parts in place; an unclosed one ends a
 	});
 	// An empty post carries nothing to send.
 	expect(extractRoutingBlocks("hi [POST:a] [POSTDONE]").text).toBe("hi");
+	// A fenced [BREAK] example does not end an unclosed post block.
+	const fencedPost = "[POST:a] 보고\n```text\n[BREAK]\n[SILENT]\n```\n로컬 설명";
+	expect(extractRoutingBlocks(fencedPost)).toEqual({ text: fencedPost, handoffs: [] });
 });
 
 test("tokens quoted in code are text", () => {
