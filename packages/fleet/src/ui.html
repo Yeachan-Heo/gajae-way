@@ -371,7 +371,17 @@ function connectApi(node, path) {
 	const add = () => node.replaceChildren(form("연결", [
 		field("주소", "", { name: "baseUrl", type: "url", placeholder: "https://api.example.com/v1" }), field("API 키", "", { name: "apiKey", type: "password" }),
 		choice("형식", "format", Object.entries(FORMATS)), field("모델 이름", "비워 두면 목록에서 골라요. Anthropic 호환은 꼭 필요해요.", { name: "model", required: false }),
-	], async (values) => { const { id } = await api("vault", { kind: "api", label: new URL(values.baseUrl).host.slice(0, 80), ...values }); await use(id); }));
+	], async (values) => {
+		// One host can have several keys or models, so each gets a label of its own.
+		const host = new URL(values.baseUrl).host.slice(0, 70);
+		const taken = new Set(state.vault.filter((entry) => entry.kind === "api").map((entry) => entry.label));
+		let label = host;
+		for (let number = 2; taken.has(label); number++) label = `${host} · ${number}`;
+		const { id } = await api("vault", { kind: "api", label, ...values });
+		// One that did not work is not kept, so a corrected key can be tried right away.
+		try { await api(`${path}/api`, { credential: id }); } catch (error) { await api(`vault/${id}/delete`, {}); throw error; }
+		await brainReady(node, path);
+	}));
 	if (!saved.length) return add();
 	node.replaceChildren(form("연결", [choice("저장된 API", "credential", saved.map((entry) => [entry.id, entry.label]))], ({ credential }) => use(credential)), el("div", { className: "actions" }, button("다른 API 추가", add, "quiet")));
 }
