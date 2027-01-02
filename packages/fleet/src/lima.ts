@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { appendFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { type KubeOwnershipStore, MemoryOwnership, type OwnedGajae } from "./kube";
@@ -47,12 +48,21 @@ export class LimaRuntime implements GajaeRuntime {
 	}
 
 	/**
-	 * The macOS app removes Lima's external krunkit driver, and a user's
-	 * `_config/default.yaml` can select it for instance YAMLs without `vmType`.
-	 * Pin the driver built into limactl; an `override.yaml` vmType still wins in Lima.
+	 * The macOS app ships without Lima's external krunkit driver, but a user's
+	 * `_config/default.yaml` can select it for every VM whose own config names no `vmType`.
+	 * limactl then fails to load the VM before it applies `--vm-type`, so a VM made before the
+	 * base was pinned gets the built-in driver in its config. Both drivers use raw disks.
+	 * VMs that load are left alone: one made with qemu has a qcow2 disk, which vz refuses.
 	 */
-	#vmType(): readonly string[] {
-		return this.platform === "darwin" ? ["--vm-type=vz"] : [];
+	async #replaceMissingDriver(target: string): Promise<void> {
+		if (this.platform !== "darwin") return;
+		const format = "{{.Dir}}{{range .Errors}}\n{{.}}{{end}}";
+		const output = await mustRun(this.run, [this.limactl, "list", "--format", format, target]);
+		if (!output.includes("vmType `krunkit` is not a registered driver")) return;
+		const config = join(output.slice(0, output.indexOf("\n")), "lima.yaml");
+		// A driver named in the VM's own config is the user's choice.
+		if (/^vmType:/m.test(await Bun.file(config).text())) return;
+		await appendFile(config, "\nvmType: vz\n");
 	}
 
 	async list(): Promise<readonly Gajae[]> {
@@ -123,7 +133,8 @@ export class LimaRuntime implements GajaeRuntime {
 				this.limactl,
 				"start",
 				"--tty=false",
-				...this.#vmType(),
+				// Built into limactl, whatever driver the user's Lima defaults select.
+				...(this.platform === "darwin" ? ["--vm-type=vz"] : []),
 				`--name=${building}`,
 				"--cpus=2",
 				"--memory=4",
@@ -167,11 +178,11 @@ export class LimaRuntime implements GajaeRuntime {
 		const attempt = randomUUID();
 		await this.ownership.set(name, { attempt });
 		try {
+			await this.#replaceMissingDriver(this.baseInstance);
 			await mustRun(this.run, [
 				this.limactl,
 				"clone",
 				"--tty=false",
-				...this.#vmType(),
 				`--cpus=${size.cpus}`,
 				`--memory=${size.memoryGiB}`,
 				`--disk=${size.diskGiB}`,
@@ -204,7 +215,8 @@ export class LimaRuntime implements GajaeRuntime {
 
 	async start(name: string): Promise<void> {
 		await this.#requireOwned(name);
-		await mustRun(this.run, [this.limactl, "start", "--tty=false", ...this.#vmType(), instance(name)]);
+		await this.#replaceMissingDriver(instance(name));
+		await mustRun(this.run, [this.limactl, "start", "--tty=false", instance(name)]);
 	}
 
 	async stop(name: string): Promise<void> {

@@ -30,8 +30,7 @@ curl -fsSL --retry 3 -o "$TMP/SHA256SUMS" "$RELEASE/SHA256SUMS"
 (cd "$TMP" && grep " \*\{0,1\}${LIMA}\$" SHA256SUMS | shasum -a 256 -c -)
 tar -xzf "$TMP/$LIMA" -C "$RESOURCES/lima"
 # External helpers (krunkit driver, MCP server). Notarization rejects a bundle that contains
-# executables without a Developer ID signature. The fleet requests `vz`, which is built into
-# limactl.
+# executables without a Developer ID signature. The fleet uses `vz`, which is built into limactl.
 rm -rf "$RESOURCES/lima/libexec"
 
 cd "$ROOT"

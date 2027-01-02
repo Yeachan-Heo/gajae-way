@@ -1,5 +1,14 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { contextKubectl, KubeRuntime, MemoryOwnership } from "../src/kube";
@@ -51,47 +60,105 @@ test("lima lists only the VMs this app owns", async () => {
 	expect(await new LimaRuntime("gajaebase", recorder("").run, "limactl", ownership).list()).toEqual([]);
 });
 
-async function limaLifecycle(platform: NodeJS.Platform) {
-	const instances = new Set<string>();
+/** A limactl whose VMs live in a temporary folder and load like Lima 2.2.0 without krunkit. */
+function fakeLima(defaultDriver: string) {
+	const home = mkdtempSync(join(tmpdir(), "lima-home-"));
 	const calls: (readonly string[])[] = [];
+	const config = (name: string) => join(home, name, "lima.yaml");
+	const add = (name: string, yaml: string) => {
+		mkdirSync(join(home, name));
+		writeFileSync(config(name), yaml);
+	};
+	const driver = (name: string) => /^vmType: (.*)$/m.exec(readFileSync(config(name), "utf8"))?.[1] ?? defaultDriver;
 	const run: CommandRunner = async (command) => {
 		calls.push(command);
-		const verb = command[1];
-		if (verb === "list") return { exitCode: 0, stdout: [...instances].join("\n"), stderr: "" };
+		const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+		const last = command.at(-1) ?? "";
+		const source = command.at(-2) ?? "";
 		const named = command.find((argument) => argument.startsWith("--name="))?.slice("--name=".length);
-		if (verb === "start") instances.add(named ?? command.at(-1) ?? "");
-		if (verb === "rename") {
-			instances.delete(command.at(-2) ?? "");
-			instances.add(command.at(-1) ?? "");
+		const broken = (name: string) => driver(name) === "krunkit";
+		switch (command[1]) {
+			case "list": {
+				if (command[3] === "{{.Name}}") return ok(readdirSync(home).join("\n"));
+				const error = `\nfailed to resolve vm for ${config(last)}\nvmType \`krunkit\` is not a registered driver`;
+				return ok(`${join(home, last)}${broken(last) ? error : ""}\n`);
+			}
+			case "start": {
+				const type = command.find((argument) => argument.startsWith("--vm-type="))?.slice("--vm-type=".length);
+				if (named) add(named, type ? `cpus: 2\nvmType: ${type}\n` : "cpus: 2\n");
+				// The flag does not help a VM whose config fails to load.
+				return broken(named ?? last) ? { exitCode: 1, stdout: "", stderr: "configuration errors" } : ok();
+			}
+			case "rename":
+				renameSync(join(home, source), join(home, last));
+				return ok();
+			case "clone":
+				if (broken(source)) return { exitCode: 2, stdout: "", stderr: "panic" };
+				add(last, readFileSync(config(source), "utf8"));
+				return ok();
+			default:
+				return ok();
 		}
-		if (verb === "clone") instances.add(command.at(-1) ?? "");
-		if (verb === "delete") instances.delete(command.at(-1) ?? "");
-		return { exitCode: 0, stdout: "", stderr: "" };
 	};
 	const ownership = new MemoryOwnership();
-	const lima = new LimaRuntime("gajaebase", run, "limactl", ownership, undefined, platform);
-	await lima.create("red", SIZE);
-	await ownership.set("blue", { attempt: "existing" });
-	await lima.start("blue");
-	return calls;
+	const lima = (platform: NodeJS.Platform) =>
+		new LimaRuntime("gajaebase", run, "limactl", ownership, undefined, platform);
+	const read = (name: string) => readFileSync(config(name), "utf8");
+	return { add, calls, lima, ownership, read, remove: () => rmSync(home, { recursive: true }) };
 }
 
-test("lima pins macOS VMs to vz for the base build, clones, and starts", async () => {
-	const calls = await limaLifecycle("darwin");
-	const starts = calls.filter((call) => call[1] === "start");
-	expect(starts).toHaveLength(3);
-	expect(starts.every((call) => call.includes("--vm-type=vz"))).toBe(true);
-	const clones = calls.filter((call) => call[1] === "clone");
-	expect(clones).toHaveLength(1);
-	expect(clones.every((call) => call.includes("--vm-type=vz"))).toBe(true);
+test("lima builds the macOS base with vz, and its clones keep it", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		await fake.lima("darwin").create("red", SIZE);
+		expect(fake.read("gajae-red")).toContain("vmType: vz");
+	} finally {
+		fake.remove();
+	}
 });
 
-test("lima leaves the vm type to limactl outside macOS", async () => {
-	const calls = await limaLifecycle("linux");
-	expect(
-		calls.filter((call) => call[1] === "start" || call[1] === "clone").some((call) => call.includes("--vm-type=vz")),
-	).toBe(false);
-	expect(calls.some((call) => call.some((argument) => argument.startsWith("--vm-type")))).toBe(false);
+test("lima starts and clones macOS VMs that were made while krunkit was the default", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		fake.add("gajaebase", "cpus: 2");
+		fake.add("gajae-blue", "cpus: 2");
+		await fake.ownership.set("blue", { attempt: "existing" });
+		const lima = fake.lima("darwin");
+		await lima.start("blue");
+		await lima.start("blue");
+		expect(fake.read("gajae-blue")).toBe("cpus: 2\nvmType: vz\n");
+		await lima.create("red", SIZE);
+		expect(fake.read("gajae-red")).toBe("cpus: 2\nvmType: vz\n");
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima keeps the driver of macOS VMs that load, and one named in the VM's own config", async () => {
+	const fake = fakeLima("qemu");
+	try {
+		fake.add("gajae-blue", "cpus: 2\n");
+		fake.add("gajae-own", "vmType: krunkit\n");
+		for (const name of ["blue", "own"]) await fake.ownership.set(name, { attempt: "existing" });
+		await fake.lima("darwin").start("blue");
+		expect(fake.read("gajae-blue")).toBe("cpus: 2\n");
+		await expect(fake.lima("darwin").start("own")).rejects.toThrow("configuration errors");
+		expect(fake.read("gajae-own")).toBe("vmType: krunkit\n");
+		expect(fake.calls.flat().filter((argument) => argument.startsWith("--vm-type"))).toEqual([]);
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima leaves the driver to limactl outside macOS", async () => {
+	const fake = fakeLima("qemu");
+	try {
+		await fake.lima("linux").create("red", SIZE);
+		expect(fake.read("gajae-red")).toBe("cpus: 2\n");
+		expect(fake.calls.filter((call) => call[1] === "list" && call[3] !== "{{.Name}}")).toEqual([]);
+	} finally {
+		fake.remove();
+	}
 });
 
 test("lima refuses to operate on an unmarked prefix collision", async () => {

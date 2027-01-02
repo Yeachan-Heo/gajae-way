@@ -12,7 +12,7 @@
 - **cli,relay**: Give new Slack apps and Discord invites the permissions of a human teammate by default, such as joining and creating channels, starting threads, pinning, and inviting people, without workspace or server administration. Existing Slack apps need a manifest update and reinstall, and existing Discord bots need the new invite link
 
 ### Fixes
-- **fleet**: Pin local macOS Lima VMs to `vz` when building the base, cloning, and starting, so removing the krunkit driver from the macOS app does not break instances whose Lima `default.yaml` selects krunkit
+- **fleet**: Create and start local macOS VMs when the user's Lima `default.yaml` selects krunkit, a driver the app does not include; new VMs use `vz`, and existing ones that no longer load switch to it
 - **cli**: Include View Channel and Attach Files in the Discord invite link; the link requested voice activity detection instead of Attach Files
 
 ## [0.7.2] - 2026-12-31
