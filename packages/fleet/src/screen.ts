@@ -7,7 +7,29 @@ import startScript from "./screen/start.sh" with { type: "text" };
 import stopScript from "./screen/stop.sh" with { type: "text" };
 import wallpaper from "./screen/wallpaper.png" with { type: "file" };
 
-/** Ties a start to the stop counter it saw before installing; a later stop cancels its launch. */
+interface ScreenStart {
+	cancelled: boolean;
+}
+
+/**
+ * Starts in flight in this process, keyed by runtime and gajae. A stop on the same runtime
+ * synchronously cancels every start registered before it, including one that has not yet read
+ * the guest stop counter. Starts in another process are not in this map: the guest counter
+ * still orders a stop from another process that lands after that start took its snapshot, but
+ * a start in another process delayed before its snapshot cannot be ordered by local state.
+ */
+const starting = new WeakMap<GajaeRuntime, Map<string, Set<ScreenStart>>>();
+
+function startsOf(runtime: GajaeRuntime): Map<string, Set<ScreenStart>> {
+	let starts = starting.get(runtime);
+	if (!starts) {
+		starts = new Map();
+		starting.set(runtime, starts);
+	}
+	return starts;
+}
+
+/** Reads the guest stop counter; start.sh launches only while it still matches. A later stop advances it. */
 async function recordStops(runtime: GajaeRuntime, name: string): Promise<string> {
 	const result = await runtime.exec(name, ["sh", "-c", `${GUEST_PATH}${recordScript}`]);
 	if (result.exitCode !== 0)
@@ -22,24 +44,44 @@ async function recordStops(runtime: GajaeRuntime, name: string): Promise<string>
 
 /** Installs the gajae's desktop when it is missing and starts it. The first time takes minutes. */
 export async function startScreen(runtime: GajaeRuntime, name: string): Promise<void> {
-	const stops = await recordStops(runtime, name);
-	const steps = [
-		{ step: "installing the screen", script: installScript, stdin: "" },
-		{
-			step: "starting the screen",
-			script: 'base64 -d | sh -c "$1" sh "$2"',
-			stdin: Buffer.from(await Bun.file(wallpaper).arrayBuffer()).toString("base64"),
-		},
-	];
-	for (const { step, script, stdin } of steps) {
-		const result = await runtime.exec(name, ["sh", "-c", `${GUEST_PATH}${script}`, "sh", startScript, stops], stdin);
-		if (result.exitCode !== 0)
-			throw new Error(`${step} failed: ${result.stderr.trim().slice(-1000) || `exit ${result.exitCode}`}`);
+	// Registered before the first await, so a stop on this runtime cancels a delayed start.
+	const run: ScreenStart = { cancelled: false };
+	const starts = startsOf(runtime);
+	let active = starts.get(name);
+	if (!active) {
+		active = new Set();
+		starts.set(name, active);
+	}
+	active.add(run);
+	try {
+		const stops = await recordStops(runtime, name);
+		if (run.cancelled) return;
+		const steps = [
+			{ step: "installing the screen", script: installScript, stdin: "" },
+			{
+				step: "starting the screen",
+				script: 'base64 -d | sh -c "$1" sh "$2"',
+				stdin: Buffer.from(await Bun.file(wallpaper).arrayBuffer()).toString("base64"),
+			},
+		];
+		for (const { step, script, stdin } of steps) {
+			if (run.cancelled) return;
+			const result = await runtime.exec(name, ["sh", "-c", `${GUEST_PATH}${script}`, "sh", startScript, stops], stdin);
+			if (result.exitCode !== 0)
+				throw new Error(`${step} failed: ${result.stderr.trim().slice(-1000) || `exit ${result.exitCode}`}`);
+		}
+	} finally {
+		active.delete(run);
+		if (active.size === 0) starts.delete(name);
 	}
 }
 
 /** Ends the desktop and its browser. Logins stay in the browser's profile. */
 export async function stopScreen(runtime: GajaeRuntime, name: string): Promise<void> {
+	// Cancels starts already registered on this runtime; the guest counter still covers stops
+	// from another fleet process once a start has taken its snapshot.
+	const active = startsOf(runtime).get(name);
+	for (const run of active ?? []) run.cancelled = true;
 	const result = await runtime.exec(name, ["sh", "-c", `${GUEST_PATH}${stopScript}`]);
 	if (result.exitCode !== 0)
 		throw new Error(`stopping the screen failed: ${result.stderr.trim().slice(-1000) || `exit ${result.exitCode}`}`);

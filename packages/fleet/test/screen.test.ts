@@ -1,5 +1,14 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GUEST_PATH } from "../src/login";
@@ -125,7 +134,7 @@ const guestTest = test.skipIf(process.platform !== "linux");
 const runStartScript = (runtime: GajaeRuntime, stops: string) =>
 	runtime.exec("red", ["sh", "-c", `${GUEST_PATH}${startScript}`, "sh", stops], "");
 
-// The host holds each guest step in a gate so another fleet process can interleave.
+// The host holds each guest step in a gate so a stop or another fleet process can interleave.
 function gated(exec: ReturnType<typeof setup>["exec"], marker: string) {
 	let reached!: () => void;
 	let release!: () => void;
@@ -192,6 +201,18 @@ guestTest("stopping from another process between the install and the launch canc
 	expect(launched()).toBe("");
 });
 
+guestTest("stopping before the start reads the counter cancels the launch", async () => {
+	const { browsers, exec, launched } = setup();
+	writeFileSync(join(browsers, ".complete"), "");
+	const { runtime, at, release } = gated(exec, "Prints the stop counter");
+	const starting = startScreen(runtime, "red");
+	await at;
+	await stopScreen(runtime, "red");
+	release();
+	await starting;
+	expect(launched()).toBe("");
+});
+
 guestTest("the start script refuses to launch when the stop counter changed", async () => {
 	const { home, browsers, runtime, launched } = setup();
 	writeFileSync(join(browsers, ".complete"), "");
@@ -223,8 +244,8 @@ guestTest("a missing or unreadable stop counter is treated as zero", async () =>
 	expect(missing.exitCode).toBe(0);
 	expect(launched()).toContain("Xvnc");
 
-	writeFileSync(counter, "7\n");
-	chmodSync(counter, 0o000);
+	// A dangling symlink cannot be read even by root, unlike a mode-000 file.
+	symlinkSync(join(root, "missing-counter"), counter);
 	await stopScreen(runtime, "red");
 	expect(readFileSync(counter, "utf8").trim()).toBe("1");
 
