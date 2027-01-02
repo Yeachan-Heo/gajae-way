@@ -41,8 +41,18 @@ export class LimaRuntime implements GajaeRuntime {
 		readonly limactl = "limactl",
 		readonly ownership: KubeOwnershipStore = new MemoryOwnership(),
 		readonly lockPath?: string,
+		readonly platform: NodeJS.Platform = process.platform,
 	) {
 		if (baseInstance.startsWith(PREFIX)) throw new Error(`base instance must not start with ${PREFIX}`);
+	}
+
+	/**
+	 * The macOS app removes Lima's external krunkit driver, and a user's
+	 * `_config/default.yaml` can select it for instance YAMLs without `vmType`.
+	 * Pin the driver built into limactl; an `override.yaml` vmType still wins in Lima.
+	 */
+	#vmType(): readonly string[] {
+		return this.platform === "darwin" ? ["--vm-type=vz"] : [];
 	}
 
 	async list(): Promise<readonly Gajae[]> {
@@ -113,6 +123,7 @@ export class LimaRuntime implements GajaeRuntime {
 				this.limactl,
 				"start",
 				"--tty=false",
+				...this.#vmType(),
 				`--name=${building}`,
 				"--cpus=2",
 				"--memory=4",
@@ -160,6 +171,7 @@ export class LimaRuntime implements GajaeRuntime {
 				this.limactl,
 				"clone",
 				"--tty=false",
+				...this.#vmType(),
 				`--cpus=${size.cpus}`,
 				`--memory=${size.memoryGiB}`,
 				`--disk=${size.diskGiB}`,
@@ -192,7 +204,7 @@ export class LimaRuntime implements GajaeRuntime {
 
 	async start(name: string): Promise<void> {
 		await this.#requireOwned(name);
-		await mustRun(this.run, [this.limactl, "start", "--tty=false", instance(name)]);
+		await mustRun(this.run, [this.limactl, "start", "--tty=false", ...this.#vmType(), instance(name)]);
 	}
 
 	async stop(name: string): Promise<void> {

@@ -51,6 +51,49 @@ test("lima lists only the VMs this app owns", async () => {
 	expect(await new LimaRuntime("gajaebase", recorder("").run, "limactl", ownership).list()).toEqual([]);
 });
 
+async function limaLifecycle(platform: NodeJS.Platform) {
+	const instances = new Set<string>();
+	const calls: (readonly string[])[] = [];
+	const run: CommandRunner = async (command) => {
+		calls.push(command);
+		const verb = command[1];
+		if (verb === "list") return { exitCode: 0, stdout: [...instances].join("\n"), stderr: "" };
+		const named = command.find((argument) => argument.startsWith("--name="))?.slice("--name=".length);
+		if (verb === "start") instances.add(named ?? command.at(-1) ?? "");
+		if (verb === "rename") {
+			instances.delete(command.at(-2) ?? "");
+			instances.add(command.at(-1) ?? "");
+		}
+		if (verb === "clone") instances.add(command.at(-1) ?? "");
+		if (verb === "delete") instances.delete(command.at(-1) ?? "");
+		return { exitCode: 0, stdout: "", stderr: "" };
+	};
+	const ownership = new MemoryOwnership();
+	const lima = new LimaRuntime("gajaebase", run, "limactl", ownership, undefined, platform);
+	await lima.create("red", SIZE);
+	await ownership.set("blue", { attempt: "existing" });
+	await lima.start("blue");
+	return calls;
+}
+
+test("lima pins macOS VMs to vz for the base build, clones, and starts", async () => {
+	const calls = await limaLifecycle("darwin");
+	const starts = calls.filter((call) => call[1] === "start");
+	expect(starts).toHaveLength(3);
+	expect(starts.every((call) => call.includes("--vm-type=vz"))).toBe(true);
+	const clones = calls.filter((call) => call[1] === "clone");
+	expect(clones).toHaveLength(1);
+	expect(clones.every((call) => call.includes("--vm-type=vz"))).toBe(true);
+});
+
+test("lima leaves the vm type to limactl outside macOS", async () => {
+	const calls = await limaLifecycle("linux");
+	expect(
+		calls.filter((call) => call[1] === "start" || call[1] === "clone").some((call) => call.includes("--vm-type=vz")),
+	).toBe(false);
+	expect(calls.some((call) => call.some((argument) => argument.startsWith("--vm-type")))).toBe(false);
+});
+
 test("lima refuses to operate on an unmarked prefix collision", async () => {
 	const { calls, run } = recorder();
 	const lima = new LimaRuntime("gajaebase", run, "limactl", new MemoryOwnership());
