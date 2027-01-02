@@ -42,6 +42,13 @@ Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy mod
 curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
 ```
 
+It installs the latest release into `/Applications` and opens it (macOS 14+). Run the same line again to update. To install from a source checkout (needs Bun and the Xcode Command Line Tools):
+
+```sh
+bun install && sh scripts/build-macos-app.sh
+GAJAE_APP_URL="file://$PWD/dist/Gajae-macos-arm64.zip" sh scripts/install-app.sh
+```
+
 > **Existing configuration:** `gajaeway up` forwards setup flags (`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`) to setup only when `$GAJAEWAY_HOME/config.json` is missing; with an existing configuration those flags are ignored. To change the configuration, run `gajaeway setup --engine agy --open` first, then `gajaeway up` to start or reconcile the stack.
 
 <details>

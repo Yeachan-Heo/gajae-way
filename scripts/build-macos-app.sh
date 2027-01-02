@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds dist/Gajae.app and dist/Gajae-macos-arm64.zip: the fleet server, a pinned
-# Lima, and a native window. Runs on Apple Silicon macOS.
+# Builds dist/Gajae.app, dist/Gajae-macos-arm64.zip (for scripts/install-app.sh), and
+# dist/Gajae-macos-arm64.dmg (for browser downloads): the fleet server, a pinned Lima,
+# and a native window. Runs on Apple Silicon macOS.
 #
 # The default ad-hoc signature is enough for scripts/install-app.sh, because curl
 # does not quarantine what it downloads. A browser download is quarantined, and
@@ -28,6 +29,9 @@ curl -fsSL --retry 3 -o "$TMP/$LIMA" "$RELEASE/$LIMA"
 curl -fsSL --retry 3 -o "$TMP/SHA256SUMS" "$RELEASE/SHA256SUMS"
 (cd "$TMP" && grep " \*\{0,1\}${LIMA}\$" SHA256SUMS | shasum -a 256 -c -)
 tar -xzf "$TMP/$LIMA" -C "$RESOURCES/lima"
+# Optional helpers the app never runs (krunkit driver, MCP server). Notarization rejects
+# a bundle that contains executables without a Developer ID signature.
+rm -rf "$RESOURCES/lima/libexec"
 
 cd "$ROOT"
 bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
@@ -89,11 +93,24 @@ codesign --force --options runtime "$TIMESTAMP" --sign "$IDENTITY" "$APP"
 codesign --verify --strict "$APP"
 
 ZIP="$ROOT/dist/Gajae-macos-arm64.zip"
-rm -f "$ZIP"
+DMG="$ROOT/dist/Gajae-macos-arm64.dmg"
+rm -f "$ZIP" "$DMG"
 if [ -n "${NOTARY_PROFILE:-}" ]; then
 	ditto -c -k --keepParent "$APP" "$TMP/notarize.zip"
 	xcrun notarytool submit "$TMP/notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait
 	xcrun stapler staple "$APP"
 fi
 ditto -c -k --keepParent "$APP" "$ZIP"
+
+# The app is stapled before it is copied, so it also opens offline once installed.
+mkdir "$TMP/dmg"
+ditto "$APP" "$TMP/dmg/Gajae.app"
+ln -s /Applications "$TMP/dmg/Applications"
+hdiutil create -quiet -volname Gajae -srcfolder "$TMP/dmg" -fs HFS+ -format UDZO "$DMG"
+codesign --force "$TIMESTAMP" --sign "$IDENTITY" "$DMG"
+if [ -n "${NOTARY_PROFILE:-}" ]; then
+	xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+	xcrun stapler staple "$DMG"
+fi
 echo "$ZIP"
+echo "$DMG"
