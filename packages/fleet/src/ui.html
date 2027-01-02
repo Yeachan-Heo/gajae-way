@@ -254,7 +254,8 @@ function gajaeView(gajae) {
 	const remove = button("삭제", () => (gajae.state === "failed" || confirm(`${gajae.name}을(를) 삭제할까요? 기억과 파일이 모두 사라지고 되돌릴 수 없어요.`)) && run(path, "삭제하는 중…", () => api(`${path}/delete`, {})), "quiet");
 	const screen = detail?.ready && button("화면", () => { location.href = `/viewer#${token}/${path.slice("gajaes/".length)}`; });
 	const power = gajae.state === "running" ? button("끄기", () => run(path, "끄는 중…", () => api(`${path}/stop`, {})))
-		: gajae.state === "stopped" ? button("켜기", () => run(path, "켜는 중…", () => api(`${path}/start`, {})), "primary") : undefined;
+		: gajae.state === "stopped" ? button("켜기", () => run(path, "켜는 중…", () => api(`${path}/start`, {})), "primary")
+		: gajae.state === "broken" ? button("복구", () => run(path, "복구하는 중…", () => api(`${path}/start`, {})), "primary") : undefined;
 	const failure = gajae.state === "running" ? failures.get(path) : undefined;
 	const remake = (gajae.state === "failed" || failure?.includes("never finished")) && button("다시 만들기", () => run(path, "다시 만드는 중…", async () => { await api(`${path}/delete`, {}); await api(`gajaes/${gajae.place}`, { name: gajae.name, engine: engines.get(path) ?? "gjc" }); }), "primary");
 	if (!detail || detail.ready) waitingSince.delete(path);

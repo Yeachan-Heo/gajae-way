@@ -13,6 +13,7 @@
 - **cli,relay**: Give new Slack apps and Discord invites the permissions of a human teammate by default, such as joining and creating channels, starting threads, pinning, and inviting people, without workspace or server administration. Existing Slack apps need a manifest update and reinstall, and existing Discord bots need the new invite link
 
 ### Fixes
+- **fleet**: Create and start local macOS VMs when the user's Lima `default.yaml` selects krunkit, a driver the app does not include; new VMs use `vz`, and existing ones that no longer load switch to it
 - **gateway**: End a CLI-engine turn (`agy`, `claude`, `codex`) when its process exits even if a surviving child still holds the output pipes, instead of leaving the conversation busy and failing finished monitor turns with a timeout
 - **gateway**: Deliver a follow-up Claude Code reports before its process exits, instead of dropping everything after its first result; background shell commands still end about five seconds after the reply
 - **gateway**: Measure an `agy` conversation's context by its last model request instead of the usage total of its whole history, which passed the compaction threshold for good after a while: every turn then resent the persona and repeated ineffective compactions moved the conversation to a fresh session

@@ -1,5 +1,16 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import {
+	chmodSync,
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { contextKubectl, KubeRuntime, MemoryOwnership } from "../src/kube";
@@ -51,6 +62,268 @@ test("lima lists only the VMs this app owns", async () => {
 	expect(await new LimaRuntime("gajaebase", recorder("").run, "limactl", ownership).list()).toEqual([]);
 });
 
+/** A limactl whose VMs live in a temporary folder and load like Lima 2.2.0 without krunkit. */
+function fakeLima(defaultDriver: string) {
+	const home = mkdtempSync(join(tmpdir(), "lima-home-"));
+	const calls: (readonly string[])[] = [];
+	const dir = (name: string) => join(home, name);
+	const config = (name: string) => join(home, name, "lima.yaml");
+	const diskBytes = (format: "raw" | "qcow2" | "asif") => {
+		const buffer = Buffer.alloc(512);
+		if (format === "qcow2") Buffer.from("QFI\xfb", "latin1").copy(buffer);
+		if (format === "asif") Buffer.from("shdw").copy(buffer);
+		return buffer;
+	};
+	const add = (name: string, yaml: string, disk?: "raw" | "qcow2" | "asif") => {
+		mkdirSync(join(home, name), { recursive: true });
+		writeFileSync(config(name), yaml);
+		if (disk !== undefined) writeFileSync(join(home, name, "disk"), diskBytes(disk));
+	};
+	const diskFormat = (name: string): "raw" | "qcow2" | "asif" | undefined => {
+		try {
+			const bytes = readFileSync(join(home, name, "disk"));
+			if (bytes.subarray(0, 4).toString("latin1") === "QFI\xfb") return "qcow2";
+			if (bytes.subarray(0, 4).equals(Buffer.from("shdw"))) return "asif";
+			return "raw";
+		} catch {
+			return undefined;
+		}
+	};
+	const driver = (name: string) => {
+		const yaml = readFileSync(config(name), "utf8");
+		try {
+			const parsed = Bun.YAML.parse(yaml) as unknown;
+			if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const value = (parsed as Record<string, unknown>).vmType;
+				if (value !== undefined && value !== null) return String(value);
+			}
+		} catch {}
+		return defaultDriver;
+	};
+	const run: CommandRunner = async (command) => {
+		calls.push(command);
+		const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+		const last = command.at(-1) ?? "";
+		const source = command.at(-2) ?? "";
+		const named = command.find((argument) => argument.startsWith("--name="))?.slice("--name=".length);
+		const broken = (name: string) => driver(name) === "krunkit";
+		switch (command[1]) {
+			case "list": {
+				if (command[3] === "{{.Name}}") return ok(readdirSync(home).join("\n"));
+				const error = `\nfailed to resolve vm for ${config(last)}\nvmType \`krunkit\` is not a registered driver`;
+				return ok(`${join(home, last)}${broken(last) ? error : ""}\n`);
+			}
+			case "start": {
+				const type = command.find((argument) => argument.startsWith("--vm-type="))?.slice("--vm-type=".length);
+				if (named) add(named, type ? `cpus: 2\nvmType: ${type}\n` : "cpus: 2\n");
+				const target = named ?? last;
+				// The flag does not help a VM whose config fails to load, and vz rejects qcow2 disks.
+				if (broken(target)) return { exitCode: 1, stdout: "", stderr: "configuration errors" };
+				if (driver(target) === "vz" && diskFormat(target) === "qcow2")
+					return { exitCode: 1, stdout: "", stderr: "disk format" };
+				return ok();
+			}
+			case "rename":
+				renameSync(join(home, source), join(home, last));
+				return ok();
+			case "clone": {
+				if (broken(source)) return { exitCode: 2, stdout: "", stderr: "panic" };
+				add(last, readFileSync(config(source), "utf8"));
+				try {
+					copyFileSync(join(home, source, "disk"), join(home, last, "disk"));
+				} catch {}
+				return ok();
+			}
+			default:
+				return ok();
+		}
+	};
+	const ownership = new MemoryOwnership();
+	const lima = (platform: NodeJS.Platform) =>
+		new LimaRuntime("gajaebase", run, "limactl", ownership, undefined, platform);
+	const read = (name: string) => readFileSync(config(name), "utf8");
+	const ownBase = async (attempt = "base-owner") => {
+		writeFileSync(join(home, "gajaebase", "gajae-base"), attempt);
+		await ownership.set("__base", { attempt });
+	};
+	return {
+		add,
+		calls,
+		dir,
+		diskFormat,
+		lima,
+		ownBase,
+		ownership,
+		read,
+		remove: () => rmSync(home, { recursive: true }),
+	};
+}
+
+test("lima builds the macOS base with vz, and its clones keep it", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		await fake.lima("darwin").create("red", SIZE);
+		expect(fake.read("gajae-red")).toContain("vmType: vz");
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima starts and clones macOS VMs that were made while krunkit was the default", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		fake.add("gajaebase", "cpus: 2", "raw");
+		await fake.ownBase();
+		fake.add("gajae-blue", "cpus: 2", "raw");
+		await fake.ownership.set("blue", { attempt: "existing" });
+		const lima = fake.lima("darwin");
+		await lima.start("blue");
+		await lima.start("blue");
+		expect(fake.read("gajae-blue")).toBe("cpus: 2\nvmType: vz\n");
+		await lima.create("red", SIZE);
+		expect(fake.read("gajae-red")).toBe("cpus: 2\nvmType: vz\n");
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima keeps a qcow2 VM on qemu instead of switching it to vz", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		fake.add("gajae-blue", "cpus: 2\n", "qcow2");
+		await fake.ownership.set("blue", { attempt: "existing" });
+		await fake.lima("darwin").start("blue");
+		expect(fake.read("gajae-blue")).toBe("cpus: 2\nvmType: qemu\n");
+		expect(fake.diskFormat("gajae-blue")).toBe("qcow2");
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima does not rewrite a qcow2 base to vz before cloning", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		fake.add("gajaebase", "cpus: 2\n", "qcow2");
+		await fake.ownBase();
+		await fake.lima("darwin").create("red", SIZE);
+		expect(fake.read("gajaebase")).toBe("cpus: 2\nvmType: qemu\n");
+		expect(fake.read("gajae-red")).toBe("cpus: 2\nvmType: qemu\n");
+		expect(fake.diskFormat("gajae-red")).toBe("qcow2");
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima leaves an unprovenanced base collision untouched", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		fake.add("gajaebase", "cpus: 2\n", "raw");
+		await fake.ownership.set("__base", { attempt: "stale-owner" });
+		await expect(fake.lima("darwin").create("red", SIZE)).rejects.toThrow("panic");
+		expect(fake.read("gajaebase")).toBe("cpus: 2\n");
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima treats a null vmType as unset when repairing an unavailable default", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		const configs = ["cpus: 2\nvmType: null\n", 'cpus: 2\n"vmType": null\n', "cpus: 2\nvmType:\n"];
+		for (const [index, yaml] of configs.entries()) {
+			const name = `null${index}`;
+			fake.add(`gajae-${name}`, yaml, "raw");
+			await fake.ownership.set(name, { attempt: "existing" });
+			await fake.lima("darwin").start(name);
+			expect(fake.read(`gajae-${name}`)).toBe("cpus: 2\nvmType: vz\n");
+		}
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima leaves the old config when an atomic repair write fails and recovers later", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		fake.add("gajae-blue", "cpus: 2", "raw");
+		await fake.ownership.set("blue", { attempt: "existing" });
+		const instanceDir = fake.dir("gajae-blue");
+		const lock = join(instanceDir, "lima.yaml.lock");
+		writeFileSync(lock, "", { mode: 0o600 });
+		chmodSync(instanceDir, 0o500);
+		try {
+			await expect(fake.lima("darwin").start("blue")).rejects.toThrow();
+		} finally {
+			chmodSync(instanceDir, 0o700);
+		}
+		expect(fake.read("gajae-blue")).toBe("cpus: 2");
+		// A leftover staging file from an interrupted write does not block the next repair.
+		writeFileSync(join(instanceDir, "lima.yaml.interrupted.tmp"), "vmType: ");
+		await fake.lima("darwin").start("blue");
+		expect(fake.read("gajae-blue")).toBe("cpus: 2\nvmType: vz\n");
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima keeps the driver of macOS VMs that load, and one named in the VM's own config", async () => {
+	const fake = fakeLima("qemu");
+	try {
+		fake.add("gajae-blue", "cpus: 2\n");
+		fake.add("gajae-own", "vmType: krunkit\n");
+		for (const name of ["blue", "own"]) await fake.ownership.set(name, { attempt: "existing" });
+		await fake.lima("darwin").start("blue");
+		expect(fake.read("gajae-blue")).toBe("cpus: 2\n");
+		await expect(fake.lima("darwin").start("own")).rejects.toThrow("configuration errors");
+		expect(fake.read("gajae-own")).toBe("vmType: krunkit\n");
+		expect(fake.calls.flat().filter((argument) => argument.startsWith("--vm-type"))).toEqual([]);
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima does not append a duplicate driver when the VM names one with quoted or spaced YAML", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		const configs = ['"vmType": krunkit\n', "'vmType': krunkit\n", "vmType : krunkit\n"];
+		for (const [index, yaml] of configs.entries()) {
+			const name = `own${index}`;
+			fake.add(`gajae-${name}`, yaml);
+			await fake.ownership.set(name, { attempt: "existing" });
+			await expect(fake.lima("darwin").start(name)).rejects.toThrow("configuration errors");
+			expect(fake.read(`gajae-${name}`)).toBe(yaml);
+		}
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima serializes concurrent driver repairs on one VM config", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		fake.add("gajae-blue", "cpus: 2");
+		await fake.ownership.set("blue", { attempt: "existing" });
+		const lima = fake.lima("darwin");
+		await Promise.all([lima.start("blue"), lima.start("blue"), lima.start("blue")]);
+		expect(fake.read("gajae-blue")).toBe("cpus: 2\nvmType: vz\n");
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima leaves the driver to limactl outside macOS", async () => {
+	const fake = fakeLima("qemu");
+	try {
+		await fake.lima("linux").create("red", SIZE);
+		expect(fake.read("gajae-red")).toBe("cpus: 2\n");
+		expect(
+			fake.calls.filter((call) => call[1] === "list" && call[3] === "{{.Dir}}{{range .Errors}}\n{{.}}{{end}}"),
+		).toEqual([]);
+	} finally {
+		fake.remove();
+	}
+});
+
 test("lima refuses to operate on an unmarked prefix collision", async () => {
 	const { calls, run } = recorder();
 	const lima = new LimaRuntime("gajaebase", run, "limactl", new MemoryOwnership());
@@ -72,6 +345,7 @@ test("a name that could become a flag or another object is refused before any co
 });
 
 test("two local gajaes created at once share one base build", async () => {
+	const home = mkdtempSync(join(tmpdir(), "lima-race-"));
 	const instances = new Set<string>();
 	const calls: (readonly string[])[] = [];
 	let builds = 0;
@@ -86,11 +360,15 @@ test("two local gajaes created at once share one base build", async () => {
 	const run: CommandRunner = async (command) => {
 		calls.push(command);
 		const verb = command[1];
-		if (verb === "list") return { exitCode: 0, stdout: [...instances].join("\n"), stderr: "" };
+		if (verb === "list") {
+			if (command[3] === "{{.Dir}}") return { exitCode: 0, stdout: join(home, command.at(-1) ?? ""), stderr: "" };
+			return { exitCode: 0, stdout: [...instances].join("\n"), stderr: "" };
+		}
 		const named = command.find((argument) => argument.startsWith("--name="))?.slice("--name=".length);
 		if (verb === "start") {
 			const name = named ?? command.at(-1) ?? "";
 			instances.add(name);
+			mkdirSync(join(home, name), { recursive: true });
 			if (named !== undefined) {
 				builds += 1;
 				started();
@@ -99,23 +377,38 @@ test("two local gajaes created at once share one base build", async () => {
 			return { exitCode: 0, stdout: "", stderr: "" };
 		}
 		if (verb === "rename") {
-			instances.delete(command.at(-2) ?? "");
-			instances.add(command.at(-1) ?? "");
+			const source = command.at(-2) ?? "";
+			const target = command.at(-1) ?? "";
+			instances.delete(source);
+			instances.add(target);
+			renameSync(join(home, source), join(home, target));
 		}
-		if (verb === "clone") instances.add(command.at(-1) ?? "");
-		if (verb === "delete") instances.delete(command.at(-1) ?? "");
+		if (verb === "clone") {
+			const target = command.at(-1) ?? "";
+			instances.add(target);
+			mkdirSync(join(home, target), { recursive: true });
+		}
+		if (verb === "delete") {
+			const target = command.at(-1) ?? "";
+			instances.delete(target);
+			rmSync(join(home, target), { recursive: true, force: true });
+		}
 		return { exitCode: 0, stdout: "", stderr: "" };
 	};
 	const lima = new LimaRuntime("gajaebase", run);
-	const first = lima.create("red", SIZE);
-	await building;
-	const second = lima.create("blue", SIZE);
-	await Bun.sleep(10);
-	release();
-	await Promise.all([first, second]);
-	expect(builds).toBe(1);
-	expect([...instances].filter((name) => name.startsWith("gajae-")).sort()).toEqual(["gajae-blue", "gajae-red"]);
-	expect(calls.some((call) => call[1] === "delete" && call.includes("gajaebase-building"))).toBe(false);
+	try {
+		const first = lima.create("red", SIZE);
+		await building;
+		const second = lima.create("blue", SIZE);
+		await Bun.sleep(10);
+		release();
+		await Promise.all([first, second]);
+		expect(builds).toBe(1);
+		expect([...instances].filter((name) => name.startsWith("gajae-")).sort()).toEqual(["gajae-blue", "gajae-red"]);
+		expect(calls.some((call) => call[1] === "delete" && call.includes("gajaebase-building"))).toBe(false);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 test("a failed base start removes only its own staging VM", async () => {
@@ -177,31 +470,45 @@ test("a partial lima clone stays listed and deletable", async () => {
 });
 
 test("base preparation builds under a unique staging name", async () => {
+	const home = mkdtempSync(join(tmpdir(), "lima-prepare-"));
 	const instances = new Set<string>(["gajaebase-building"]);
 	const calls: (readonly string[])[] = [];
 	const run: CommandRunner = async (command) => {
 		calls.push(command);
 		const verb = command[1];
-		if (verb === "list") return { exitCode: 0, stdout: [...instances].join("\n"), stderr: "" };
+		if (verb === "list") {
+			if (command[3] === "{{.Dir}}") return { exitCode: 0, stdout: join(home, command.at(-1) ?? ""), stderr: "" };
+			return { exitCode: 0, stdout: [...instances].join("\n"), stderr: "" };
+		}
 		const named = command.find((argument) => argument.startsWith("--name="))?.slice("--name=".length);
-		if (verb === "start" && named !== undefined) instances.add(named);
+		if (verb === "start" && named !== undefined) {
+			instances.add(named);
+			mkdirSync(join(home, named), { recursive: true });
+		}
 		if (verb === "rename") {
-			instances.delete(command.at(-2) ?? "");
-			instances.add(command.at(-1) ?? "");
+			const source = command.at(-2) ?? "";
+			const target = command.at(-1) ?? "";
+			instances.delete(source);
+			instances.add(target);
+			renameSync(join(home, source), join(home, target));
 		}
 		return { exitCode: 0, stdout: "", stderr: "" };
 	};
 	const lima = new LimaRuntime("gajaebase", run);
-	await lima.prepare();
-	const staging = calls
-		.find((call) => call[1] === "start")
-		?.find((arg) => arg.startsWith("--name="))
-		?.slice(7);
-	expect(staging).toStartWith("gajaebase-building-");
-	expect(staging).not.toBe("gajaebase-building");
-	expect(instances.has("gajaebase-building")).toBe(true);
-	expect(instances.has("gajaebase")).toBe(true);
-	expect(calls.some((call) => call[1] === "delete")).toBe(false);
+	try {
+		await lima.prepare();
+		const staging = calls
+			.find((call) => call[1] === "start")
+			?.find((arg) => arg.startsWith("--name="))
+			?.slice(7);
+		expect(staging).toStartWith("gajaebase-building-");
+		expect(staging).not.toBe("gajaebase-building");
+		expect(instances.has("gajaebase-building")).toBe(true);
+		expect(instances.has("gajaebase")).toBe(true);
+		expect(calls.some((call) => call[1] === "delete")).toBe(false);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 test("secrets reach a gajae through stdin only", async () => {
@@ -258,10 +565,14 @@ test("kubernetes state follows replicas and readiness", async () => {
 });
 
 test("lima reports no creation identity and refuses identity-scoped deletion", async () => {
-	const { run } = recorder();
-	const lima = new LimaRuntime("gajaebase", run);
-	expect(await lima.create("red", SIZE)).toBeUndefined();
-	await expect(lima.delete("red", "uid:any")).rejects.toBeInstanceOf(IdentityMismatchError);
+	const fake = fakeLima("krunkit");
+	try {
+		const lima = fake.lima("darwin");
+		expect(await lima.create("red", SIZE)).toBeUndefined();
+		await expect(lima.delete("red", "uid:any")).rejects.toBeInstanceOf(IdentityMismatchError);
+	} finally {
+		fake.remove();
+	}
 });
 
 test("kubernetes template validation follows the creation image across upgrades", async () => {
