@@ -12334,3 +12334,73 @@ test("expired preflight decline keeps its deadline clock when the terminal write
 		await rm(home, { recursive: true, force: true });
 	}
 }, 15_000);
+
+test("a deleted preflight-declined image whose marker write keeps failing still expires after 24 hours", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-declined-deleted-deadline-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const channelId = "preflight-decline-deleted-deadline";
+	const realNow = Date.now;
+	let clock = realNow();
+	const id = snowflakeFromTimestamp(clock - 60_000);
+	const laterId = snowflakeFromTimestamp(clock - 30_000);
+	const message = {
+		id,
+		content: "look at this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: channelId, name: "general", isDMBased: () => false },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	const originalPut = ImageOutbox.prototype.put;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+		admission?: { readonly authorized?: boolean },
+	) {
+		if (
+			entry.messageId === id &&
+			(entry.preflight === "declined" || entry.declined === true || entry.failureAt !== undefined)
+		)
+			throw Object.assign(new Error("EIO: disk full"), { code: "EIO" });
+		return originalPut.call(this, entry, admission);
+	});
+	try {
+		Date.now = () => clock;
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async () => {
+						throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+					},
+				},
+			}),
+			requests,
+			{ [channelId]: { engagement: "open" } },
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "test-db" } } : { engaged: false, turnId: null },
+			async () => ({ images: [image], notice: "" }),
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(message as never, bot, { [channelId]: { engagement: "open" } });
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		await adapter.cursorsFlushed;
+		expect((await loadRecoveryCursors(cursorPath)).attempts[id]?.firstAt).toBeNumber();
+
+		clock += 25 * 60 * 60 * 1000;
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("skip");
+		await bounded(adapter.awaitImagePredecessors(laterId, channelId, channelId), 2_000);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
+	} finally {
+		Date.now = realNow;
+		putSpy.mockRestore();
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 15_000);

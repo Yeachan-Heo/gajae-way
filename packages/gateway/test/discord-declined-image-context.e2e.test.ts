@@ -82,7 +82,7 @@ test("a declined image message stays in the gateway context for the next engaged
 	let preparations = 0;
 	adapter = new ReconnectingGateway(
 		config.socketPath,
-		{ channels: { fetch: async () => undefined } } as never,
+		{ channels: { fetch: async () => ({ messages: { fetch: async () => imageMessage } }) } } as never,
 		{
 			tokenFile: "token",
 			token: "redacted",
@@ -186,7 +186,7 @@ test("a declined image whose context record fails is retried before later messag
 	}) as typeof client.request;
 	adapter = new ReconnectingGateway(
 		config.socketPath,
-		{ channels: { fetch: async () => undefined } } as never,
+		{ channels: { fetch: async () => ({ messages: { fetch: async () => imageMessage } }) } } as never,
 		{
 			tokenFile: "token",
 			token: "redacted",
@@ -569,7 +569,7 @@ test("base-era context-only image with a lost ACK is fenced on upgrade instead o
 	let preparations = 0;
 	adapter = new ReconnectingGateway(
 		config.socketPath,
-		{ channels: { fetch: async () => undefined } } as never,
+		{ channels: { fetch: async () => ({ messages: { fetch: async () => imageMessage } }) } } as never,
 		{
 			tokenFile: "token",
 			token: "redacted",

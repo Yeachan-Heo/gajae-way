@@ -3446,8 +3446,9 @@ export class ReconnectingGateway {
 			// attempt clock is durable even while outbox marker writes keep failing.
 			await this.ensureCursors();
 			const source = await this.resolveDeclinedContextSource(message, entry.channelId ?? origin.conversationId);
-			if (source.status === "unavailable") return undefined;
-			if (source.status === "deleted") return marked;
+			// The marker is not durable, so a deleted source still goes through the caller's
+			// bounded retry: only that path starts the 24h clock while writes keep failing.
+			if (source.status !== "current") return undefined;
 			const recorded = await this.recordDeclinedImageContext(source.message, origin, engagement);
 			if (recorded === "accepted") return "accepted";
 			if (recorded === "recorded") {
