@@ -55,21 +55,15 @@ export function engineCapabilities(adapter: CliTurnAdapter): EngineCapabilities 
 }
 
 /** Passes decoded text on until the stream ends or `released` settles. */
-async function readText(
-	stream: unknown,
-	onText: (text: string) => void,
-	released: Promise<void> = new Promise(() => {}),
-): Promise<void> {
+async function readText(stream: unknown, onText: (text: string) => void, released?: Promise<void>): Promise<void> {
 	if (!(stream instanceof ReadableStream)) return;
 	const reader = (stream as ReadableStream<Uint8Array>).getReader();
 	const decoder = new TextDecoder();
-	const stop = released.then(() => undefined);
+	// Cancelling ends the pending read. Racing every read against `released` instead would
+	// leave one more handler on it per chunk, for as long as a resident process lives.
+	void released?.then(() => reader.cancel()).catch(() => {});
 	for (;;) {
-		const next = await Promise.race([reader.read(), stop]);
-		if (next === undefined) {
-			void reader.cancel().catch(() => {});
-			break;
-		}
+		const next = await reader.read();
 		if (next.done) break;
 		onText(decoder.decode(next.value, { stream: true }));
 	}
