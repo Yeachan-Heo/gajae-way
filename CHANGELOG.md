@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Features
+- **cli**: Add built-in GitHub and Google Workspace integrations: `gajaeway connect github|google` installs the official CLI if needed and runs its login, `gajaeway connect status` shows what is connected, and every persona session is told how to use them
 - **fleet**: Add a minimal control plane that issues, signs in, connects, stops, and deletes isolated gajaes, each in its own Lima VM on a Mac or its own StatefulSet on a Linux server added over SSH or a Kubernetes cluster, with chat tokens kept in the OS keychain
 - **fleet**: Let a `gjc` gajae use a custom OpenAI- or Anthropic-compatible API, a ChatGPT login, a Claude login, or a mix, and choose its model from the window
 - **fleet**: Install the macOS app with one line (`scripts/install-app.sh`), and publish the app and the `ghcr.io/yeachan-heo/gajae` image with every release
