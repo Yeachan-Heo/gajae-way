@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Places } from "../src/places";
-import type { Gajae, GajaeRuntime } from "../src/runtime";
+import { type Gajae, type GajaeRuntime, IdentityMismatchError } from "../src/runtime";
 import { startFleetServer } from "../src/server";
 import { Vault } from "../src/vault";
 
@@ -16,12 +16,22 @@ function start(overrides: Partial<GajaeRuntime> = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "fleet-server-"));
 	const machines = new Map<string, Gajae>();
 	const execs: { command: readonly string[]; stdin?: string }[] = [];
+	let nextIdentity = 0;
 	const runtime: GajaeRuntime = {
 		list: async () => [...machines.values()],
-		create: async (name) => void machines.set(name, { name, state: "running" }),
+		create: async (name) => {
+			const identity = `id-${++nextIdentity}`;
+			machines.set(name, { name, state: "running", identity });
+			return identity;
+		},
+		verify: async () => {},
 		start: async () => {},
 		stop: async (name) => void machines.set(name, { name, state: "stopped" }),
-		delete: async (name) => void machines.delete(name),
+		delete: async (name, identity) => {
+			if (identity !== undefined && machines.get(name)?.identity !== identity)
+				throw new IdentityMismatchError(`${name} was replaced`);
+			machines.delete(name);
+		},
 		exec: async (_name, command, stdin) => {
 			execs.push({ command, ...(stdin === undefined ? {} : { stdin }) });
 			return { exitCode: 0, stdout: "", stderr: "" };
@@ -106,6 +116,8 @@ test("dismissing a failed issue whose cleanup failed retries deletion before cle
 	expect(listed).toHaveLength(1);
 	expect(listed[0]?.state).toBe("failed");
 	expect(listed[0]?.error).toContain("still exists");
+	// Runtime identities are internal and never sent to the UI.
+	expect(listed[0]).not.toHaveProperty("identity");
 
 	// Re-issuing before the leftover machine is removed is refused.
 	expect((await call("gajaes/local", { name: "red", engine: "codex" })).status).toBe(400);
@@ -122,6 +134,86 @@ test("dismissing a failed issue whose cleanup failed retries deletion before cle
 	expect(deleteAttempts).toBe(3);
 	expect(machines.has("red")).toBe(false);
 	expect((await call("gajaes/local")).body.gajaes).toEqual([]);
+});
+
+test("a stale failed row stops hiding a replacement once its identity differs", async () => {
+	const { call, machines } = start({
+		exec: async () => ({ exitCode: 1, stdout: "", stderr: "bootstrap boom" }),
+		delete: async () => {
+			throw new Error("delete refused");
+		},
+	});
+	await call("gajaes/local", { name: "red", engine: "codex" });
+	await Bun.sleep(10);
+	expect(((await call("gajaes/local")).body.gajaes as { state: string }[])[0]?.state).toBe("failed");
+	machines.set("red", { name: "red", state: "running", identity: "replacement" });
+	expect((await call("gajaes/local")).body.gajaes).toEqual([{ name: "red", state: "running" }]);
+});
+
+test("dismissing a failed issue never deletes a replacement machine that reused the name", async () => {
+	let failDelete = true;
+	let deleteAttempts = 0;
+	const { call, machines } = start({
+		exec: async () => ({ exitCode: 1, stdout: "", stderr: "bootstrap boom" }),
+		delete: async (name, identity) => {
+			deleteAttempts += 1;
+			if (failDelete) throw new Error("delete refused");
+			if (identity !== undefined && machines.get(name)?.identity !== identity)
+				throw new IdentityMismatchError(`${name} was replaced`);
+			machines.delete(name);
+		},
+	});
+	await call("gajaes/local", { name: "red", engine: "codex" });
+	await Bun.sleep(10);
+	expect(deleteAttempts).toBe(1);
+	const original = machines.get("red");
+	expect(original?.identity).toBeDefined();
+
+	// An administrator replaces the leftover under the same name.
+	machines.set("red", { name: "red", state: "running", identity: "replacement" });
+	failDelete = false;
+	// A stale failed row only has the old identity, so dismissal must not delete the replacement.
+	expect((await call("gajaes/local/red/delete", {})).status).toBe(200);
+	expect(deleteAttempts).toBe(2);
+	expect(machines.get("red")).toEqual({ name: "red", state: "running", identity: "replacement" });
+	expect((await call("gajaes/local")).body.gajaes).toEqual([{ name: "red", state: "running" }]);
+
+	// The replacement is now an ordinary machine and needs the confirmed delete.
+	expect((await call("gajaes/local/red/delete", {})).status).toBe(200);
+	expect(deleteAttempts).toBe(3);
+	expect(machines.size).toBe(0);
+});
+
+test("a failed issue without a creation identity is exposed instead of retried", async () => {
+	let failDelete = true;
+	let deleteCalls = 0;
+	const { call, machines } = start({
+		create: async (name) => {
+			machines.set(name, { name, state: "running" });
+			return undefined;
+		},
+		exec: async () => ({ exitCode: 1, stdout: "", stderr: "bootstrap boom" }),
+		delete: async (name, identity) => {
+			deleteCalls += 1;
+			if (failDelete) throw new Error("delete refused");
+			if (identity !== undefined) throw new IdentityMismatchError(`${name} cannot be verified`);
+			machines.delete(name);
+		},
+	});
+	await call("gajaes/local", { name: "red", engine: "codex" });
+	await Bun.sleep(10);
+	expect(deleteCalls).toBe(1);
+
+	// Dismissing the failed row cannot prove which machine owns the name, so it deletes nothing.
+	failDelete = false;
+	expect((await call("gajaes/local/red/delete", {})).status).toBe(200);
+	expect(deleteCalls).toBe(1);
+	expect(machines.has("red")).toBe(true);
+	// The machine is exposed as an ordinary gajae and needs the confirmed delete.
+	expect((await call("gajaes/local")).body.gajaes).toEqual([{ name: "red", state: "running" }]);
+	expect((await call("gajaes/local/red/delete", {})).status).toBe(200);
+	expect(deleteCalls).toBe(2);
+	expect(machines.size).toBe(0);
 });
 
 test("vault secrets go to the gajae on stdin and never back to the UI", async () => {

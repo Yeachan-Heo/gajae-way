@@ -4,6 +4,8 @@ export type GajaeState = "running" | "starting" | "stopped" | "broken";
 export interface Gajae {
 	readonly name: string;
 	readonly state: GajaeState;
+	/** Stable creation identity, when the runtime can prove which machine this is. */
+	readonly identity?: string;
 }
 
 export interface GajaeSize {
@@ -24,14 +26,21 @@ export type CommandRunner = (command: readonly string[], stdin?: string) => Prom
 export interface GajaeRuntime {
 	list(): Promise<readonly Gajae[]>;
 	/**
-	 * Creates and starts the machine. A rejection means this call left nothing it
+	 * Creates and starts the machine, returning its stable creation identity when
+	 * the runtime can establish one. A rejection means this call left nothing it
 	 * made behind, or says so; a machine that already had the name is never touched.
 	 */
-	create(name: string, size: GajaeSize): Promise<void>;
+	create(name: string, size: GajaeSize): Promise<string | undefined>;
+	/** Refuses to run unless this runtime can prove it owns the machine. */
+	verify(name: string): Promise<void>;
 	start(name: string): Promise<void>;
 	stop(name: string): Promise<void>;
-	/** Destroys the machine and everything stored on it. */
-	delete(name: string): Promise<void>;
+	/**
+	 * Destroys the machine and everything stored on it. When `identity` is given,
+	 * only that exact creation is deleted; a replacement with the same name is
+	 * refused with `IdentityMismatchError`.
+	 */
+	delete(name: string, identity?: string): Promise<void>;
 	/** Runs a command as the gajae's own user. Secrets go through `stdin`, never argv. */
 	exec(name: string, command: readonly string[], stdin?: string): Promise<CommandResult>;
 	/** The host command that `exec` runs, for callers that stream its output. Stdin is connected. */
@@ -39,16 +48,32 @@ export interface GajaeRuntime {
 }
 
 /** Thrown when a failed issue left a machine behind because deleting it also failed. */
-export class LeftoverGajaeError extends Error {}
+export class LeftoverGajaeError extends Error {
+	constructor(
+		message: string,
+		readonly identity?: string,
+	) {
+		super(message);
+	}
+}
+
+/** Thrown when a machine with the expected name is not the creation we recorded. */
+export class IdentityMismatchError extends Error {}
 
 /** Deletes a machine this process just made. The returned error also tells when that failed. */
-export async function discardFailed(runtime: GajaeRuntime, name: string, cause: Error): Promise<Error> {
+export async function discardFailed(
+	runtime: GajaeRuntime,
+	name: string,
+	cause: Error,
+	identity?: string,
+): Promise<Error> {
 	try {
-		await runtime.delete(name);
+		await runtime.delete(name, identity);
 		return cause;
 	} catch (error) {
 		return new LeftoverGajaeError(
 			`${cause.message}\n${name} could not be removed and still exists: ${(error as Error).message}`,
+			identity,
 		);
 	}
 }

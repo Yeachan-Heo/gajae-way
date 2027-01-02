@@ -33,7 +33,8 @@ export interface ScreenSocket {
 }
 
 /** The host command that carries the display; the same path chat uses, so it works wherever a gajae lives. */
-export function screenCommand(runtime: GajaeRuntime, name: string): readonly string[] {
+export async function screenCommand(runtime: GajaeRuntime, name: string): Promise<readonly string[]> {
+	await runtime.verify(name);
 	return runtime.hostCommand(name, ["sh", "-c", 'exec socat - "UNIX-CONNECT:$HOME/.gajaeway-screen/screen.sock"']);
 }
 

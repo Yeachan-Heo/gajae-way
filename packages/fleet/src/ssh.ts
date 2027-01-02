@@ -15,13 +15,12 @@ function quote(argument: string): string {
 
 /** Runs `command` on `target` with the user's own ssh keys and config. */
 export function sshCommand(target: string, command: readonly string[]): readonly string[] {
-	const [, destination, port] = TARGET.exec(target) ?? [];
-	if (!destination) throw new Error("the server must look like user@host or user@host:port");
+	const { destination, port } = parseTarget(target);
 	return [
 		"ssh",
-		// Nobody can answer a prompt here; a changed host key still fails.
+		// Nobody can answer a prompt here; an unknown or changed host key must already be trusted.
 		"-oBatchMode=yes",
-		"-oStrictHostKeyChecking=accept-new",
+		"-oStrictHostKeyChecking=yes",
 		"-oConnectTimeout=10",
 		"-oServerAliveInterval=15",
 		// The window polls, and a fresh handshake for every command would be slow.
@@ -32,6 +31,25 @@ export function sshCommand(target: string, command: readonly string[]): readonly
 		destination,
 		command.map(quote).join(" "),
 	];
+}
+
+function parseTarget(target: string): { readonly destination: string; readonly port?: string } {
+	const [, destination, port] = TARGET.exec(target) ?? [];
+	if (!destination) throw new Error("the server must look like user@host or user@host:port");
+	return { destination, ...(port ? { port } : {}) };
+}
+
+/** Turns an OpenSSH host-key refusal into the out-of-band check the user has to do first. */
+export function hostKeyFailure(target: string, error: Error): Error | undefined {
+	if (!/host key verification failed|host key is known|remote host identification has changed/i.test(error.message))
+		return undefined;
+	const match = TARGET.exec(target);
+	const destination = match?.[1];
+	const port = match?.[2];
+	const connect = destination ? (port ? `ssh -p ${port} ${destination}` : `ssh ${destination}`) : `ssh ${target}`;
+	return new Error(
+		`${target}: the ssh host key is not trusted; connect once with \`${connect}\`, check the printed fingerprint, then retry`,
+	);
 }
 
 /** kubectl on a server prepared by setup-server.sh. */

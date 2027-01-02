@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { version } from "../../cli/package.json";
 import { Fleet } from "./fleet";
-import { contextKubectl, KubeRuntime } from "./kube";
-import { readJson, writeJson } from "./private-file";
+import { contextKubectl, type KubeOwnershipStore, KubeRuntime } from "./kube";
+import { FileOwnership } from "./ownership";
+import { readJson, withFileLock, writeJson } from "./private-file";
 import { type CommandRunner, type GajaeRuntime, mustRun, runCommand } from "./runtime";
 import setupServerScript from "./setup-server.sh" with { type: "text" };
-import { assertSshTarget, serverKubectl, sshCommand } from "./ssh";
+import { assertSshTarget, hostKeyFailure, serverKubectl, sshCommand } from "./ssh";
 
 /** Published by the release workflow for every tag. */
 export const DEFAULT_IMAGE = `ghcr.io/yeachan-heo/gajae:${version}`;
@@ -44,9 +45,9 @@ function isStored(value: unknown): value is StoredPlace {
 	);
 }
 
-function runtimeOf(spec: PlaceSpec, run: CommandRunner): GajaeRuntime {
+function runtimeOf(spec: PlaceSpec, run: CommandRunner, ownership: KubeOwnershipStore): GajaeRuntime {
 	const kubectl = spec.kind === "kube" ? contextKubectl(spec.target) : serverKubectl(spec.target);
-	return new KubeRuntime({ kubectl, namespace: NAMESPACE, image: spec.image ?? DEFAULT_IMAGE }, run);
+	return new KubeRuntime({ kubectl, namespace: NAMESPACE, image: spec.image ?? DEFAULT_IMAGE, ownership }, run);
 }
 
 /** Makes a place able to hold gajaes: installs k3s on a server, creates the namespace on a cluster. */
@@ -55,8 +56,10 @@ async function preparePlace(spec: PlaceSpec, run: CommandRunner): Promise<void> 
 		try {
 			await mustRun(run, sshCommand(spec.target, ["sh", "-s", NAMESPACE]), setupServerScript);
 		} catch (error) {
-			const message = (error as Error).message;
-			if (!message.includes("Permission denied")) throw error;
+			const cause = error as Error;
+			const untrusted = hostKeyFailure(spec.target, cause);
+			if (untrusted) throw untrusted;
+			if (!cause.message.includes("Permission denied")) throw error;
 			throw new Error(`${spec.target} did not accept this computer's ssh key; run: ssh-copy-id ${spec.target}`);
 		}
 		return;
@@ -70,6 +73,8 @@ async function preparePlace(spec: PlaceSpec, run: CommandRunner): Promise<void> 
 export class Places {
 	readonly #fleets = new Map<string, Fleet>();
 	readonly #pending = new Map<string, { readonly spec: PlaceSpec; readonly error?: string }>();
+	readonly #ownership: FileOwnership;
+	readonly #lockPath: string;
 	#queue: Promise<unknown> = Promise.resolve();
 
 	constructor(
@@ -78,6 +83,8 @@ export class Places {
 		local: GajaeRuntime | undefined,
 		readonly run: CommandRunner = runCommand,
 	) {
+		this.#ownership = new FileOwnership(path);
+		this.#lockPath = `${path}.lock`;
 		if (local) this.#fleets.set(LOCAL, new Fleet(local));
 	}
 
@@ -102,7 +109,7 @@ export class Places {
 		if (known) return known;
 		const place = (await this.#stored()).find((candidate) => candidate.id === id);
 		if (!place) throw new Error(`no such place: ${id}`);
-		const fleet = new Fleet(runtimeOf(place, this.run));
+		const fleet = new Fleet(runtimeOf(place, this.run, this.#ownership.forPlace(`${place.kind}:${place.target}`)));
 		this.#fleets.set(id, fleet);
 		return fleet;
 	}
@@ -166,9 +173,11 @@ export class Places {
 		return parsed;
 	}
 
-	/** Serializes read-modify-write cycles on the places file within this process. */
+	/** Serializes read-modify-write cycles on the places file across processes. */
 	#exclusive<T>(operation: () => Promise<T>): Promise<T> {
-		const run = this.#queue.then(operation);
+		const run = this.#queue.then(() =>
+			withFileLock(this.#lockPath, operation, "the places file is locked by another process"),
+		);
 		this.#queue = run.catch(() => undefined);
 		return run;
 	}

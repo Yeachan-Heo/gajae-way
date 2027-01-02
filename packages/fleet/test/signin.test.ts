@@ -14,6 +14,7 @@ test("inspect tells how a sign-in ended and which accounts are connected", async
 	let exit = 1;
 	const runtime = {
 		list: async () => [{ name: "red", state: "running" }],
+		verify: async () => {},
 		exec: async (_name: string, command: readonly string[]) => ({
 			exitCode: 0,
 			stdout: command.join(" ").includes("accounts list")
