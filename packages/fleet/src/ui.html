@@ -33,7 +33,7 @@ h1 { font-size: 30px; font-weight: 800; line-height: 1.2; margin: 0; letter-spac
 h2 { display: flex; justify-content: space-between; gap: 12px; font-size: 15px; font-weight: 750; margin: 24px 4px 9px; } h2 small { font-size: 13px; font-weight: 400; color: var(--dim); }
 p { margin: 0; } .dim { color: var(--dim); } .error { color: var(--accent); overflow-wrap: anywhere; } .error:empty { display: none; }
 /* The renders have their own grey backdrop; lifting and fading it leaves only the figure. */
-.mascot { flex: none; mix-blend-mode: multiply; filter: brightness(1.09); mask-image: radial-gradient(closest-side, #000 82%, transparent); }
+.mascot { flex: none; display: inline-flex; mix-blend-mode: multiply; } .mascot img { filter: brightness(1.09); mask-image: radial-gradient(closest-side, #000 82%, transparent); }
 .hero { display: flex; align-items: center; gap: 12px; margin-top: 14px; } .hero > div { flex: 1; min-width: 0; }
 .pills { display: flex; gap: 9px; }
 .pill { flex: 1; display: flex; align-items: center; justify-content: center; gap: 9px; min-height: 54px; border: 1.5px solid transparent; box-shadow: var(--lift); font-size: 15px; font-weight: 700; }
@@ -44,7 +44,12 @@ p { margin: 0; } .dim { color: var(--dim); } .error { color: var(--accent); over
 .row { display: flex; align-items: center; gap: 12px; padding: 11px 16px; min-height: 54px; } .row + .row { margin-top: 9px; } .row > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 form { display: grid; gap: 11px; } .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 label { display: grid; gap: 4px; font-weight: 600; } label small { font-weight: 400; color: var(--dim); }
-input, select { width: 100%; padding: 9px 13px; border-radius: 13px; border: 1px solid var(--line); background: var(--bg); }
+input, select { width: 100%; padding: 9px 13px; border-radius: 13px; border: 1px solid var(--line); background-color: var(--bg); }
+select { appearance: none; padding-right: 36px; background-repeat: no-repeat; background-position: right 13px center; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none' stroke='%236c6f75' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 1.5l5 5 5-5'/%3E%3C/svg%3E"); }
+.options { display: grid; gap: 2px; max-height: 292px; overflow-y: auto; margin: -8px -10px; padding: 2px; }
+.options button { display: flex; align-items: center; gap: 11px; min-height: 44px; padding: 8px 12px; border-color: transparent; border-radius: 13px; background: transparent; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.options button:hover:not(:disabled), .options button[aria-checked=true] { background: var(--bg); } .options img { width: 24px; height: 24px; flex: none; mix-blend-mode: multiply; } .options img.round { border-radius: 50%; }
+.options small { display: block; font-weight: 400; color: var(--dim); } .options .check { margin-left: auto; color: var(--ok); }
 .code { font: 600 25px ui-monospace, monospace; letter-spacing: 3px; text-align: center; padding: 11px; background: var(--bg); border-radius: 14px; user-select: all; }
 ol { margin: 0; padding-left: 20px; display: grid; gap: 3px; } ol a { color: var(--accent); }
 .empty { text-align: center; display: grid; justify-items: center; gap: 12px; padding-top: 5vh; }
@@ -107,7 +112,7 @@ const text = (tag, textContent, className = "") => el(tag, { textContent, classN
 const button = (label, onclick, className = "") => el("button", { type: "button", textContent: label, onclick, className });
 const link = (href, label, className = "") => el("a", { href, target: "_blank", rel: "noreferrer", textContent: label, className });
 const mark = (label) => el("img", { src: `/mark/${MARKS[label]}`, alt: "" });
-const mascot = (color, size) => el("img", { src: `/mascot/${color ?? "coral"}.jpg`, alt: "", width: size, height: size, className: "mascot" });
+const mascot = (color, size) => el("span", { className: "mascot" }, el("img", { src: `/mascot/${color ?? "coral"}.jpg`, alt: "", width: size, height: size }));
 const heading = (title, status) => el("h2", {}, title, status && text("small", status));
 const row = (lead, title, detail, ...actions) => el("div", { className: "row" }, lead, el("div", {}, text("b", title), detail && (typeof detail === "string" ? text("p", detail, "dim") : detail)), ...actions);
 
@@ -154,6 +159,13 @@ const choice = (label, name, options, value) => {
 	if (value !== undefined) select.value = value;
 	return el("label", { textContent: label }, select);
 };
+/** One click chooses. `items` are [value, title, detail, picture]. */
+const options = (label, items, current, pick) => el("div", { className: "options", role: "radiogroup", ariaLabel: label }, ...items.map(([value, title, detail, picture]) => {
+	const node = el("button", { type: "button", onclick: () => pick(value) }, picture, el("span", {}, title, detail && text("small", detail)), value === current && el("span", { className: "check", textContent: "✓" }));
+	node.setAttribute("role", "radio");
+	node.setAttribute("aria-checked", String(value === current));
+	return node;
+}));
 function form(label, fields, onsubmit) {
 	const submit = text("button", label, "primary");
 	const node = el("form", {}, ...fields, el("div", { className: "actions" }, submit));
@@ -361,21 +373,33 @@ function connectApi(node, path) {
 	node.replaceChildren(form("연결", [choice("저장된 API", "credential", saved.map((entry) => [entry.id, entry.label]))], ({ credential }) => use(credential)), el("div", { className: "actions" }, button("다른 API 추가", add, "quiet")));
 }
 
+const ENGINE_NOTES = { gjc: ["ChatGPT, Claude, 내 API를 써요", undefined], claude: ["Claude 계정으로 써요", "Claude"], codex: ["ChatGPT 계정으로 써요", "ChatGPT"], agy: ["Google 계정으로 써요", "Antigravity"] };
 function chooseEngine(node, path, current) {
-	node.replaceChildren(text("p", "이름, 기억, 메신저 연결은 그대로예요. 진행 중인 대화와 작업은 끊기고, 새 엔진에는 다시 로그인해야 할 수 있어요."),
-		form("바꾸기", [choice("엔진", "engine", Object.entries(ENGINES).filter(([engine]) => engine !== current))], async ({ engine }) => {
+	const items = Object.entries(ENGINES).map(([engine, title]) => [engine, title, ENGINE_NOTES[engine][0], ENGINE_NOTES[engine][1] ? mark(ENGINE_NOTES[engine][1]) : el("img", { src: "/mascot/coral.jpg", alt: "", className: "round" })]);
+	node.replaceChildren(options("엔진", items, current, (engine) => engine === current ? done(node) : confirmEngine(node, path, current, engine)));
+}
+/** Changing cuts running work off, so this one choice is asked about once more. */
+function confirmEngine(node, path, current, engine) {
+	node.replaceChildren(text("b", `${ENGINES[engine]}(으)로 바꿀까요?`),
+		text("p", "이름, 기억, 메신저 연결은 그대로예요. 진행 중인 대화와 작업은 끊기고, 새 엔진에는 로그인이 필요할 수 있어요.", "dim"),
+		el("div", { className: "actions" }, button("바꾸기", async () => {
 			wait(node, "엔진을 바꾸는 중… 1분쯤 걸릴 수 있어요.");
 			try { await api(`${path}/engine`, { engine }); } catch (error) { return retry(node, error.message, () => chooseEngine(node, path, current)); }
 			details.delete(path);
 			await done(node);
-		}));
+		}, "primary"), button("취소", () => chooseEngine(node, path, current))));
 }
 
 async function chooseModel(node, path, current, optional) {
 	wait(node, "모델 목록을 불러오는 중…");
 	const { models } = await api(`${path}/models`, {});
 	if (!models.length) throw new Error("쓸 수 있는 모델이 없어요. 로그인이나 API 설정을 확인하세요.");
-	node.replaceChildren(form("사용", [choice("모델", "model", [...(optional ? [["", "기본 모델 (자동)"]] : []), ...models.map((model) => [model, model])], models.includes(current) ? current : optional ? "" : models[0])], async (values) => { await api(`${path}/model`, values); await done(node); }));
+	const items = [...(optional ? [["", "자동", "엔진의 기본 모델을 써요"]] : []), ...models.map((model) => [model, model])];
+	node.replaceChildren(options("모델", items, current ?? (optional ? "" : undefined), async (model) => {
+		wait(node, "모델을 바꾸는 중…");
+		try { await api(`${path}/model`, { model }); await done(node); } catch (error) { retry(node, error.message, () => chooseModel(node, path, current, optional)); }
+	}));
+	node.querySelector("[aria-checked=true]")?.scrollIntoView({ block: "nearest" });
 }
 
 // Slack and Discord open in the person's own browser. The app notices when the value this
