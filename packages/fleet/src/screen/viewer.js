@@ -1,4 +1,5 @@
 import RFB from "@novnc/novnc";
+import { startViewer } from "./viewer-state.ts";
 
 // The fragment is "<token>/<place>/<name>"; like the main page's, it never leaves this window.
 const [token = "", place = "", name = ""] = location.hash.slice(1).split("/");
@@ -14,10 +15,10 @@ async function call(action) {
 		body: "{}",
 	});
 	if (!response.ok) throw new Error((await response.json()).error);
+	return response.json();
 }
 
 let rfb;
-let off = false;
 function connect() {
 	rfb = new RFB(get("screen"), `ws://${location.host}/screen/${place}/${name}?token=${token}`);
 	rfb.background = "#f4f2ec";
@@ -35,12 +36,6 @@ function connect() {
 
 get("name").textContent = name;
 get("back").onclick = back;
-get("off").onclick = async () => {
-	off = true;
-	rfb?.disconnect();
-	await call("screen-stop").catch(() => undefined);
-	back();
-};
 // Copying between this computer and the gajae is always an explicit act, never automatic.
 get("paste").onclick = async () => {
 	const text = await navigator.clipboard.readText().catch(() => "");
@@ -53,11 +48,12 @@ get("paste").onclick = async () => {
 };
 
 say("화면을 준비하는 중… 처음에는 몇 분 걸려요.");
-call("screen").then(
-	() => {
-		if (!off) connect();
-	},
-	(error) => {
-		if (!off) say(`화면을 열지 못했어요. ${error.message}`);
-	},
-);
+const viewer = startViewer({
+	call,
+	connect,
+	connected: () => rfb !== undefined,
+	disconnect: () => rfb?.disconnect(),
+	back,
+	say,
+});
+get("off").onclick = viewer.stop;

@@ -27,6 +27,7 @@
 - **gateway**: Size a CLI engine's process pool for conversations and work lanes together, and limit monitor turns to half of it, so they no longer delay replies
 - **gateway**: Read Codex's context size from its rollout file, so the persona is resent only when needed instead of on every turn, and monitor `contextRollTokens` works with `codex`
 - **cli**: Include View Channel and Attach Files in the Discord invite link; the link requested voice activity detection instead of Attach Files
+- **fleet**: Keep a VM's screen off when another fleet process had a start pending during a stop, and stay on the screen window with an error when turning the screen off fails
 
 ## [0.7.2] - 2026-12-31
 

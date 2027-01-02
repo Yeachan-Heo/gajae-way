@@ -2,6 +2,7 @@
 # The display listens on a private socket only: no TCP port, hence no VNC password.
 set -eu
 
+RECORDED="${1:?the stop counter is required}"
 BROWSERS="${BROWSERS:-/opt/gajae-browsers}"
 DIR="$HOME/.gajaeway-screen"
 export DISPLAY=:1
@@ -9,13 +10,6 @@ umask 077
 # Two windows opening at once must not start two displays.
 exec 9> "$HOME/.gajaeway-screen.lock"
 flock 9
-# A stop either sets this marker before the launch or waits for this lock to end it.
-exec 8> "$HOME/.gajaeway-screen.control"
-flock 8
-if [ -e "$HOME/.gajaeway-screen.off" ]; then
-	cat > /dev/null
-	exit 0
-fi
 mkdir -p "$DIR/openbox" "$HOME/.themes/gajae/openbox-3" "$HOME/.local/share/applications"
 cat > "$DIR/wallpaper.png"
 
@@ -104,6 +98,20 @@ time1_font = Inter Bold 10
 clock_font_color = #14171c 100
 EOF
 
+# A stop advances the counter before this check, or waits for this lock to end.
+exec 8> "$HOME/.gajaeway-screen.control"
+flock 8
+stops="$(cat "$HOME/.gajaeway-screen.stops" 2>/dev/null || true)"
+case "$stops" in
+	''|*[!0-9]*) stops=0 ;;
+esac
+while [ "${stops#0}" != "$stops" ]; do stops="${stops#0}"; done
+[ -n "$stops" ] || stops=0
+if [ "$stops" != "$RECORDED" ] || [ -e "$HOME/.gajaeway-screen.off" ]; then
+	echo gajae-screen:cancelled
+	exit 0
+fi
+
 if ! running Xvnc && ! running Xtigervnc; then
 	rm -f "$DIR/screen.sock" /tmp/.X1-lock /tmp/.X11-unix/X1
 	launch Xvnc :1 -geometry 1280x800 -depth 24 -rfbport -1 -rfbunixpath "$DIR/screen.sock" -rfbunixmode 0600 \
@@ -118,3 +126,4 @@ fi
 feh --no-fehbg --bg-fill "$DIR/wallpaper.png"
 running openbox || launch openbox --config-file "$DIR/openbox/rc.xml"
 running tint2 || launch tint2 -c "$DIR/tint2rc"
+echo gajae-screen:started
