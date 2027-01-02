@@ -85,6 +85,25 @@ export async function createSlackApp(fetcher: Fetcher, access: string, name: str
 	};
 }
 
+/** Gives the app its picture. Slack wants 512 to 2000 pixels; ours are 512. */
+export async function setSlackIcon(
+	fetcher: Fetcher,
+	access: string,
+	appId: string,
+	picture: Uint8Array<ArrayBuffer>,
+): Promise<void> {
+	const form = new FormData();
+	form.set("app_id", appId);
+	form.set("file", new Blob([picture], { type: "image/jpeg" }), "avatar.jpg");
+	const response = await fetcher("https://slack.com/api/apps.icon.set", {
+		method: "POST",
+		headers: { authorization: `Bearer ${access}` },
+		body: form,
+	});
+	const body = (await response.json()) as { ok?: boolean; error?: string };
+	if (body.ok !== true) throw new Error(`Slack apps.icon.set: ${body.error ?? `HTTP ${response.status}`}`);
+}
+
 /** Completes the approval. The person who approved becomes the gajae's owner. */
 export async function finishSlackApp(
 	fetcher: Fetcher,
@@ -103,11 +122,38 @@ export async function finishSlackApp(
 /** GATEWAY_MESSAGE_CONTENT_LIMITED: without it the bot receives messages with no text. */
 const MESSAGE_CONTENT = 1 << 19;
 
-/** Everything a new Discord bot needs after its token exists: its intent and its invite link. */
+const ADMINISTRATOR = 1n << 3n;
+
+/** The ways into a conversation with a bot, in the order a newcomer should take them. */
+export interface DiscordLinks {
+	/** Adds the bot to the person's own account, which is what makes a DM possible without a server. */
+	readonly addToAccount: string;
+	readonly openChat: string;
+	readonly inviteMember: string;
+	readonly inviteAdmin: string;
+}
+
+export function discordLinks(appId: string): DiscordLinks {
+	return {
+		addToAccount: `https://discord.com/oauth2/authorize?client_id=${appId}&integration_type=1&scope=applications.commands`,
+		openChat: `https://discord.com/users/${appId}`,
+		inviteMember: generateDiscordInviteUrl(appId),
+		inviteAdmin: generateDiscordInviteUrl(appId, ADMINISTRATOR),
+	};
+}
+
+/** A bot token begins with the bot's own id, which is public. */
+export function discordIdOf(token: string): string {
+	const id = Buffer.from(token.split(".")[0] ?? "", "base64").toString("latin1");
+	if (!/^\d{15,22}$/.test(id)) throw new Error("this is not a Discord bot token");
+	return id;
+}
+
+/** Everything a new Discord bot needs after its token exists: its intent, and being addable to an account. */
 export async function prepareDiscordBot(
 	fetcher: Fetcher,
 	token: string,
-): Promise<{ readonly name: string; readonly inviteUrl: string }> {
+): Promise<{ readonly name: string; readonly links: DiscordLinks }> {
 	if (!/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) throw new Error("this is not a Discord bot token");
 	const call = async (init: RequestInit = {}) => {
 		const response = await fetcher("https://discord.com/api/v10/applications/@me", {
@@ -115,11 +161,27 @@ export async function prepareDiscordBot(
 			headers: { authorization: `Bot ${token}`, "content-type": "application/json" },
 		});
 		if (!response.ok) throw new Error(`Discord refused the bot token (HTTP ${response.status})`);
-		return (await response.json()) as { id: string; name: string; flags?: number };
+		return (await response.json()) as {
+			id: string;
+			name: string;
+			flags?: number;
+			integration_types_config?: Record<string, object>;
+		};
 	};
 	const app = await call();
 	const flags = app.flags ?? 0;
-	if (!(flags & MESSAGE_CONTENT))
-		await call({ method: "PATCH", body: JSON.stringify({ flags: flags | MESSAGE_CONTENT }) });
-	return { name: app.name, inviteUrl: generateDiscordInviteUrl(app.id) };
+	const contexts = app.integration_types_config ?? { "0": {} };
+	const changes = {
+		...(flags & MESSAGE_CONTENT ? {} : { flags: flags | MESSAGE_CONTENT }),
+		...(contexts["1"]
+			? {}
+			: {
+					integration_types_config: {
+						...contexts,
+						"1": { oauth2_install_params: { scopes: ["applications.commands"], permissions: "0" } },
+					},
+				}),
+	};
+	if (Object.keys(changes).length > 0) await call({ method: "PATCH", body: JSON.stringify(changes) });
+	return { name: app.name, links: discordLinks(app.id) };
 }

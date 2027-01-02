@@ -17,13 +17,17 @@ import slack from "./marks/slack.svg" with { type: "file" };
 import telegram from "./marks/telegram.svg" with { type: "file" };
 import {
 	createSlackApp,
+	discordIdOf,
+	discordLinks,
 	type Fetcher,
 	finishSlackApp,
 	prepareDiscordBot,
 	SLACK_TOKEN_PAGE,
 	type SlackApp,
+	setSlackIcon,
 	slackSetupToken,
 } from "./messenger";
+import { ColorBook, pictureOf } from "./picture";
 import type { Places } from "./places";
 import { assertGajaeName, LeftoverGajaeError } from "./runtime";
 import { type ScreenSocket, screenCommand, screenHandlers, startScreen, stopScreen } from "./screen";
@@ -39,6 +43,8 @@ export interface FleetServerOptions {
 	/** 0 picks a free port. */
 	readonly port?: number;
 	readonly fetcher?: Fetcher;
+	/** Where each gajae's colour is remembered; absent keeps them for this process only. */
+	readonly colorsPath?: string;
 	/** Told about every failed call, because the window shows only a short explanation. */
 	readonly onError?: (path: string, message: string) => void;
 	readonly readLocal?: (engine: CopyEngine) => Promise<string | undefined>;
@@ -117,6 +123,7 @@ export function startFleetServer(options: FleetServerOptions) {
 	const logins = new Map<string, LoginSession>();
 	/** How the latest sign-in of a gajae ended; absent while one is still waiting for the person. */
 	const signIns = new Map<string, "done" | "failed">();
+	const colors = new ColorBook(options.colorsPath);
 	const fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
 	/** Slack apps waiting for their workspace's approval, by OAuth state. */
 	const approvals = new Map<
@@ -125,7 +132,7 @@ export function startFleetServer(options: FleetServerOptions) {
 	>();
 
 	/** Without a token from this person, now or earlier, the answer says where to get one. */
-	async function startSlack(key: string, name: string, copied: string | undefined): Promise<object> {
+	async function startSlack(key: string, fleet: Fleet, name: string, copied: string | undefined): Promise<object> {
 		const saved = (await vault.list()).find((entry) => entry.kind === "slack-setup");
 		const source = copied ?? (saved && (await vault.reveal(saved.id)).secret);
 		if (!source) return { step: "token", url: SLACK_TOKEN_PAGE };
@@ -146,6 +153,10 @@ export function startFleetServer(options: FleetServerOptions) {
 		const state = randomBytes(24).toString("base64url");
 		const app = await createSlackApp(fetcher, token.access, name, state);
 		approvals.set(state, { key, app });
+		// A missing picture must not cost the connection.
+		await pictureOf(fleet.runtime, name, (await colors.all()).get(key) ?? "coral")
+			.then((picture) => setSlackIcon(fetcher, token.access, app.appId, picture))
+			.catch((error: Error) => options.onError?.(`${key} slack icon`, error.message));
 		return { step: "approve", url: app.approveUrl };
 	}
 
@@ -165,7 +176,13 @@ export function startFleetServer(options: FleetServerOptions) {
 				state: error === undefined ? "issuing" : "failed",
 				...(error === undefined ? {} : { error }),
 			}));
-		return { gajaes: [...gajaes.filter(({ name }) => !issuing.has(`${place}/${name}`)), ...pending] };
+		const known = await colors.all();
+		return {
+			gajaes: [...gajaes.filter(({ name }) => !issuing.has(`${place}/${name}`)), ...pending].map((gajae) => {
+				const color = known.get(`${place}/${gajae.name}`);
+				return color ? { ...gajae, color } : gajae;
+			}),
+		};
 	}
 
 	async function issue(place: string, fleet: Fleet, body: Body): Promise<object> {
@@ -176,8 +193,9 @@ export function startFleetServer(options: FleetServerOptions) {
 		if (existing && existing.error === undefined) throw new BadRequest(`${name} is being issued`);
 		if (existing?.leftover) throw new BadRequest(`${name} still exists from a failed issue; delete it first`);
 		issuing.set(key, {});
+		const color = await colors.claim(key, name);
 		// The first issue also builds the base VM, which outlasts a request; the UI polls instead.
-		void fleet.issue(name, engine).then(
+		void fleet.issue(name, engine, undefined, color).then(
 			() => issuing.delete(key),
 			(error: Error) =>
 				issuing.set(key, {
@@ -199,12 +217,15 @@ export function startFleetServer(options: FleetServerOptions) {
 		gajaeName(name);
 		const key = `${place}/${name}`;
 		switch (action) {
-			case "inspect":
+			case "inspect": {
+				const detail = await fleet.inspect(name);
+				if (detail.color) await colors.set(key, detail.color);
 				return {
-					...(await fleet.inspect(name)),
+					...detail,
 					...(signIns.has(key) ? { signIn: signIns.get(key) } : {}),
 					...(place === "local" && bridge ? { aside: bridge.connected(name) } : {}),
 				};
+			}
 			case "start":
 				await fleet.runtime.start(name);
 				return {};
@@ -216,11 +237,13 @@ export function startFleetServer(options: FleetServerOptions) {
 				if (pending?.error !== undefined) {
 					if (pending.leftover) await fleet.runtime.delete(name);
 					issuing.delete(key);
+					await colors.set(key, undefined);
 					return {};
 				}
 				if (pending) throw new BadRequest(`${name} is being issued`);
 				logins.get(key)?.cancel();
 				await fleet.runtime.delete(name);
+				await colors.set(key, undefined);
 				return {};
 			}
 			case "login": {
@@ -264,6 +287,11 @@ export function startFleetServer(options: FleetServerOptions) {
 			case "screen-stop":
 				await stopScreen(fleet.runtime, name);
 				return {};
+			case "engine":
+				logins.get(key)?.cancel();
+				signIns.delete(key);
+				await fleet.changeEngine(name, oneOf(ENGINES, body, "engine"));
+				return {};
 			case "models":
 				return { models: await listModels(fleet.runtime, name, (await fleet.inspect(name)).engine) };
 			case "model":
@@ -286,7 +314,7 @@ export function startFleetServer(options: FleetServerOptions) {
 				}
 			}
 			case "slack":
-				return await startSlack(key, name, typeof body.token === "string" ? body.token.trim() : undefined);
+				return await startSlack(key, fleet, name, typeof body.token === "string" ? body.token.trim() : undefined);
 			case "slack-approved": {
 				const state = text(body, "state");
 				const approval = approvals.get(state);
@@ -303,6 +331,12 @@ export function startFleetServer(options: FleetServerOptions) {
 				await fleet.connect(name, { platform: "slack", botToken, appToken: app.appToken }, owner);
 				approvals.delete(state);
 				return { team };
+			}
+			case "discord-links": {
+				// Only the first part of the token leaves the gajae; it is the bot's public id.
+				const script = 'cut -d. -f1 "$HOME/.gajaeway/secrets/discord-token"';
+				const { stdout } = await fleet.runtime.exec(name, ["sh", "-c", script]);
+				return discordLinks(discordIdOf(stdout.trim()));
 			}
 			case "discord": {
 				const token = text(body, "token");

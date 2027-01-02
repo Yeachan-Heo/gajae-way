@@ -32,6 +32,7 @@ const server = startFleetServer({
 	...(bridge ? { bridge } : {}),
 	onError: (path, message) =>
 		appendFileSync(join(home, "errors.log"), `${new Date().toISOString()} ${path} ${message}\n`, { mode: 0o600 }),
+	colorsPath: join(home, "colors.json"),
 	places: new Places(join(home, "places.json"), local),
 	vault: new Vault(join(home, "vault.json")),
 });

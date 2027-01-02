@@ -99,9 +99,9 @@ export function printDiscordSetupGuide(log: (line: string) => void): void {
  * @param appId - The Discord application ID (obtained from the API)
  * @returns A clickable invite URL
  */
-export function generateDiscordInviteUrl(appId: string): string {
+export function generateDiscordInviteUrl(appId: string, permissions: bigint = DISCORD_BOT_PERMISSIONS): string {
 	const scopeParam = DISCORD_BOT_SCOPES.join("+");
-	const permissionsParam = String(DISCORD_BOT_PERMISSIONS);
+	const permissionsParam = String(permissions);
 	return `https://discord.com/oauth2/authorize?client_id=${appId}&scope=${scopeParam}&permissions=${permissionsParam}`;
 }
 

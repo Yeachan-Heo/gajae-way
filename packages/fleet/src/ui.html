@@ -64,7 +64,6 @@ const KINDS = { slack: "Slack", discord: "Discord", telegram: "Telegram", api: "
 const FORMATS = { "openai-completions": "OpenAI 호환 (대부분)", "openai-responses": "OpenAI Responses", "anthropic-messages": "Anthropic 호환" };
 const STATES = { running: "실행 중", starting: "켜는 중", stopped: "꺼짐", broken: "문제가 있어요", issuing: "만드는 중이에요. 첫 가재는 몇 분 걸려요.", failed: "만들지 못했어요" };
 const PLACES = { local: "이 컴퓨터", server: "서버", kube: "Kubernetes" };
-const COLORS = ["coral", "tangerine", "lemon", "lime", "mint", "teal", "sky", "cobalt", "violet", "pink"];
 
 let state = { places: [], vault: [] };
 let loaded = false;
@@ -108,10 +107,7 @@ const text = (tag, textContent, className = "") => el(tag, { textContent, classN
 const button = (label, onclick, className = "") => el("button", { type: "button", textContent: label, onclick, className });
 const link = (href, label, className = "") => el("a", { href, target: "_blank", rel: "noreferrer", textContent: label, className });
 const mark = (label) => el("img", { src: `/mark/${MARKS[label]}`, alt: "" });
-function mascot(name, size) {
-	const named = { red: "coral", orange: "tangerine", yellow: "lemon", green: "lime", blue: "cobalt", purple: "violet" }[name] ?? name;
-	return el("img", { src: `/mascot/${COLORS.includes(named) ? named : "coral"}.jpg`, alt: "", width: size, height: size, className: "mascot" });
-}
+const mascot = (color, size) => el("img", { src: `/mascot/${color ?? "coral"}.jpg`, alt: "", width: size, height: size, className: "mascot" });
 const heading = (title, status) => el("h2", {}, title, status && text("small", status));
 const row = (lead, title, detail, ...actions) => el("div", { className: "row" }, lead, el("div", {}, text("b", title), detail && (typeof detail === "string" ? text("p", detail, "dim") : detail)), ...actions);
 
@@ -131,6 +127,7 @@ const PROBLEMS = [
 	[/ssh-copy-id (\S+)/, (found) => `서버가 이 컴퓨터의 SSH 키를 받지 않았어요. 터미널에서 ssh-copy-id ${found[1]} 를 실행한 뒤 다시 추가해 주세요.`],
 	[/passwordless sudo/, "서버 계정이 비밀번호 없이 sudo를 쓸 수 있어야 해요."],
 	[/connect failed/, "앱은 만들어졌지만 가재에 연결하지 못했어요. 다시 시도하면 같은 앱으로 이어서 연결해요."],
+	[/changing the engine failed/, "엔진을 바꾸지 못했어요. 원래 엔진으로 되돌렸어요."],
 	[/never finished/, "만드는 도중에 멈췄어요. 다시 만들어 주세요."],
 	[/inspect failed/, "가재의 상태를 확인하지 못했어요. 계속 이러면 껐다 켜 보세요."],
 	[/limactl/, "가재의 VM을 시작하지 못했어요. 잠시 뒤 다시 시도해 주세요."],
@@ -230,7 +227,7 @@ function render() {
 	const gajae = gajaes.find((candidate) => pathOf(candidate) === selected);
 	const header = el("header", {}, el("div", { className: "brand" }, text("span", "gajae"), "-way"),
 		...gajaes.map((each) => {
-			const node = el("button", { type: "button", onclick: () => { selected = pathOf(each); panel = undefined; notice = ""; render(); } }, mascot(each.name, 26), each.name, text("span", "", `dot ${dotOf(each)}`));
+			const node = el("button", { type: "button", onclick: () => { selected = pathOf(each); panel = undefined; notice = ""; render(); } }, mascot(each.color, 26), each.name, text("span", "", `dot ${dotOf(each)}`));
 			node.setAttribute("aria-pressed", String(pathOf(each) === selected));
 			return node;
 		}),
@@ -255,7 +252,7 @@ function gajaeView(gajae) {
 	else if (!waitingSince.has(path)) waitingSince.set(path, Date.now());
 	const slow = Date.now() - waitingSince.get(path) > 90_000;
 	const status = detail && !detail.ready ? (slow ? "준비가 오래 걸려요. 껐다 켜 보세요" : "일할 준비를 하는 중…") : STATES[gajae.state];
-	const view = [el("div", { className: "hero" }, mascot(gajae.name, 104), el("div", {}, text("h1", gajae.name), text("p", working ?? [status, detail && ENGINES[detail.engine], state.places.length > 1 && place && placeName(place)].filter(Boolean).join(" · "), "dim")), gajae.state !== "issuing" && remove, remake, screen, power)];
+	const view = [el("div", { className: "hero" }, mascot(gajae.color, 104), el("div", {}, text("h1", gajae.name), text("p", working ?? [status, detail && ENGINES[detail.engine], state.places.length > 1 && place && placeName(place)].filter(Boolean).join(" · "), "dim")), gajae.state !== "issuing" && remove, remake, screen, power)];
 	if (gajae.error ?? failure) view.push(problem(gajae.error ?? failure));
 	if (detail) view.push(...brain(path, detail), ...messengers(path, gajae.name, detail), ...(place?.kind === "local" ? browser(detail) : []));
 	else if (gajae.state === "running" && !working && !failure) view.push(text("p", "상태를 확인하는 중…", "dim"));
@@ -272,12 +269,17 @@ function brain(path, detail) {
 		el("div", { className: "pills" },
 			...LOGINS[engine].map(([method, label]) => pill(`ai:${method}`, label, connected(method), again(connected(method), `${label}에 로그인돼 있어요.`, "다시 로그인", (node) => login(node, path, method, label, detail)))),
 			custom && pill("ai:api", "내 API", connected("api"), again(connected("api"), "내 API가 연결돼 있어요.", "다른 API로 바꾸기", (node) => connectApi(node, path))),
-			loggedIn && pill("ai:model", "모델", Boolean(model), (node) => chooseModel(node, path, model, !custom))),
+			loggedIn && pill("ai:model", "모델", Boolean(model), (node) => chooseModel(node, path, model, !custom)),
+			path.startsWith("gajaes/local/") && pill("ai:engine", "엔진 바꾸기", false, (node) => chooseEngine(node, path, engine))),
 		...[opened("ai:")].filter(Boolean)];
 }
 
 function messengers(path, name, { platforms }) {
-	const step = (kind, label, connect) => pill(`chat:${kind}`, label, platforms.includes(kind), again(platforms.includes(kind), `${label}에 연결돼 있어요.`, "다시 연결", (node) => connect(node, path, name)));
+	const invites = async (node) => {
+		wait(node, "초대 링크를 불러오는 중…");
+		discordNext(node, await api(`${path}/discord-links`, {}), "Discord에 연결돼 있어요.", () => discord(node, path, name).catch((error) => retry(node, error.message, () => done(node))));
+	};
+	const step = (kind, label, connect) => kind === "discord" && platforms.includes(kind) ? pill("chat:discord", label, true, invites) : pill(`chat:${kind}`, label, platforms.includes(kind), again(platforms.includes(kind), `${label}에 연결돼 있어요.`, "다시 연결", (node) => connect(node, path, name)));
 	return [heading("메신저", platforms.length ? "연결됨" : "하나만 연결하면 돼요"),
 		el("div", { className: "pills" },
 			step("slack", "Slack", slack), step("discord", "Discord", discord), step("telegram", "Telegram", telegram)),
@@ -359,6 +361,16 @@ function connectApi(node, path) {
 	node.replaceChildren(form("연결", [choice("저장된 API", "credential", saved.map((entry) => [entry.id, entry.label]))], ({ credential }) => use(credential)), el("div", { className: "actions" }, button("다른 API 추가", add, "quiet")));
 }
 
+function chooseEngine(node, path, current) {
+	node.replaceChildren(text("p", "이름, 기억, 메신저 연결은 그대로예요. 진행 중인 대화와 작업은 끊기고, 새 엔진에는 다시 로그인해야 할 수 있어요."),
+		form("바꾸기", [choice("엔진", "engine", Object.entries(ENGINES).filter(([engine]) => engine !== current))], async ({ engine }) => {
+			wait(node, "엔진을 바꾸는 중… 1분쯤 걸릴 수 있어요.");
+			try { await api(`${path}/engine`, { engine }); } catch (error) { return retry(node, error.message, () => chooseEngine(node, path, current)); }
+			details.delete(path);
+			await done(node);
+		}));
+}
+
 async function chooseModel(node, path, current, optional) {
 	wait(node, "모델 목록을 불러오는 중…");
 	const { models } = await api(`${path}/models`, {});
@@ -423,7 +435,20 @@ async function discord(node, path, name) {
 	const got = await guide(node, { url: "https://discord.com/developers/applications?new_application=true", open: "Discord 열기 ↗", kind: "discord-token", label: "봇 토큰", placeholder: "MTI…", steps: [`New Application을 누르고 이름을 ${name}(으)로 만드세요.`, "왼쪽 Bot 메뉴에서 Reset Token을 누르세요.", "나온 토큰을 복사하세요. 메시지 읽기 권한은 자동으로 켜요."] });
 	wait(node, "봇을 설정하고 연결하는 중…");
 	const bot = await api(`${path}/discord`, { token: got.value });
-	finished(node, `${bot.name} 봇이 연결됐어요. 서버에 초대하면 바로 말을 걸 수 있어요.`, link(bot.inviteUrl, "서버에 초대하기 ↗", "button primary"));
+	discordNext(node, bot.links, `${bot.name} 봇이 연결됐어요.`);
+}
+
+/** DM first, because it needs no server; then the two ways into one. */
+function discordNext(node, links, message, reconnect) {
+	node.replaceChildren(text("p", message),
+		text("b", "1. 먼저 DM으로 인사하기"),
+		text("p", "서버가 없어도 돼요. 내 계정에 추가한 뒤 DM을 열고 메시지를 보내세요.", "dim"),
+		el("div", { className: "actions" }, link(links.addToAccount, "내 계정에 추가 ↗", "button primary"), link(links.openChat, "DM 열기 ↗", "button")),
+		text("b", "2. 서버에 초대하기"),
+		text("p", "서버 관리 권한이 있는 사람만 초대할 수 있어요. 잘 모르겠으면 일반 참여자로 초대하세요.", "dim"),
+		el("div", { className: "actions" }, link(links.inviteMember, "일반 참여자로 초대 (추천) ↗", "button"), link(links.inviteAdmin, "관리자로 초대 ↗", "button")),
+		text("small", "관리자는 채널과 멤버까지 바꿀 수 있어요. 가재와 대화하는 사람이 그 일을 시킬 수 있으니, 서버 관리를 맡길 때만 고르세요."),
+		el("div", { className: "actions" }, button("닫기", () => done(node)), reconnect && button("봇 토큰 바꾸기", reconnect)));
 }
 
 function telegram(node, path, name) {

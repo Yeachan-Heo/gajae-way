@@ -5,6 +5,16 @@ export PATH="$HOME/.local/bin:$PATH"
 export GAJAEWAY_HOME="$HOME/.gajaeway"
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 
+# Installs the pinned gjc. The broker then needs a credential store to exist, and
+# `logout` is the gjc command that creates an empty one.
+provision_gjc() {
+	gajaeway services install --bin-dir "$(dirname "$(command -v gajaeway)")"
+	SEED="$(mktemp -d)"
+	GJC_CODING_AGENT_DIR="$SEED" "$GAJAEWAY_HOME/gjc/current/bin/gjc" auth-broker logout anthropic
+	gajaeway setup --broker-agent --from "$SEED"
+	rm -rf "$SEED"
+}
+
 restart_services() {
 	if [ ! -d /run/systemd/system ]; then
 		pkill -TERM -u "$(id -u)" -f '/gajaeway-(gateway|slack|discord|telegram)( |$)' || true

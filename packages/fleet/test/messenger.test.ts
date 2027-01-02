@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import {
 	createSlackApp,
+	discordIdOf,
+	discordLinks,
 	type Fetcher,
 	finishSlackApp,
 	prepareDiscordBot,
@@ -61,12 +63,26 @@ test("the approver becomes the owner, and a Slack error never repeats a secret",
 	expect(error).toBe("Slack oauth.v2.access: invalid_code");
 });
 
+test("only the admin link asks for administrator, and the DM link asks for no server", () => {
+	const links = discordLinks("123456789012345678");
+	const permissions = (url: string) => BigInt(new URL(url).searchParams.get("permissions") ?? "0");
+	expect(permissions(links.inviteAdmin)).toBe(8n);
+	expect(permissions(links.inviteMember) & 8n).toBe(0n);
+	expect(new URL(links.addToAccount).searchParams.get("integration_type")).toBe("1");
+	const id = Buffer.from("123456789012345678").toString("base64").replace(/=+$/, "");
+	expect(discordIdOf(`${id}.x.y`)).toBe("123456789012345678");
+	expect(() => discordIdOf("nonsense")).toThrow("not a Discord bot token");
+});
+
 test("a Discord bot gets the message intent without losing its other flags", async () => {
 	const { calls, fetcher } = recorder({ id: "123456789012345678", name: "red", flags: 1 << 15 });
 	const bot = await prepareDiscordBot(fetcher, "aaa.bbb.ccc");
-	expect(bot.inviteUrl).toContain("client_id=123456789012345678");
-	expect(JSON.parse(String(calls[1]?.init.body))).toEqual({ flags: (1 << 15) | (1 << 19) });
-	const ready = recorder({ id: "1", name: "red", flags: 1 << 19 });
+	expect(bot.links.inviteMember).toContain("client_id=123456789012345678");
+	const sent = JSON.parse(String(calls[1]?.init.body));
+	expect(sent.flags).toBe((1 << 15) | (1 << 19));
+	// Being addable to an account must not take the server context away.
+	expect(Object.keys(sent.integration_types_config)).toEqual(["0", "1"]);
+	const ready = recorder({ id: "1", name: "red", flags: 1 << 19, integration_types_config: { "0": {}, "1": {} } });
 	await prepareDiscordBot(ready.fetcher, "aaa.bbb.ccc");
 	expect(ready.calls).toHaveLength(1);
 });

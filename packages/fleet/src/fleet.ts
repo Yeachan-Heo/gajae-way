@@ -1,8 +1,10 @@
 import bootstrapScript from "./bootstrap.sh" with { type: "text" };
 import { connectedLogins } from "./credentials";
 import { ENGINES, type Engine } from "./login";
+import { type Color, colorOf, pictureOf } from "./picture";
 import { discardFailed, type Gajae, type GajaeRuntime, type GajaeSize } from "./runtime";
 import servicesScript from "./services.sh" with { type: "text" };
+import switchScript from "./switch.sh" with { type: "text" };
 
 export const DEFAULT_SIZE: GajaeSize = { cpus: 2, memoryGiB: 4, diskGiB: 20 };
 
@@ -18,6 +20,8 @@ export interface GajaeDetail {
 	/** What it is signed in to: gjc providers, or the engine itself. */
 	readonly logins: readonly string[];
 	readonly ready: boolean;
+	/** Absent when the gajae has no picture yet or wears one somebody chose. */
+	readonly color?: Color;
 	readonly platforms: readonly string[];
 }
 
@@ -36,11 +40,12 @@ export class Fleet {
 	}
 
 	/** Creates a gajae and starts its gateway. A failure removes the half-made machine. */
-	async issue(name: string, engine: Engine, size: GajaeSize = DEFAULT_SIZE): Promise<void> {
+	async issue(name: string, engine: Engine, size: GajaeSize = DEFAULT_SIZE, color: Color = "coral"): Promise<void> {
 		if ((await this.list()).some((gajae) => gajae.name === name)) throw new Error(`${name} already exists`);
 		// Until this returns the name may belong to somebody else's gajae, so nothing is deleted.
 		await this.runtime.create(name, size);
 		try {
+			await pictureOf(this.runtime, name, color);
 			await this.#must(name, "bootstrap", ["sh", "-s", engine, name], servicesScript + bootstrapScript);
 		} catch (error) {
 			throw await discardFailed(this.runtime, name, error as Error);
@@ -48,20 +53,27 @@ export class Fleet {
 	}
 
 	async inspect(name: string): Promise<GajaeDetail> {
-		const script = `${servicesScript}\n[ -f "$HOME/.gajaeway/config.json" ] || { echo "this gajae was never finished" >&2; exit 1; }\njq -c '{engine, model}' "$HOME/.gajaeway/config.json"; gajaeway setup --status; gajaeway status --ready >/dev/null 2>&1 && echo ready || echo waiting`;
+		const script = `${servicesScript}\n[ -f "$HOME/.gajaeway/config.json" ] || { echo "this gajae was never finished" >&2; exit 1; }\njq -c '{engine, model}' "$HOME/.gajaeway/config.json"; gajaeway setup --status; gajaeway status --ready >/dev/null 2>&1 && echo ready || echo waiting; sha256sum "$HOME/.gajaeway/avatar.jpg" 2>/dev/null | cut -d" " -f1`;
 		const output = await this.#must(name, "inspect", ["sh", "-c", script]);
-		const [config = "", platforms = "", readiness = ""] = output.split("\n");
+		const [config = "", platforms = "", readiness = "", picture = ""] = output.split("\n");
 		const { engine, model } = JSON.parse(config) as { engine: Engine; model: unknown };
 		if (!ENGINES.includes(engine)) throw new Error(`${name} runs an unsupported engine: ${engine}`);
 		const logins = await connectedLogins(this.runtime, name, engine);
+		const color = await colorOf(picture.trim());
 		return {
 			engine,
 			...(typeof model === "string" ? { model } : {}),
 			loggedIn: logins.length > 0,
 			logins,
 			ready: readiness === "ready",
+			...(color ? { color } : {}),
 			platforms: platforms.split(",").filter(Boolean),
 		};
+	}
+
+	/** Changes what the gajae thinks with. Conversations start fresh; a failure leaves the old engine. */
+	async changeEngine(name: string, engine: Engine): Promise<void> {
+		await this.#must(name, "changing the engine", ["sh", "-s", engine], `${servicesScript}\n${switchScript}`);
 	}
 
 	/** Validates the tokens against the platform from inside the gajae, then starts its adapter. */
