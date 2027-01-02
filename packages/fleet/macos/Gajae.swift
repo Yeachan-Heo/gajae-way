@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 	private let server = Process()
 	private var window: NSWindow?
 	private var output = ""
-	private var signIn: SignIn?
+	private let copyWatch = CopyWatch()
 
 	func applicationDidFinishLaunching(_: Notification) {
 		NSApp.mainMenu = makeMenu()
@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 		guard let line = output.split(separator: "\n", omittingEmptySubsequences: true).first,
 			output.contains("\n"), let url = URL(string: String(line)) else { return }
 		let configuration = WKWebViewConfiguration()
-		configuration.userContentController.add(self, name: "signin")
+		configuration.userContentController.add(self, name: "copied")
 		let view = WKWebView(frame: .zero, configuration: configuration)
 		view.uiDelegate = self
 		view.navigationDelegate = self
@@ -69,18 +69,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 		NSApp.activate(ignoringOtherApps: true)
 	}
 
-	/// The page asks for a Slack or Discord window and is told what came out of it.
+	/// The page names the value it waits for and is told when the person has copied it.
 	func userContentController(_: WKUserContentController, didReceive message: WKScriptMessage) {
 		guard message.frameInfo.securityOrigin.host == "127.0.0.1", let view = message.webView,
-			let address = message.body as? String, let url = URL(string: address), SignIn.allows(url) else { return }
-		signIn = SignIn(url: url) { [weak self] result in
-			self?.signIn = nil
+			let kind = message.body as? String else { return }
+		copyWatch.start(kind) { value in
 			view.callAsyncJavaScript(
-				"window.signedIn(result)", arguments: ["result": result], in: nil, in: .page, completionHandler: nil)
+				"window.copied(result)", arguments: ["result": ["kind": kind, "value": value]], in: nil, in: .page,
+				completionHandler: nil)
+			NSApp.activate(ignoringOtherApps: true)
 		}
 	}
 
-	/// Model sign-in pages belong in the user's own browser.
+	/// Sign-in pages belong in the user's own browser; Slack refuses an embedded one.
 	func webView(
 		_: WKWebView, createWebViewWith _: WKWebViewConfiguration, for action: WKNavigationAction,
 		windowFeatures _: WKWindowFeatures

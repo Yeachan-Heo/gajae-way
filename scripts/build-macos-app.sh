@@ -33,7 +33,7 @@ cd "$ROOT"
 bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
 	packages/fleet/src/main.ts --outfile "$RESOURCES/gajaeway-fleet"
 swiftc -O -parse-as-library -target arm64-apple-macos14 \
-	-o "$APP/Contents/MacOS/Gajae" packages/fleet/macos/Gajae.swift packages/fleet/macos/SignIn.swift
+	-o "$APP/Contents/MacOS/Gajae" packages/fleet/macos/Gajae.swift packages/fleet/macos/CopyWatch.swift
 
 VERSION="$(bun -e 'console.log((await Bun.file("packages/cli/package.json").json()).version)')"
 ICONSET="$TMP/icon.iconset"

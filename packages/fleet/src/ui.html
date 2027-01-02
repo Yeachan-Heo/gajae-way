@@ -223,6 +223,7 @@ function dotOf(gajae) {
 }
 
 function render() {
+	if (!panel) native?.postMessage("");
 	const gajaes = all();
 	if (!gajaes.some((gajae) => pathOf(gajae) === selected)) selected = gajaes[0] && pathOf(gajaes[0]);
 	const gajae = gajaes.find((candidate) => pathOf(candidate) === selected);
@@ -362,16 +363,17 @@ async function chooseModel(node, path, current) {
 	node.replaceChildren(form("사용", [choice("모델", "model", models.map((model) => [model, model]), models.includes(current) ? current : models[0])], async (values) => { await api(`${path}/model`, values); await done(node); }));
 }
 
-// The app opens Slack and Discord in its own window and fills in what is copied or approved
-// there. Pasting into the field always works too, and is the only way in a plain browser.
-const native = window.webkit?.messageHandlers?.signin;
+// Slack and Discord open in the person's own browser. The app notices when the value this
+// step needs is copied there; pasting it into the field always works too.
+const native = window.webkit?.messageHandlers?.copied;
 let waiting;
-window.signedIn = (result) => waiting?.(result);
-const opener = (url, label) => native ? button(label, () => native.postMessage(url), "primary") : link(url, label, "button primary");
+window.copied = (result) => waiting?.(result);
 function guide(node, { url, open, steps, kind, label, placeholder }) {
 	return new Promise((resolve) => {
-		waiting = (result) => result.kind === kind && resolve(result);
-		node.replaceChildren(el("ol", {}, ...steps.map((step) => text("li", step))), el("div", { className: "actions" }, opener(url, open), native && text("span", "복사하면 자동으로 이어져요", "dim")),
+		// A copy made after the step was closed must not continue it.
+		waiting = (result) => result.kind === kind && panel?.node === node && resolve(result);
+		native?.postMessage(kind);
+		node.replaceChildren(el("ol", {}, ...steps.map((step) => text("li", step))), el("div", { className: "actions" }, link(url, open, "button primary"), native && text("span", "복사하면 자동으로 이어져요", "dim")),
 			form("연결", [field(label, "", { name: "value", type: "password", placeholder })], async ({ value }) => resolve({ value: value.trim() })));
 	});
 }
@@ -390,21 +392,22 @@ async function slack(node, path, name) {
 		wait(node, `${name} 앱을 만드는 중…`);
 		next = await api(`${path}/slack`, { token: copied });
 	}
-	const approved = await guide(node, { url: next.url, open: "Slack에서 허용하기 ↗", kind: "slack-code", label: "허용한 뒤 열린 페이지 주소", placeholder: "https://localhost/gajae/slack?code=…", steps: [`${name} 앱이 만들어졌어요.`, "Slack에서 허용을 누르세요."] });
-	const query = approved.value ? new URL(approved.value).searchParams : undefined;
+	const approved = await guide(node, { url: next.url, open: "Slack에서 허용하기 ↗", kind: "slack-code", label: "허용한 뒤 열린 페이지 주소", placeholder: "https://localhost/gajae/slack?code=…", steps: [`${name} 앱이 만들어졌어요. Slack에서 허용을 누르세요.`, "연결할 수 없다는 페이지가 나오면 정상이에요. 그 페이지의 주소를 복사하세요."] });
+	if (!URL.canParse(approved.value)) throw new Error("허용한 뒤 열린 페이지의 주소 전체를 복사해 주세요.");
+	const query = new URL(approved.value).searchParams;
 	wait(node, "가재를 Slack에 연결하는 중…");
-	const { team } = await api(`${path}/slack-approved`, { code: approved.code ?? query.get("code"), state: approved.state ?? query.get("state") });
+	const { team } = await api(`${path}/slack-approved`, { code: query.get("code"), state: query.get("state") });
 	finished(node, `연결됐어요. ${team}에서 ${name}에게 DM을 보내 보세요.`);
 }
 async function slackToken(node) {
 	const got = await guide(node, { url: "https://api.slack.com/apps", open: "Slack 열기 ↗", kind: "slack-token", label: "Refresh Token", placeholder: "xoxe-…", steps: ["Slack에 로그인하세요.", "페이지 아래 Your App Configuration Tokens에서 Generate Token을 누르고 워크스페이스를 고르세요.", "Refresh Token을 복사하세요. 처음 한 번만 하면 돼요."] });
-	return got.token ?? got.value;
+	return got.value;
 }
 
 async function discord(node, path, name) {
 	const got = await guide(node, { url: "https://discord.com/developers/applications?new_application=true", open: "Discord 열기 ↗", kind: "discord-token", label: "봇 토큰", placeholder: "MTI…", steps: [`New Application을 누르고 이름을 ${name}(으)로 만드세요.`, "왼쪽 Bot 메뉴에서 Reset Token을 누르세요.", "나온 토큰을 복사하세요. 메시지 읽기 권한은 자동으로 켜요."] });
 	wait(node, "봇을 설정하고 연결하는 중…");
-	const bot = await api(`${path}/discord`, { token: got.token ?? got.value });
+	const bot = await api(`${path}/discord`, { token: got.value });
 	finished(node, `${bot.name} 봇이 연결됐어요. 서버에 초대하면 바로 말을 걸 수 있어요.`, link(bot.inviteUrl, "서버에 초대하기 ↗", "button primary"));
 }
 
