@@ -1,4 +1,5 @@
 import { stripCliProviderPrefix } from "@gajae-gateway/protocol";
+import type { UsageLimit } from "@gajae-gateway/subsession";
 import type { ClaudeEngineConfig } from "../config";
 import type { CliRuntimeAdapter } from "./cli-client";
 import type { CliStreamEvent, CliTurnDecoder } from "./cli-stream";
@@ -21,6 +22,15 @@ function asRecord(value: unknown): Json | undefined {
 
 function text(value: unknown): string | undefined {
 	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/** `rate_limit_info`: which usage window, and when it resets in epoch seconds. */
+function usageLimit(info: Json | undefined): UsageLimit | undefined {
+	const window = text(info?.rateLimitType);
+	const resetsAt = info?.resetsAt;
+	return window && typeof resetsAt === "number" && Number.isFinite(resetsAt) && resetsAt > 0
+		? { window, resetsAtMs: resetsAt * 1000 }
+		: undefined;
 }
 
 function blocks(message: Json | undefined): Json[] {
@@ -52,6 +62,7 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 	#contextTokens: number | undefined;
 	#model: string | undefined;
 	#errorCode: string | undefined;
+	#usageLimit: UsageLimit | undefined;
 
 	push(line: string): readonly CliStreamEvent[] {
 		const trimmed = line.trim();
@@ -75,6 +86,11 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 				},
 			];
 		if (record.type === "result") return [this.#result(record, conversationId)];
+		if (record.type === "rate_limit_event") {
+			// Also sent as a warning while usage is still allowed.
+			const info = asRecord(record.rate_limit_info);
+			if (info?.status === "rejected") this.#usageLimit = usageLimit(info) ?? this.#usageLimit;
+		}
 		if (!record.parent_tool_use_id) {
 			if (record.type === "assistant") return this.#assistant(record, conversationId);
 			if (record.type === "user") return this.#toolResults(record, conversationId);
@@ -89,6 +105,7 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 	#assistant(record: Json, conversationId: string): CliStreamEvent[] {
 		if (record.error !== undefined || record.is_api_error_message === true) {
 			this.#errorCode = text(record.error);
+			this.#usageLimit = usageLimit(asRecord(asRecord(record.api_error_params)?.rate_limit_info)) ?? this.#usageLimit;
 			return [this.#progress(conversationId, "api_error")];
 		}
 		const message = asRecord(record.message);
@@ -166,7 +183,9 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 			? record.errors.filter((item): item is string => typeof item === "string")
 			: [];
 		const reason = this.#errorCode ?? (subtype === "success" ? "turn_failed" : subtype);
+		const limit = reason === "rate_limit" ? this.#usageLimit : undefined;
 		this.#errorCode = undefined;
+		this.#usageLimit = undefined;
 		return {
 			event: "result",
 			conversationId,
@@ -174,6 +193,7 @@ export class ClaudeTurnDecoder implements CliTurnDecoder {
 			response: "",
 			error: errors.join("; ") || text(record.result) || `claude turn ended with ${subtype}`,
 			finishedReason: `claude_${reason}`,
+			...(limit ? { usageLimit: limit } : {}),
 			...usage,
 		};
 	}

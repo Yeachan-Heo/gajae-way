@@ -28,7 +28,8 @@ export const ATTACHMENT_SCOPE_NOTICE =
  * metadata tail and fail closed so URLs never leak. URLs are stripped wherever
  * they appear inside the description.
  */
-const ATTACHMENT_KIND = "image|video|audio|file|voice message";
+/** `file saved` is a Slack file the adapter stored on this host; its handle is a local path. */
+const ATTACHMENT_KIND = "image|video|audio|file|file saved|voice message";
 const ATTACHMENT_START = new RegExp(`\\[(${ATTACHMENT_KIND})(?= · |\\])`);
 const ATTACHMENT_MARKER_AT = new RegExp(`^\\[(?:${ATTACHMENT_KIND})(?= · |\\])`);
 const ATTACHMENT_LINE_START = new RegExp(`^\\s*\\[(?:${ATTACHMENT_KIND})(?: · |\\])`);

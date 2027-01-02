@@ -9997,3 +9997,45 @@ test("a recovered legacy active turn holds steering until its principal can be r
 	expect(port.steers).toHaveLength(0);
 	expect(port.sends[1]!.text).toContain("follow up while active");
 });
+
+test("/stop drops a message whose launch failed, but not one sent after the /stop", async () => {
+	const port = new ScriptedSessionPort();
+	let binding = false;
+	const gate = Promise.withResolvers<void>();
+	port.bind = async () => {
+		binding = true;
+		await gate.promise;
+		throw new Error("host did not start");
+	};
+	Object.assign(port, { stopTurn: async () => "not_running" });
+	await harness(port);
+	enqueue("before", "stop this");
+	const admitted = manager!.notifyInbound(KEY);
+	await eventually(() => binding, "bind did not start");
+	const stopped = manager!.stopTurn(KEY);
+	await Bun.sleep(5);
+	enqueue("after", "do this instead");
+	gate.resolve();
+	await admitted;
+	expect(await stopped).toBe("dropped");
+	expect(database!.inbox.pendingRows().map((row) => row.message_id)).toEqual(["after"]);
+});
+
+test("a launch that fails just before /stop is not sent again", async () => {
+	const port = new ScriptedSessionPort();
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) });
+	Object.assign(port, {
+		stopTurn: async ({ opRef }: { opRef: string }) => {
+			port.fail(opRef, "connection reset", { code: "internal", outcome: REPEATABLE_SUBMISSION });
+			return "not_running";
+		},
+	});
+	enqueue("stopped", "work");
+	await manager!.notifyInbound(KEY);
+	expect(await manager!.stopTurn(KEY)).toBe("not_running");
+	await eventually(() => manager!.state(KEY) === "idle", "stopped turn did not settle");
+	await Bun.sleep(30);
+	expect(port.sends).toHaveLength(1);
+	expect(failures).toHaveLength(1);
+});

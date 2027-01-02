@@ -87,6 +87,12 @@ export const EN_CATALOG: MessageCatalog = {
 		"[turn completed] I could not retrieve that session's answer, so it will not be posted. Send the request again if you still need it.",
 	"notice.agent_run":
 		"[Gateway notice] The runtime started one or more runs on its own (background job / subagent results) since your last reply that reached this conversation. Text you wrote in those runs was NOT delivered, except replies you gave to user messages. If anything the user should see is still undelivered, send it now in full; otherwise reply [SILENT].",
+	"notice.limit_resume":
+		"[Gateway notice] The usage limit that cut off your work in this conversation has reset. Continue the requests you had not finished. First check what is already done and do not repeat it. If nothing is left to do or report, reply [SILENT].",
+	"turn.limit.resuming":
+		"[turn failed] The Claude 5-hour usage limit was reached. I will continue this by myself in {wait}. Sending a new message, /stop, or /new cancels that.",
+	"turn.limit.reached":
+		"[turn failed] The Claude usage limit was reached, so this message was not fully answered. The limit resets at {at}; send it again after that.",
 	"watch.registered":
 		"Watching {target} for its next human message until {expiresAt}. The reason is stored with this watch but not copied to other conversations.",
 	"watch.failure": "Watch for {target} failed: {reason}. No watch was registered.",
@@ -118,6 +124,12 @@ export const KO_CATALOG: MessageCatalog = {
 		"[턴 완료됨] 해당 세션의 답변을 가져올 수 없어 게시하지 않겠습니다. 필요하면 요청을 다시 보내 주세요.",
 	"notice.agent_run":
 		"[게이트웨이 알림] 마지막 회신 이후 런타임이 자체적으로 하나 이상의 실행을 시작했습니다(백그라운드 작업/서브에이전트 결과). 이러한 실행에서 작성한 텍스트는 사용자 메시지에 대한 회신을 제외하고는 전달되지 않았습니다. 사용자가 여전히 볼 수 있어야 하는 것이 아직 전달되지 않았다면 지금 전체 내용으로 보내십시오. 그렇지 않으면 [SILENT]로 회신하십시오.",
+	"notice.limit_resume":
+		"[게이트웨이 알림] 이 대화의 작업을 중단시킨 사용량 한도가 초기화되었습니다. 끝내지 못한 요청을 이어서 진행하십시오. 먼저 이미 끝낸 일을 확인하고 반복하지 마십시오. 남은 일도 알릴 내용도 없으면 [SILENT]로 회신하십시오.",
+	"turn.limit.resuming":
+		"[turn failed] Claude 5시간 사용량 한도에 도달했습니다. {wait} 뒤에 자동으로 이어서 진행합니다. 새 메시지나 /stop, /new를 보내면 취소됩니다.",
+	"turn.limit.reached":
+		"[turn failed] Claude 사용량 한도에 도달해 이 메시지에 끝까지 답하지 못했습니다. 한도는 {at}에 초기화됩니다. 그 후 다시 보내 주세요.",
 	"watch.registered":
 		"{target}를 모니터링하고 {expiresAt}까지 다음 사람 메시지를 기다립니다. 이유는 이 감시와 함께 저장되지만 다른 대화에 복사되지 않습니다.",
 	"watch.failure": "{target}에 대한 감시 실패: {reason}. 감시가 등록되지 않았습니다.",

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, type GatewayConfig, parseConfigFile } from "../src/config";
@@ -158,6 +158,41 @@ test("a handoff from A to B runs exactly one turn in B, answered in B, and A get
 	expect(pointer[0]).toContain("gajae-way-dev");
 	expect(pointer[0]).not.toContain("[HANDOFF:");
 	expect(pointer[0]).not.toContain("please triage the relay");
+});
+
+test("a saved file's path reaches only the turn that answers its message", async () => {
+	const { client, turns, database, config } = await gateway({
+		[KEY_A]: () => "[HANDOFF:gajae-way-dev]\nPlease check the report.",
+		[KEY_B]: () => "Checking.",
+	});
+	const saved = (id: string) => `[file saved · id ${id} · /srv/inbound-files/${id}/report.pdf]`;
+	database.transaction((tx) => {
+		database.inbox.contextRecord(tx, {
+			messageId: "m0",
+			originKey: KEY_A,
+			authorId: "owner-1",
+			authorName: "형님",
+			body: `earlier report\n${saved("F0000OLD1")}`,
+			receivedAt: new Date(Date.now() - 60_000).toISOString(),
+		});
+		database.inbox.contextCommitWindow(tx, KEY_A, ["m0"], 0);
+	});
+	say(client, A, "m1", `new report\n${saved("F0000NEW1")}`);
+	await settle();
+
+	const answering = turns.find((turn) => turn.originKey === KEY_A)?.text ?? "";
+	expect(answering).toContain("/srv/inbound-files/F0000NEW1/report.pdf");
+	// History: the earlier file is named, not reachable.
+	expect(answering).toContain("earlier report");
+	expect(answering).not.toContain("/srv/inbound-files/F0000OLD1");
+	const relayed = turns.find((turn) => turn.originKey === KEY_B)?.text ?? "";
+	expect(relayed).toContain("[file saved · id F0000NEW1 · past attachment;");
+	expect(relayed).not.toContain("/srv/inbound-files");
+	// Daily memory and recall are read from every conversation.
+	const daily = await readdir(join(config.home, "memory", "daily"));
+	const captured = await Promise.all(daily.map((name) => readFile(join(config.home, "memory", "daily", name), "utf8")));
+	expect(captured.join("\n")).toContain("new report");
+	expect(captured.join("\n")).not.toContain("/srv/inbound-files");
 });
 
 test("a handoff whose note leads with [SILENT] is not dispatched", async () => {

@@ -122,6 +122,16 @@ export type TerminateHostOutcome =
 	| { readonly outcome: "not_a_host"; readonly pid: number; readonly command: string }
 	| { readonly outcome: "refused"; readonly reason: string };
 
+/** Failure code of a turn a person stopped. It is an outcome they asked for, never a fault to retry or report. */
+export const TURN_STOPPED_CODE = "turn_stopped";
+
+/**
+ * - `stopped`: the turn's process is gone.
+ * - `stopping`: it was signalled but its exit is not confirmed yet.
+ * - `not_running`: the operation is unknown or already ended; nothing was signalled.
+ */
+export type StopTurnOutcome = "stopped" | "stopping" | "not_running";
+
 /**
  * What the session host is doing, as `gjc sdk session inspect` reports it:
  * `state` ("idle", or whatever the host is busy with) since `at` (epoch ms).
@@ -567,6 +577,18 @@ export interface SessionPort {
 	 * the abort may or may not have landed.
 	 */
 	abortTurn(input: SessionAbortInput): Promise<SessionAbortOutcome>;
+	/**
+	 * Ends exactly the turn `opRef` because a person asked to, keeping the session
+	 * and its conversation. The operation settles as `failed` with
+	 * TURN_STOPPED_CODE unless it finished first. Rejects, leaving the turn
+	 * running, when that intent cannot be stored. Ports that cannot prove the turn
+	 * stopped omit this method.
+	 */
+	stopTurn?(input: {
+		readonly sessionId: string;
+		readonly repo: string;
+		readonly opRef: string;
+	}): Promise<StopTurnOutcome>;
 	setModel(input: {
 		sessionId: string;
 		repo: string;

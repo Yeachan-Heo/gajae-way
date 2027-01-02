@@ -62,7 +62,7 @@ export interface GatewayClientLike {
 	close?(): Promise<void>;
 }
 
-const TELEGRAM_BOT_ADDRESSED_CONTROL_COMMAND = /^\/(new|reset|restart|model|monitor)@([A-Za-z0-9_]+)(?=$|[ \t])/;
+const TELEGRAM_BOT_ADDRESSED_CONTROL_COMMAND = /^\/(new|reset|stop|restart|model|monitor)@([A-Za-z0-9_]+)(?=$|[ \t])/;
 
 /**
  * Telegram group commands are addressed as `/command@bot_username`. Strip that

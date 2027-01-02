@@ -2235,6 +2235,11 @@ test("slash commands /new and /reset map to gateway session resets with the invo
 		engagement: { mentioned: true, group: true, authorId: "owner-1", authorName: "bellman" },
 	});
 	expect(replied).toContain("session reset");
+	await handleSlashCommand({ ...interaction, commandName: "stop", id: "itx-2" } as never, gateway as never, {
+		error: () => {},
+	});
+	expect(sent.pop()).toMatchObject({ messageId: "slash-itx-2", text: "/stop" });
+	expect(replied).toContain("stop command accepted");
 	// Non-command interactions and unknown commands are ignored outright.
 	await handleSlashCommand({ ...interaction, commandName: "dance" } as never, gateway as never, { error: () => {} });
 	await handleSlashCommand({ ...interaction, isChatInputCommand: () => false } as never, gateway as never, {

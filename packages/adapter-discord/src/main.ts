@@ -1847,7 +1847,7 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 	});
 	discord.once("ready", () => {
 		console.log("Discord adapter connected.");
-		// Slash-command mapping: /new, /reset and /model are first-class Discord
+		// Slash-command mapping: /new, /reset, /stop and /model are first-class Discord
 		// commands that route into the gateway's chat-command verbs for the invoking
 		// conversation (typing "/new" as chat text never reaches messageCreate).
 		void discord.application?.commands
@@ -1908,6 +1908,7 @@ const AUTOCOMPLETE_CHOICE_MAX_LENGTH = 100;
 export const DISCORD_SLASH_COMMANDS = [
 	{ name: "new", description: "Start a fresh persona session in this conversation" },
 	{ name: "reset", description: "Reset this conversation's persona session" },
+	{ name: "stop", description: "Stop what the persona is doing in this conversation and keep its session" },
 	{ name: "restart", description: "Restart the gateway process (owner only)" },
 	{
 		name: "model",
@@ -2036,7 +2037,7 @@ export async function handleSlashCommand(
 ): Promise<void> {
 	if (!interaction.isChatInputCommand?.()) return;
 	const command = interaction.commandName;
-	if (command !== "new" && command !== "reset" && command !== "model") return;
+	if (command !== "new" && command !== "reset" && command !== "stop" && command !== "model") return;
 	if (!interaction.channel || !interaction.user) return;
 	// The gateway link can be down (starting up, or mid-reconnect): requestInbound
 	// then has no client and the command would look "not authorized" even for the
@@ -2073,6 +2074,8 @@ export async function handleSlashCommand(
 				text === "/model"
 					? "The gateway did not confirm the model lookup. Try `/model show` again shortly."
 					: "The gateway did not confirm this command. Check `/model show` before retrying.";
+		} else if (command === "stop") {
+			deferredContent = "The gateway did not confirm the stop. It may already have applied; sending it again is safe.";
 		} else {
 			deferredContent =
 				"The gateway did not confirm the reset. It may already have applied; retrying could reset the session again.";
@@ -2101,7 +2104,9 @@ export async function handleSlashCommand(
 			deferredContent = result.engaged
 				? command === "model"
 					? "🦞 model command accepted"
-					: "🦞 session reset"
+					: command === "stop"
+						? "🦞 stop command accepted"
+						: "🦞 session reset"
 				: command === "model"
 					? ownerResolved
 						? "not authorized: /model is owner-only"

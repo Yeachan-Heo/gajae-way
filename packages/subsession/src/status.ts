@@ -59,9 +59,20 @@ export type PromptStatusBody = {
 	readonly error?: FailureBody;
 };
 
+/** A provider usage window that refused a turn, as the engine reported it. */
+export interface UsageLimit {
+	/** The provider's own name, such as `five_hour` or `seven_day`. */
+	readonly window: string;
+	readonly resetsAtMs: number;
+}
+
 export type StatusReport = {
 	readonly operationRef: string;
 	readonly status: PromptStatusBody;
+	/** The turn was stopped before its prompt reached the engine, so nothing of it was read. */
+	readonly neverSent?: true;
+	/** Present only on a failed turn whose engine named the limit that ended it. */
+	readonly usageLimit?: UsageLimit;
 	/**
 	 * `summary.completed` is true only for `terminal_ok | failed`. It is a
 	 * convenience projection over reaching a terminal transition, NOT a verdict

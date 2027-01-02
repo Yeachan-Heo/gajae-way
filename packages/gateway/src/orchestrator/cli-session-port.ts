@@ -12,6 +12,7 @@ import {
 	type PromptStatusBody,
 	type SendReceipt,
 	type StatusReport,
+	type UsageLimit,
 } from "@gajae-gateway/subsession";
 import { type GjcModelSelection, type GjcServiceTier, isServiceTierSupportedByEngine } from "../config";
 import { installLaneGuard } from "../guard/gh-guard";
@@ -52,7 +53,9 @@ import {
 	type SessionSendInput,
 	type SessionSteerInput,
 	SessionTerminalError,
+	type StopTurnOutcome,
 	type TerminateHostOutcome,
+	TURN_STOPPED_CODE,
 	type WorkerOutputInput,
 	type WorkerOutputResult,
 } from "./session-port";
@@ -170,6 +173,9 @@ interface CliOperationRecord {
 	errorCode?: string;
 	errorMessage?: string;
 	errorPhase?: string;
+	/** A person stopped this turn: however its process ends short of a reply, that is why. */
+	stopRequested?: boolean;
+	usageLimit?: UsageLimit;
 	contextUsage?: SessionContextUsage;
 	readonly completion: Promise<void>;
 	resolveCompletion: () => void;
@@ -191,6 +197,8 @@ interface PersistedCliOperation {
 	readonly errorCode?: string;
 	readonly errorMessage?: string;
 	readonly errorPhase?: string;
+	readonly stopRequested?: boolean;
+	readonly usageLimit?: UsageLimit;
 	readonly contextUsage?: SessionContextUsage;
 	readonly terminationUnconfirmed?: boolean;
 }
@@ -626,7 +634,16 @@ function normalizeStatusReport(
 	opRef: string,
 ): StatusReport {
 	const terminal = record.status === "terminal_ok" || record.status === "failed";
-	const failedCode = `${engine}_turn_failed`;
+	// A killed child reports an exit code, a stream error or a cancelled launch,
+	// whichever it reached first. None of them may be retried or shown as a fault.
+	const failure =
+		record.status === "failed" && record.stopRequested === true
+			? { code: TURN_STOPPED_CODE, message: "stopped by request" }
+			: {
+					code: record.errorCode ?? `${engine}_turn_failed`,
+					message: record.errorMessage ?? `${engine} turn failed`,
+					phase: record.errorPhase,
+				};
 	const body: PromptStatusBody = {
 		status: record.status,
 		commandId: record.commandId,
@@ -640,16 +657,13 @@ function normalizeStatusReport(
 			? { outcome: { reason: record.stopReason ?? "end_turn" } }
 			: record.status === "failed"
 				? {
-						error: {
-							code: record.errorCode ?? failedCode,
-							message: record.errorMessage ?? `${engine} turn failed`,
-						},
+						error: { code: failure.code, message: failure.message },
 						outcome: {
 							kind: "error",
-							reason: record.errorCode ?? failedCode,
-							code: record.errorCode ?? failedCode,
-							message: record.errorMessage ?? `${engine} turn failed`,
-							...(record.errorPhase === undefined ? {} : { phase: record.errorPhase }),
+							reason: failure.code,
+							code: failure.code,
+							message: failure.message,
+							...(failure.phase === undefined ? {} : { phase: failure.phase }),
 						},
 					}
 				: {}),
@@ -657,6 +671,10 @@ function normalizeStatusReport(
 	return {
 		operationRef: opRef,
 		status: body,
+		...(failure.code === TURN_STOPPED_CODE && record.submitted === false ? { neverSent: true } : {}),
+		...(record.status === "failed" && !record.stopRequested && record.usageLimit
+			? { usageLimit: record.usageLimit }
+			: {}),
 		summaryCompleted: terminal,
 	};
 }
@@ -1375,6 +1393,44 @@ export class CliSessionPort implements SessionPort {
 		return { aborted: false, conditionalUnsupported: true };
 	}
 
+	async stopTurn(input: {
+		readonly sessionId: string;
+		readonly repo: string;
+		readonly opRef: string;
+	}): Promise<StopTurnOutcome> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		await this.#awaitRecovery();
+		this.#database.bindings.assertOwnedSession(
+			input.sessionId,
+			resolve(input.repo || this.#workspace),
+			this.#authority,
+		);
+		const record = this.#operations.get(`${input.sessionId}:${input.opRef}`);
+		const running = () => record?.status === "accepted" || record?.status === "in_flight";
+		if (!record || !running()) return "not_running";
+		// Durable before the signal, so a gateway that dies in between still settles
+		// the turn as stopped instead of as an interruption. Without that record
+		// nothing is signalled and the caller reports the failure.
+		const previous = record.stopRequested;
+		record.stopRequested = true;
+		try {
+			this.#persistStop(record);
+		} catch (error) {
+			record.stopRequested = previous;
+			throw error;
+		}
+		// The session runs one turn at a time, so its process is this turn's. The
+		// guard covers a turn that ended while recovery or ownership was checked.
+		const result = await this.terminateHost({
+			sessionId: input.sessionId,
+			repo: input.repo,
+			shouldTerminate: running,
+		});
+		if (result.outcome === "refused" || (result.outcome === "already_gone" && record.status === "terminal_ok"))
+			return "not_running";
+		return result.outcome === "terminating" ? "stopping" : "stopped";
+	}
+
 	async setModel(input: {
 		sessionId: string;
 		repo: string;
@@ -1994,6 +2050,8 @@ export class CliSessionPort implements SessionPort {
 			...(persistedTerminal && record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
 			...(persistedTerminal && record.errorMessage !== undefined ? { errorMessage: record.errorMessage } : {}),
 			...(errorPhase === undefined ? {} : { errorPhase }),
+			...(record.stopRequested ? { stopRequested: true } : {}),
+			...(persistedTerminal && record.usageLimit ? { usageLimit: record.usageLimit } : {}),
 			...(persistedTerminal && record.contextUsage !== undefined ? { contextUsage: record.contextUsage } : {}),
 			...(unconfirmed && record.status === "terminal_ok" ? { terminationUnconfirmed: true } : {}),
 		};
@@ -2243,6 +2301,7 @@ export class CliSessionPort implements SessionPort {
 			errorCode: failure.code,
 			errorMessage: failure.message,
 			...(failure.phase === undefined ? {} : { errorPhase: failure.phase }),
+			...(record.stopRequested ? { stopRequested: true } : {}),
 			...(record.repo === undefined ? {} : { repo: record.repo }),
 			...(record.pid === undefined ? {} : { pid: record.pid }),
 			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
@@ -3043,6 +3102,7 @@ export class CliSessionPort implements SessionPort {
 						status: "failed",
 						errorCode: event.finishedReason ?? this.#code("turn_failed"),
 						errorMessage: event.error ?? `${this.#engine} turn ended with status ${event.status}`,
+						...(event.usageLimit ? { usageLimit: event.usageLimit } : {}),
 					}),
 		};
 		try {
@@ -3050,6 +3110,15 @@ export class CliSessionPort implements SessionPort {
 		} catch {
 			/* store may already be closed during shutdown */
 		}
+	}
+
+	/** Stores the stop durably or throws. A result held for a process that is still running stays in the row. */
+	#persistStop(record: CliOperationRecord): void {
+		const key = this.#operationMetaKey(record.sessionId, record.opRef);
+		const raw = this.#database.core.metaGet(key);
+		const stored = raw === undefined ? undefined : (JSON.parse(raw) as PersistedCliOperation);
+		const payload = stored?.terminationUnconfirmed === true ? stored : this.#operationPayload(record);
+		this.#database.core.metaSet(key, JSON.stringify({ ...payload, stopRequested: true }));
 	}
 
 	/** Adds the context size a CLI keeps outside its stream; a failed read leaves it unknown. */
@@ -3191,6 +3260,7 @@ export class CliSessionPort implements SessionPort {
 			record.status = "failed";
 			record.errorCode = event.finishedReason ?? this.#code("turn_failed");
 			record.errorMessage = event.error ?? `${this.#engine} turn ended with status ${event.status}`;
+			if (event.usageLimit) record.usageLimit = event.usageLimit;
 		}
 		this.#persistOp(record, { bestEffort: true });
 	}

@@ -151,6 +151,7 @@ test("normalizes bot-addressed control commands and leaves ordinary text alone",
 		"/monitor model digest cheap-fast",
 	);
 	expect(normalizeTelegramControlCommand("/monitor@gajae_way_bot", "gajae_way_bot")).toBe("/monitor");
+	expect(normalizeTelegramControlCommand("/stop@gajae_way_bot", "gajae_way_bot")).toBe("/stop");
 	expect(normalizeTelegramControlCommand("/model@gajae_way_bot cheap-fast", "gajae_way_bot")).toBe("/model cheap-fast");
 	for (const text of [
 		"/monitor@other_bot model digest cheap-fast",

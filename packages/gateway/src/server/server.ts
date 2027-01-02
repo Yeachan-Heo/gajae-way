@@ -126,6 +126,7 @@ import { validateCliModelSelection } from "../orchestrator/cli-profiles";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
+import { describeReset, describeWait } from "../orchestrator/limit-resume";
 import {
 	deterministicBindHoldDeliveryId,
 	type EscalationNoticeReceipt,
@@ -148,11 +149,12 @@ import {
 import {
 	formatFailureChatNotice,
 	formatFailureNotice,
+	GjcRuntimeError,
 	sanitizeDiagnostic,
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { RuntimeBrokerClient } from "../orchestrator/runtime-client";
-import type { SessionPort } from "../orchestrator/session-port";
+import { type SessionPort, type StopTurnOutcome, TURN_STOPPED_CODE } from "../orchestrator/session-port";
 import {
 	activeSessionPrincipalTokens,
 	type SessionPrincipal,
@@ -1241,6 +1243,7 @@ export async function sweepIdleSessions(
 	runtime: Pick<Runtime, "config" | "personaSessions">,
 	database: Pick<Store, "bindings">,
 	now: number = Date.now(),
+	keep: (originKey: string) => boolean = () => false,
 ): Promise<readonly string[]> {
 	const idleMs = runtime.config.sessions?.idleResetMs;
 	if (idleMs === undefined) return [];
@@ -1265,6 +1268,7 @@ export async function sweepIdleSessions(
 			continue;
 		}
 		if (runtime.personaSessions.state(key) === "turn-running") continue;
+		if (keep(key)) continue;
 		try {
 			await runtime.personaSessions.reset(key, JSON.stringify(origin));
 			console.error(`session_idle_reset origin=${key} epoch=${row.epoch} idleMs=${now - lastActivity}`);
@@ -1339,6 +1343,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const personaSessions = new PersonaSessionManager({
 		// A loopback request has no durable recipient once its socket context settles.
 		canDeliverLate: (key) => !key.startsWith("loopback/"),
+		resumeAfterLimit: options.config.engine === "claude" && options.config.claude?.resumeAfterLimit === true,
 		database: options.database,
 		port: sessionPort,
 		sweep,
@@ -1594,7 +1599,13 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		async () => {
 			await personaSessions.recover();
 			await personaSessions.sweepIdleHosts();
-			await sweep.run(async () => await sweepIdleSessions(runtime, options.database));
+			await sweep.run(
+				async () =>
+					// The wait for a usage limit can outlast the idle window.
+					await sweepIdleSessions(runtime, options.database, Date.now(), (key) =>
+						runtime.personaSessions.limitResumePending(key),
+					),
+			);
 		},
 		() => console.info("reconcile_sweep_skipped subsystem=persona reason=in_flight"),
 	);
@@ -4003,6 +4014,7 @@ async function sendChat(
 		promptImages.length > 0 &&
 		(userText === "/new" ||
 			userText === "/reset" ||
+			userText === "/stop" ||
 			userText === "/restart" ||
 			userText === "/model" ||
 			userText.startsWith("/model ") ||
@@ -4385,6 +4397,44 @@ async function sendChat(
 			.finally(() => {
 				if (runtime.pendingOwnerRestartId === ownerRestartId) runtime.pendingOwnerRestartId = undefined;
 			});
+		return;
+	}
+	if (userText === "/stop") {
+		// Same gate as `/new`: whoever may discard the session may also interrupt it.
+		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: false },
+			});
+			return;
+		}
+		const payload = {
+			turnId: crypto.randomUUID(),
+			origin,
+			role: "assistant" as const,
+			text: STOP_REPLIES[
+				await runtime.personaSessions.stopTurn(key).catch((error: unknown) => {
+					console.error(`turn_stop_failed origin=${key} detail=${diagnostic(error)}`);
+					return "failed" as const;
+				})
+			],
+			final: true,
+			...(replyToMessageId ? { replyToMessageId } : {}),
+		};
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: payload.turnId, engaged: true },
+		});
+		if (origin.platform === "loopback")
+			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
+		else {
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId);
+			if (delivery) broadcastDelivery(runtime, delivery);
+		}
 		return;
 	}
 	if (userText === "/new" || userText === "/reset") {
@@ -5735,7 +5785,8 @@ async function createInboundTurnLifecycle(
 				key,
 				RECENT_HISTORY_MAX,
 				new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
-				redactPromptContext,
+				// An attachment belongs to the conversation it was sent in.
+				(body) => redactPromptContext(redactHistoricalAttachments(body)),
 			),
 		);
 		// No author identity on the relayed row: nobody in the target conversation
@@ -7064,7 +7115,7 @@ async function createInboundTurnLifecycle(
 					tx,
 					key,
 					JSON.stringify(origin),
-					`user: ${clipByCodePoints(userText, 500)}\nassistant: ${clipByCodePoints(replyText, 500)}`,
+					`user: ${clipByCodePoints(redactHistoricalAttachments(userText), 500)}\nassistant: ${clipByCodePoints(replyText, 500)}`,
 					`trigger:${input.turn.triggerMessageId}`,
 				);
 		});
@@ -7145,7 +7196,9 @@ async function createInboundTurnLifecycle(
 				});
 				return true;
 			}
-			const capturedUser = speaker ? `${speaker} @ ${place}: ${userText}` : userText;
+			// Every conversation reads daily memory, so it keeps no attachment url or path.
+			const capturedText = redactHistoricalAttachments(userText);
+			const capturedUser = speaker ? `${speaker} @ ${place}: ${capturedText}` : capturedText;
 			// Always run the terminal path, even when the tail already shipped this
 			// exact text as an interim part. Its job here is not to re-send (the
 			// per-part claim points at the interim row and the send is skipped) but
@@ -7227,18 +7280,24 @@ async function createInboundTurnLifecycle(
 		recoveredText,
 		forceFailureNotice,
 		priorTerminalPlanSealed,
+		resumesAtMs,
+		status,
 	}: PersonaFailureInput) => {
-		runtime.readiness.recordFailure({
-			category: "turn",
-			code: "turn_failed",
-			detail: sanitizeDiagnosticDetail(error.message, 200) || "turn failed",
-			origin: key,
-		});
+		// The `/stop` reply already told the room; a failure notice would report a
+		// fault nobody had, and `/new` must not carry the stopped request over.
+		const stopped = error instanceof GjcRuntimeError && error.code === TURN_STOPPED_CODE;
+		if (!stopped)
+			runtime.readiness.recordFailure({
+				category: "turn",
+				code: "turn_failed",
+				detail: sanitizeDiagnosticDetail(error.message, 200) || "turn failed",
+				origin: key,
+			});
 		try {
 			const failureNotice = formatFailureNotice(error);
-			console.error(failureNotice);
+			if (!stopped) console.error(failureNotice);
 			// Nothing answered this turn: a later `/new` must carry its messages (#409).
-			if (nonLoopback && !recoveredText && !assistantDeliveryStarted)
+			if (nonLoopback && !recoveredText && !assistantDeliveryStarted && !stopped)
 				options.database.core.metaSet(`turn-failed:${key}:${input.turn.opRef}`, new Date().toISOString());
 			// The turn wrote its answer before it failed (#210): deliver it through
 			// the ordinary terminal slot. It then counts as a visible reply, and the
@@ -7246,19 +7305,34 @@ async function createInboundTurnLifecycle(
 			if (recoveredText) applyShutup(recoveredText);
 			if (nonLoopback && recoveredText)
 				await deliverAssistantText(recoveredText, "terminal", priorTerminalPlanSealed === true);
-			if (nonLoopback && assistantDeliveryStarted)
-				options.database.transaction((tx) =>
-					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision),
-				);
-			if (nonLoopback && (!assistantDeliveryStarted || forceFailureNotice)) {
+			// A turn stopped before it was sent read none of its context: only the
+			// stopped request itself is done with.
+			if (nonLoopback && (assistantDeliveryStarted || stopped))
+				options.database.transaction((tx) => {
+					if (status?.neverSent) options.database.inbox.contextConsume(tx, [input.turn.triggerMessageId]);
+					else options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision);
+				});
+			if (nonLoopback && !stopped && (!assistantDeliveryStarted || forceFailureNotice)) {
 				// Recovery can observe the same failed terminal after the notice was
 				// persisted but before the trigger was settled. Reuse the trigger's
 				// terminal delivery identity instead of emitting another failure. A
 				// hard stall cutoff also sends this notice after interim speech: that
 				// speech did not answer the trigger.
 				const failureDeliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
-				const failureText = formatFailureChatNotice(error);
-				const repeated = runtime.delivery.repeatsFailureNotice(origin, failureText);
+				const waitUntilMs = resumesAtMs ?? status?.usageLimit?.resetsAtMs;
+				const failureText =
+					waitUntilMs === undefined
+						? formatFailureChatNotice(error)
+						: runtime.personaSessions.renderLocalizedNotice(
+								resumesAtMs === undefined ? "turn.limit.reached" : "turn.limit.resuming",
+								resumesAtMs === undefined
+									? { at: describeReset(waitUntilMs) }
+									: { wait: describeWait(waitUntilMs, Date.now()) },
+								row,
+								key,
+							);
+				// A scheduled resume is a promise, and the previous one may have been cancelled since.
+				const repeated = resumesAtMs === undefined && runtime.delivery.repeatsFailureNotice(origin, failureText);
 				const notice = repeated
 					? undefined
 					: runtime.delivery.prepareFailureNotice(turnId, origin, failureText, failureDeliveryId);
@@ -8278,6 +8352,18 @@ function ownerAuthoredOn(origin: OriginRef, config: GatewayConfig, carrier: unkn
  * DM policy, owner identity, allowlist, and group gates apply before `/new`,
  * `/reset`, or `/model` can mutate persistent session state.
  */
+
+const STOP_REPLIES: Readonly<
+	Record<StopTurnOutcome | "unsupported" | "dropped" | "resume_cancelled" | "failed", string>
+> = {
+	stopped: "Stopped. The session is kept, so your next message continues from here.",
+	stopping: "Stopping; the current step has not ended yet.",
+	dropped: "Stopped before it started. What was waiting is dropped and the session is kept.",
+	resume_cancelled: "Cancelled the automatic resume. The session is kept.",
+	not_running: "Nothing is running in this conversation.",
+	failed: "The stop did not go through, so the turn may still be running. Send /stop again.",
+	unsupported: "This engine cannot stop a running turn. Send /new to leave it behind and start a fresh session.",
+};
 
 function commandAuthorised(
 	origin: Parameters<typeof decideEngagement>[0],

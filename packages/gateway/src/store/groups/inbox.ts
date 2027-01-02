@@ -1532,6 +1532,32 @@ export class InboxGroup {
 		return [...messageIds];
 	}
 
+	/** Messages from the chat still waiting for a turn, oldest first. */
+	pendingPlatform(originKey: string): InboundMessageRow[] {
+		return this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND source = 'platform' AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid`,
+			)
+			.all(originKey) as InboundMessageRow[];
+	}
+
+	/** Queued usage-limit resumes (`limitResumeMessageId`) that no turn has started on. */
+	queuedLimitResumes(originKey: string): string[] {
+		return this.#db
+			.prepare(
+				`SELECT message_id FROM inbound_messages WHERE origin_key = ? AND source = 'lane_report' AND message_id GLOB 'agent-run/*/limit-[0-9]*' AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND}`,
+			)
+			.all(originKey)
+			.map((row) => (row as { message_id: string }).message_id);
+	}
+
+	discardQueuedLimitResumes(tx: WriteTx, originKey: string): string[] {
+		const ids = this.queuedLimitResumes(originKey);
+		const finish = this.#db.prepare("UPDATE inbound_messages SET state = 'done' WHERE message_id = ?");
+		for (const id of ids) finish.run(tx, id);
+		return ids;
+	}
+
 	discardBefore(tx: WriteTx, originKey: string, floorAt: string): string[] {
 		const ids = this.#db
 			.prepare(

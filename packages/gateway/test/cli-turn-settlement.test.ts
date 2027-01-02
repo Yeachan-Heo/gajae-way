@@ -141,6 +141,88 @@ describe("per-turn settlement", () => {
 	}, 15_000);
 });
 
+describe("stopTurn", () => {
+	test("does not signal the turn when the stop cannot be stored", async () => {
+		const { port, store, bind } = await scriptedPort(`sleep 1\n${claudeResult("ANSWER")}`);
+		const session = await bind("slack/dm/STOP-UNSTORED");
+		await port.send({ ...session, text: "hi", opRef: "gw-unstored" });
+		const started = Date.now() + 5_000;
+		const stored = `claude_op:${session.sessionId}:gw-unstored`;
+		while (Date.now() < started && !store.core.metaGet(stored)?.includes('"pid"')) await Bun.sleep(10);
+		const core = store.core as { metaSet(key: string, value: string): void };
+		const metaSet = core.metaSet;
+		core.metaSet = () => {
+			throw new Error("database or disk is full");
+		};
+		try {
+			await expect(port.stopTurn({ ...session, opRef: "gw-unstored" })).rejects.toThrow("disk is full");
+		} finally {
+			core.metaSet = metaSet;
+		}
+		const deadline = Date.now() + 8_000;
+		const status = async () => (await port.status({ ...session, opRef: "gw-unstored" })).status.status;
+		while (Date.now() < deadline && (await status()) !== "terminal_ok") await Bun.sleep(20);
+		expect(await port.fetchLastAssistant(session)).toMatchObject({ text: "ANSWER" });
+	}, 15_000);
+
+	test("is stored before the signal, so a restart in between settles it as stopped", async () => {
+		const { port, store, recoveredPort, bind } = await scriptedPort("exec sleep 30");
+		const session = await bind("slack/dm/STOP-CRASH");
+		await port.send({ ...session, text: "hi", opRef: "gw-crash" });
+		const stored = `claude_op:${session.sessionId}:gw-crash`;
+		let atSignal: string | undefined;
+		const terminate = port.terminateHost.bind(port);
+		port.terminateHost = async (input) => {
+			atSignal = store.core.metaGet(stored);
+			return await terminate(input);
+		};
+		expect(await port.stopTurn({ ...session, opRef: "gw-crash" })).toBe("stopped");
+		store.core.metaSet(stored, atSignal ?? "");
+		const report = await recoveredPort().status({ ...session, opRef: "gw-crash" });
+		expect(report.status).toMatchObject({ status: "failed", error: { code: "turn_stopped" } });
+	}, 15_000);
+
+	test("ends work that outlives the answer and keeps the answer", async () => {
+		const { port, store, bind } = await scriptedPort(`${claudeResult("ANSWER")}\nexec sleep 30`);
+		const session = await bind("slack/dm/STOP-BACKGROUND");
+		await port.send({ ...session, text: "hi", opRef: "gw-late" });
+		const key = `claude_op:${session.sessionId}:gw-late`;
+		const deadline = Date.now() + 5_000;
+		while (Date.now() < deadline && !store.core.metaGet(key)?.includes("ANSWER")) await Bun.sleep(10);
+		let atSignal = "";
+		const terminate = port.terminateHost.bind(port);
+		port.terminateHost = async (input) => {
+			atSignal = store.core.metaGet(key) ?? "";
+			return await terminate(input);
+		};
+		expect(await port.stopTurn({ ...session, opRef: "gw-late" })).toBe("stopped");
+		// A gateway that dies at the signal still has the answer.
+		expect(JSON.parse(atSignal)).toMatchObject({ status: "terminal_ok", replyText: "ANSWER", stopRequested: true });
+		expect(await port.turnRunning(session)).toBe(false);
+		expect(await port.fetchLastAssistant(session)).toMatchObject({ text: "ANSWER" });
+	}, 15_000);
+});
+
+test("a usage limit survives a restart while the process lingers", async () => {
+	const limited = emit({
+		type: "assistant",
+		session_id: "s-1",
+		error: "rate_limit",
+		is_api_error_message: true,
+		api_error_params: { rate_limit_info: { rateLimitType: "five_hour", resetsAt: 1_900_000_000 } },
+	});
+	const { port, store, recoveredPort, bind } = await scriptedPort(
+		`${limited}\n${claudeResult("limit reached", { is_error: true })}\nexec sleep 30`,
+	);
+	const session = await bind("slack/dm/LIMIT-HELD");
+	await port.send({ ...session, text: "hi", opRef: "gw-limit" });
+	const key = `claude_op:${session.sessionId}:gw-limit`;
+	const deadline = Date.now() + 5_000;
+	while (Date.now() < deadline && !store.core.metaGet(key)?.includes("claude_rate_limit")) await Bun.sleep(10);
+	const report = await recoveredPort().status({ ...session, opRef: "gw-limit" });
+	expect(report.usageLimit).toEqual({ window: "five_hour", resetsAtMs: 1_900_000_000_000 });
+}, 15_000);
+
 describe("output of no submitted run", () => {
 	// Claude Code reports work its killed predecessor left behind before it answers a resumed prompt.
 	const leftover = claudeResult("", { origin: { kind: "task-notification" } });
