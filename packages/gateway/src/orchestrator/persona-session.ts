@@ -849,6 +849,71 @@ function compactionEffectKey(originKey: string): string {
 	return `compaction-effect:${originKey}`;
 }
 
+const COMPACTION_ESCALATION_PREFIX = "compaction-escalation:";
+
+/**
+ * Durable intent written when a second consecutive compaction no-op decides to
+ * move the origin to a fresh session, kept until trigger requeue and epoch
+ * rotation commit atomically (or startup recovery honors it exactly once).
+ */
+interface CompactionEscalationIntent {
+	readonly sessionId: string;
+	readonly epoch: number;
+	readonly opRef: string;
+	readonly attempts: number;
+	readonly triggerMessageId?: string;
+}
+
+function compactionEscalationKey(originKey: string): string {
+	return `${COMPACTION_ESCALATION_PREFIX}${originKey}`;
+}
+
+function parseCompactionEscalationIntent(value: string | undefined): CompactionEscalationIntent | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const record = JSON.parse(value) as Partial<CompactionEscalationIntent>;
+		if (
+			typeof record !== "object" ||
+			record === null ||
+			typeof record.sessionId !== "string" ||
+			record.sessionId.length === 0 ||
+			!Number.isSafeInteger(record.epoch) ||
+			typeof record.opRef !== "string" ||
+			record.opRef.length === 0 ||
+			!Number.isSafeInteger(record.attempts)
+		)
+			return undefined;
+		if (
+			record.triggerMessageId !== undefined &&
+			(typeof record.triggerMessageId !== "string" || record.triggerMessageId.length === 0)
+		)
+			return undefined;
+		return {
+			sessionId: record.sessionId,
+			epoch: record.epoch as number,
+			opRef: record.opRef,
+			attempts: Math.max(0, record.attempts as number),
+			...(record.triggerMessageId === undefined ? {} : { triggerMessageId: record.triggerMessageId }),
+		};
+	} catch {}
+	return undefined;
+}
+
+/** Origins with a committed-but-unfinished compaction escalation intent. */
+function compactionEscalationOrigins(store: Store): string[] {
+	const origins: string[] = [];
+	for (const key of store.core.metaKeysInRange(COMPACTION_ESCALATION_PREFIX, `${COMPACTION_ESCALATION_PREFIX}\uffff`)) {
+		if (parseCompactionEscalationIntent(store.core.metaGet(key)) === undefined) {
+			try {
+				store.core.metaDelete(key);
+			} catch {}
+			continue;
+		}
+		origins.push(key.slice(COMPACTION_ESCALATION_PREFIX.length));
+	}
+	return origins;
+}
+
 function parseCompactionEffectState(value: string | undefined): CompactionEffectState | undefined {
 	if (value === undefined) return undefined;
 	try {
@@ -2605,6 +2670,7 @@ export class PersonaSessionManager {
 			...escalationNoticeOrigins(this.#database),
 			...pendingExitReceiptAckOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
+			...compactionEscalationOrigins(this.#database),
 			...terminalTextLateOrigins(this.#database),
 			...this.#database.inbox.nonterminalOrigins(),
 			...this.#database.inbox.pendingOrigins(),
@@ -4010,6 +4076,7 @@ class OriginActor {
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
 		await this.#probeLateTerminalTexts();
+		this.#discardStaleCompactionEscalation();
 		const turns = this.#manager.database.inbox.nonterminalTurns(this.originKey);
 		const open = new Set(turns.map((turn) => turn.opRef));
 		for (const key of this.#loggedRecoveryHolds) {
@@ -4031,7 +4098,32 @@ class OriginActor {
 				);
 			}
 		}
+		this.#discardStaleCompactionEscalation();
 		if (!this.#current) await this.#dispatchNext();
+	}
+
+	#discardStaleCompactionEscalation(): void {
+		const database = this.#manager.database;
+		const key = compactionEscalationKey(this.originKey);
+		const raw = database.core.metaGet(key);
+		if (raw === undefined) return;
+		const intent = parseCompactionEscalationIntent(raw);
+		const row = intent ? database.inbox.turnRow(intent.opRef) : undefined;
+		const honorable =
+			intent !== undefined &&
+			intent.epoch === this.#epoch() &&
+			row !== undefined &&
+			row.state === "pending" &&
+			row.turn_state === "bound" &&
+			!database.inbox.sendAttempted(intent.opRef) &&
+			localPreflightRejection(database, intent.opRef) === undefined &&
+			!this.#quarantinedTurn(intent.opRef);
+		if (honorable) return;
+		database.core.metaDelete(key);
+		this.#manager.log(
+			`persona_compaction_escalation_discarded origin=${this.originKey} epoch=${this.#epoch()} opRef=${intent?.opRef ?? "malformed"} reason=stale_intent`,
+			"warn",
+		);
 	}
 
 	#quarantinedTurn(opRef: string): boolean {
@@ -4704,6 +4796,18 @@ class OriginActor {
 			await this.#settleLocalPreflightRejection(bound, localRejection);
 			return;
 		}
+		if (turn.state === "bound" && !retired) {
+			const escalation = parseCompactionEscalationIntent(
+				this.#manager.database.core.metaGet(compactionEscalationKey(this.originKey)),
+			);
+			if (
+				escalation !== undefined &&
+				escalation.opRef === turn.opRef &&
+				!this.#manager.database.inbox.sendAttempted(turn.opRef)
+			) {
+				if (await this.#honorCompactionEscalation(turn, escalation)) return;
+			}
+		}
 		if (turn.state === "bound" && this.#releaseUnadmittedTurn(turn, retired, "recovery")) return;
 		const sessionId = turn.sessionId;
 		if (!sessionId) {
@@ -4860,6 +4964,41 @@ class OriginActor {
 				return;
 			}
 		}
+	}
+
+	/**
+	 * Honors a durable second-noop escalation left by an interrupted process:
+	 * requeues the bound trigger and rotates the epoch in one transaction, then
+	 * deletes the intent so later recovery passes never repeat the rotation.
+	 */
+	async #honorCompactionEscalation(turn: InboundTurn, intent: CompactionEscalationIntent): Promise<boolean> {
+		const database = this.#manager.database;
+		const key = compactionEscalationKey(this.originKey);
+		let nextEpoch: number | undefined;
+		const honored = database.transaction((tx) => {
+			const current = parseCompactionEscalationIntent(database.core.metaGet(key));
+			if (!current || current.opRef !== turn.opRef) return false;
+			const row = database.inbox.turnRow(turn.opRef);
+			if (!row || row.state !== "pending" || row.turn_state !== "bound") return false;
+			retryInboundTurn(database, tx, turn.opRef, { provenance: "other" });
+			nextEpoch = database.bindings.rotateEpoch(tx, this.originKey);
+			database.core.metaDelete(compactionEffectKey(this.originKey));
+			database.core.metaDelete(unresolvedCompactionKey(this.originKey));
+			database.core.metaDelete(key);
+			return true;
+		});
+		if (!honored) {
+			this.#discardStaleCompactionEscalation();
+			return false;
+		}
+		const sessionId = turn.sessionId ?? intent.sessionId;
+		this.#manager.log(
+			`persona_compaction_escalated origin=${this.originKey} epoch=${turn.epoch} nextEpoch=${nextEpoch} opRef=${turn.opRef} session=${sessionId} attempts=${intent.attempts} reason=noop action=fresh_session`,
+			"warn",
+		);
+		await this.#terminateRetiredSession(sessionId, "compaction_noop");
+		await this.#dispatchNext();
+		return true;
 	}
 
 	/**
@@ -5298,6 +5437,7 @@ class OriginActor {
 			if (escalate) {
 				this.#manager.database.core.metaDelete(unresolvedCompactionKey(this.originKey));
 				this.#manager.database.core.metaDelete(compactionEffectKey(this.originKey));
+				this.#manager.database.core.metaDelete(compactionEscalationKey(this.originKey));
 				if (triggerId !== undefined)
 					this.#manager.database.core.metaSet(compactionNoticeKey(this.originKey, opRef), triggerId);
 			}
@@ -9220,32 +9360,60 @@ class OriginActor {
 		// it. A non-reducing run is a noop, not a success; repeated noops rotate.
 		if (effect?.pendingTokensBefore !== undefined && usage !== undefined) {
 			const tokensBefore = effect.pendingTokensBefore;
-			// Backends such as agy can only sample context at the end of a turn, so
-			// this sample already includes the turn that followed the compaction.
-			// Discount that turn's own estimated additions before comparing: an
-			// effective compaction must not be logged as a noop just because the
-			// next turn grew the context by as much or more than it removed.
-			const turnTokensAdded = usage.turnTokensAdded ?? 0;
-			const comparedTokens = usage.tokens - turnTokensAdded;
-			if (comparedTokens < tokensBefore) {
-				database.core.metaDelete(effectKey);
-				effect = undefined;
+			if (usage.turnGrowthUnmeasured === true) {
+				// A restart interrupted a post-compaction turn before its growth was
+				// sampled. The comparison is inconclusive, not a noop: clear the
+				// pending verification without adding a noop or escalating.
+				const noops = effect.noops;
+				if (noops > 0) {
+					const nextEffect: CompactionEffectState = { sessionId, noops };
+					database.core.metaSet(effectKey, JSON.stringify(nextEffect));
+					effect = nextEffect;
+				} else {
+					database.core.metaDelete(effectKey);
+					effect = undefined;
+				}
 				this.#manager.log(
-					`persona_compaction_verified origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} evidence=tokens_reduced status=succeeded`,
-				);
-			} else {
-				const noops = effect.noops + 1;
-				this.#manager.log(
-					`persona_compaction_noop origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} noops=${noops}`,
+					`persona_compaction_inconclusive origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens} evidence=turn_growth_unmeasured status=inconclusive`,
 					"warn",
 				);
-				if (noops >= COMPACTION_NOOP_ATTEMPTS) {
+			} else {
+				// Backends such as agy can only sample context at the end of a turn, so
+				// this sample already includes the turn that followed the compaction.
+				// Discount that turn's own estimated additions before comparing: an
+				// effective compaction must not be logged as a noop just because the
+				// next turn grew the context by as much or more than it removed.
+				const turnTokensAdded = usage.turnTokensAdded ?? 0;
+				const comparedTokens = usage.tokens - turnTokensAdded;
+				if (comparedTokens < tokensBefore) {
 					database.core.metaDelete(effectKey);
-					throw new CompactionNoopError(noops);
+					database.core.metaDelete(compactionEscalationKey(this.originKey));
+					effect = undefined;
+					this.#manager.log(
+						`persona_compaction_verified origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} evidence=tokens_reduced status=succeeded`,
+					);
+				} else {
+					const noops = effect.noops + 1;
+					this.#manager.log(
+						`persona_compaction_noop origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens_before=${tokensBefore} tokens_after=${usage.tokens}${turnTokensAdded > 0 ? ` turn_tokens=${turnTokensAdded}` : ""} noops=${noops}`,
+						"warn",
+					);
+					if (noops >= COMPACTION_NOOP_ATTEMPTS) {
+						const trigger = database.inbox.turnRow(opRef);
+						const intent: CompactionEscalationIntent = {
+							sessionId,
+							epoch,
+							opRef,
+							attempts: noops,
+							...(trigger ? { triggerMessageId: trigger.message_id } : {}),
+						};
+						database.core.metaSet(compactionEscalationKey(this.originKey), JSON.stringify(intent));
+						throw new CompactionNoopError(noops);
+					}
+					const nextEffect: CompactionEffectState = { sessionId, noops };
+					database.core.metaSet(effectKey, JSON.stringify(nextEffect));
+					effect = nextEffect;
 				}
-				const nextEffect: CompactionEffectState = { sessionId, noops };
-				database.core.metaSet(effectKey, JSON.stringify(nextEffect));
-				effect = nextEffect;
 			}
 		}
 		const belowLine = usage !== undefined && usage.tokens < PERSONA_COMPACTION_TOKENS;
@@ -9286,22 +9454,32 @@ class OriginActor {
 		);
 		let effectiveStatus: string = status;
 		let noops = effect?.noops ?? 0;
-		if (status === "succeeded" && usage !== undefined && effectUnverified === true) {
-			// The backend only reported exit/completion; the next context reading
-			// must prove the run actually reduced tokens before it is a success.
-			effectiveStatus = "pending";
-			const pendingEffect: CompactionEffectState = { sessionId, noops, pendingTokensBefore: usage.tokens };
-			database.core.metaSet(effectKey, JSON.stringify(pendingEffect));
-			effect = pendingEffect;
+		let unverifiedWithoutBaseline = false;
+		if (status === "succeeded" && effectUnverified === true) {
+			if (usage !== undefined) {
+				// The backend only reported exit/completion; the next context reading
+				// must prove the run actually reduced tokens before it is a success.
+				effectiveStatus = "pending";
+				const pendingEffect: CompactionEffectState = { sessionId, noops, pendingTokensBefore: usage.tokens };
+				database.core.metaSet(effectKey, JSON.stringify(pendingEffect));
+				effect = pendingEffect;
+			} else {
+				// No readable baseline: keep the result unverified, preserving any
+				// existing effect/noop/escalation state instead of claiming success.
+				effectiveStatus = "inconclusive";
+				unverifiedWithoutBaseline = true;
+			}
 		} else if (status === "succeeded") {
 			// A backend that reports completion (gjc compaction.run) is its own
-			// proof; clear any earlier pending/noop state for this session.
+			// proof; clear any earlier pending/noop state for this session and any
+			// stale escalation intent.
 			if (effect !== undefined) database.core.metaDelete(effectKey);
+			database.core.metaDelete(compactionEscalationKey(this.originKey));
 			effect = undefined;
 			noops = 0;
 		}
 		this.#manager.log(
-			`persona_compaction origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage?.tokens ?? "unknown"} status=${effectiveStatus}${code ? ` code=${code}` : ""}${detail ? ` detail=${safeDiagnostic(detail)}` : ""}${outcomeUnknown ? " outcome=unknown" : ""}${unresolved ? " after=unresolved" : ""}${effectiveStatus === "pending" ? " evidence=unverified" : ""} elapsedMs=${this.#manager.now() - startedAt}`,
+			`persona_compaction origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage?.tokens ?? "unknown"} status=${effectiveStatus}${code ? ` code=${code}` : ""}${detail ? ` detail=${safeDiagnostic(detail)}` : ""}${outcomeUnknown ? " outcome=unknown" : ""}${unresolved ? " after=unresolved" : ""}${effectiveStatus === "pending" ? " evidence=unverified" : effectiveStatus === "inconclusive" ? " evidence=unverified_no_baseline" : ""} elapsedMs=${this.#manager.now() - startedAt}`,
 		);
 		// Behind an unresolved run, only the host dispatcher's answer to this run
 		// proves the earlier one is over (gjc orders them): a refusal before
@@ -9318,6 +9496,12 @@ class OriginActor {
 				unresolved && outcomeUnknown === true,
 				code,
 			);
+		if (unverifiedWithoutBaseline) {
+			// The answered run proves no earlier run is still queued, but exit 0
+			// without a baseline is not proof of reduction. Do not report compacted.
+			database.core.metaDelete(unresolvedKey);
+			return { ...(usage ? { usage } : {}), compacted: false };
+		}
 		// The run is answered and nothing compacting remains, but an unverified
 		// backend still owes its post-run context reading; the send goes ahead.
 		if (effectiveStatus === "pending" || status === "succeeded") return { compacted: true };

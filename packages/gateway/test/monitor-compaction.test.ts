@@ -4409,6 +4409,530 @@ test("consecutive context failures with native compaction unavailable roll, and 
 	}
 });
 
+test("an unverified compaction arms the monitor roll only after a context reading proves it did not reduce", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-unverified-"));
+	try {
+		let empty = true;
+		const compaction: CompactionPort = {
+			run: async () => ({ status: "succeeded", effectUnverified: true, contextTokensBefore: 120_000 }),
+		};
+		const { database, registry, pipeline, turns, sessionPort } = await harness(directory, {
+			contextFailureRollThreshold: 1,
+			compaction,
+			contextUsage: () => ({ percent: 60, tokens: 120_000 }),
+			respond: (prompt) => (empty ? "" : echoNotes(prompt)),
+		});
+		const requestedSampleContext: Array<boolean | undefined> = [];
+		const request = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			requestedSampleContext.push(input.sampleContext);
+			return await request(input);
+		};
+		const monitor = registry.add({
+			name: "native-unverified",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["nu.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "nu.tick"));
+
+		// One context failure already meets this threshold, but a compaction whose
+		// effect is only pending verification must not roll the session.
+		await pipeline.submitAwaitable(monitor.monitorId, "nu.tick", { tick: 0 });
+		let state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.contextFailures).toBe(1);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(state.pendingCompactionVerification).toEqual({
+			sessionId: "event-session-e0",
+			epoch: 0,
+			tokensBefore: 120_000,
+		});
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(0);
+
+		// The next readable sample is the same 120_000 tokens: compaction proved
+		// ineffective and feeds the existing failure streak without incrementing it.
+		empty = false;
+		await pipeline.submitAwaitable(monitor.monitorId, "nu.tick", { tick: 1 });
+		expect(requestedSampleContext[1]).toBe(true);
+		state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.contextFailures).toBe(1);
+		expect(state.pendingRoll).toBe("context_failures_native_compaction_failed");
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(0);
+		await pipeline.submitAwaitable(monitor.monitorId, "nu.tick", { tick: 2 });
+		expect(requestedSampleContext[2]).toBeUndefined();
+		expect(turns.at(-1)?.sessionId).toBe("event-session-e1");
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(1);
+		expect(pipeline.sessionSafetyState(sessionKey).lastRoll).toBe("context_failures_native_compaction_failed");
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a verified noop with one of two required failures does not roll and preserves the streak", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-noop-streak-"));
+	try {
+		let empty = true;
+		const compaction: CompactionPort = {
+			run: async () => ({ status: "succeeded", effectUnverified: true, contextTokensBefore: 120_000 }),
+		};
+		const { database, registry, pipeline } = await harness(directory, {
+			contextFailureRollThreshold: 2,
+			compaction,
+			contextUsage: () => ({ percent: 60, tokens: 120_000 }),
+			respond: (prompt) => (empty ? "" : echoNotes(prompt)),
+		});
+		const monitor = registry.add({
+			name: "native-noop-threshold",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["nt.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "nt.tick"));
+		await pipeline.submitAwaitable(monitor.monitorId, "nt.tick", { tick: 0 });
+		empty = false;
+		await pipeline.submitAwaitable(monitor.monitorId, "nt.tick", { tick: 1 });
+		const state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.contextFailures).toBe(1);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(0);
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an unverified compaction without a baseline stays pending and repeated failures reach the roll policy", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-no-baseline-"));
+	try {
+		const compaction: CompactionPort = {
+			run: async () => ({ status: "succeeded", effectUnverified: true }),
+		};
+		const { database, registry, pipeline, sessionPort } = await harness(directory, {
+			contextFailureRollThreshold: 2,
+			compaction,
+			contextUsage: () => undefined,
+			respond: () => "",
+		});
+		const requestedSampleContext: Array<boolean | undefined> = [];
+		const request = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			requestedSampleContext.push(input.sampleContext);
+			return await request(input);
+		};
+		const monitor = registry.add({
+			name: "native-no-baseline",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["nb.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "nb.tick"));
+		await pipeline.submitAwaitable(monitor.monitorId, "nb.tick", { tick: 0 });
+		let state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.contextFailures).toBe(1);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(state.pendingCompactionVerification).toEqual({
+			sessionId: "event-session-e0",
+			epoch: 0,
+			tokensBefore: undefined,
+		});
+		await pipeline.submitAwaitable(monitor.monitorId, "nb.tick", { tick: 1 });
+		expect(requestedSampleContext[1]).toBe(true);
+		state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.contextFailures).toBe(2);
+		expect(state.nativeCompaction).toBe("failed");
+		expect(state.pendingRoll).toBe("context_failures_native_compaction_failed");
+		await pipeline.submitAwaitable(monitor.monitorId, "nb.tick", { tick: 2 });
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(1);
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an unsampled successful turn keeps pending verification and its context failure streak", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-unsampled-"));
+	try {
+		let empty = true;
+		let sample = false;
+		const compaction: CompactionPort = {
+			run: async () => ({ status: "succeeded", effectUnverified: true, contextTokensBefore: 120_000 }),
+		};
+		const { database, registry, pipeline } = await harness(directory, {
+			contextFailureRollThreshold: 2,
+			compaction,
+			contextUsage: () => (sample ? { percent: 60, tokens: 120_000 } : undefined),
+			respond: (prompt) => (empty ? "" : echoNotes(prompt)),
+		});
+		const monitor = registry.add({
+			name: "native-unsampled",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["ns.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "ns.tick"));
+		await pipeline.submitAwaitable(monitor.monitorId, "ns.tick", { tick: 0 });
+		empty = false;
+		await pipeline.submitAwaitable(monitor.monitorId, "ns.tick", { tick: 1 });
+		let state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.pendingCompactionVerification).toEqual({
+			sessionId: "event-session-e0",
+			epoch: 0,
+			tokensBefore: 120_000,
+		});
+		expect(state.contextFailures).toBe(1);
+		expect(state.pendingRoll).toBeUndefined();
+		empty = true;
+		sample = true;
+		await pipeline.submitAwaitable(monitor.monitorId, "ns.tick", { tick: 2 });
+		state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.contextFailures).toBe(2);
+		expect(state.pendingRoll).toBe("context_failures_native_compaction_failed");
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("unmeasured post-compaction turn growth makes verification inconclusive instead of a noop", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-unmeasured-"));
+	try {
+		let empty = true;
+		let sample = false;
+		const compaction: CompactionPort = {
+			run: async () => ({ status: "succeeded", effectUnverified: true, contextTokensBefore: 120_000 }),
+		};
+		const { database, registry, pipeline, sessionPort } = await harness(directory, {
+			contextFailureRollThreshold: 1,
+			compaction,
+			contextUsage: () => (sample ? { percent: 60, tokens: 120_000, turnGrowthUnmeasured: true } : undefined),
+			respond: (prompt) => (empty ? "" : echoNotes(prompt)),
+		});
+		const requestedSampleContext: Array<boolean | undefined> = [];
+		const request = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			requestedSampleContext.push(input.sampleContext);
+			return await request(input);
+		};
+		const monitor = registry.add({
+			name: "native-unmeasured",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["nm.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "nm.tick"));
+		await pipeline.submitAwaitable(monitor.monitorId, "nm.tick", { tick: 0 });
+		empty = false;
+		sample = true;
+		await pipeline.submitAwaitable(monitor.monitorId, "nm.tick", { tick: 1 });
+		expect(requestedSampleContext[1]).toBe(true);
+		const state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.contextFailures).toBe(0);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(0);
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("bind-time epoch rotation clears stale pending verification and context failures", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-bind-rotate-"));
+	try {
+		let empty = true;
+		const compaction: CompactionPort = {
+			run: async () => ({ status: "succeeded", effectUnverified: true, contextTokensBefore: 120_000 }),
+		};
+		const { database, registry, pipeline, sessionPort, turns } = await harness(directory, {
+			contextFailureRollThreshold: 1,
+			compaction,
+			contextUsage: () => ({ percent: 60, tokens: 120_000 }),
+			respond: (prompt) => (empty ? "" : echoNotes(prompt)),
+		});
+		const requestedSampleContext: Array<boolean | undefined> = [];
+		const request = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			requestedSampleContext.push(input.sampleContext);
+			return await request(input);
+		};
+		const monitor = registry.add({
+			name: "native-bind-rotate",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["br.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "br.tick"));
+		await pipeline.submitAwaitable(monitor.monitorId, "br.tick", { tick: 0 });
+		let state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.contextFailures).toBe(1);
+		expect(state.pendingCompactionVerification).toEqual({
+			sessionId: "event-session-e0",
+			epoch: 0,
+			tokensBefore: 120_000,
+		});
+		expect(state.pendingRoll).toBeUndefined();
+
+		empty = false;
+		let failBinds = 3;
+		const bind = sessionPort.bind.bind(sessionPort);
+		sessionPort.bind = async (input) => {
+			if (failBinds > 0) {
+				failBinds -= 1;
+				throw new GjcCliError("session unavailable", 0, "", { code: "session_unavailable" });
+			}
+			return await bind(input);
+		};
+		for (let tick = 1; tick <= 3; tick += 1) {
+			await pipeline.submitAwaitable(monitor.monitorId, "br.tick", { tick });
+			if (tick === 1) {
+				state = pipeline.sessionSafetyState(sessionKey);
+				expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(0);
+				expect(state.pendingCompactionVerification).toEqual({
+					sessionId: "event-session-e0",
+					epoch: 0,
+					tokensBefore: 120_000,
+				});
+				expect(state.contextFailures).toBe(1);
+				expect(state.pendingRoll).toBeUndefined();
+			}
+		}
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(1);
+		state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.contextFailures).toBe(0);
+
+		const requestCount = requestedSampleContext.length;
+		await pipeline.submitAwaitable(monitor.monitorId, "br.tick", { tick: 4 });
+		expect(requestedSampleContext[requestCount]).toBeUndefined();
+		state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.contextFailures).toBe(0);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(turns.at(-1)?.sessionId).toBe("event-session-e1");
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a stolen monitor lease prevents the failure path from mutating safety state or compacting", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-failure-lease-"));
+	try {
+		const compaction = stubPort("unavailable");
+		const { database, registry, pipeline, sessionPort } = await harness(directory, {
+			contextFailureRollThreshold: 2,
+			compaction,
+			contextUsage: () => ({ percent: 60, tokens: 120_000 }),
+			respond: () => "",
+		});
+		let leaseStolen = false;
+		const originalLeaseOwner = database.monitors.eventLiveLeaseOwner.bind(database.monitors);
+		database.monitors.eventLiveLeaseOwner = ((eventId: string, now?: number) =>
+			leaseStolen ? "another-lease" : originalLeaseOwner(eventId, now)) as typeof database.monitors.eventLiveLeaseOwner;
+		const request = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			const result = await request(input);
+			leaseStolen = true;
+			return result;
+		};
+		const monitor = registry.add({
+			name: "native-failure-lease",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["fl.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "fl.tick"));
+		const eventId = await pipeline.submitAwaitable(monitor.monitorId, "fl.tick", { tick: 0 });
+		expect(database.monitors.failure(eventId)?.code).toBe("authoring_context_exhausted");
+		expect(compaction.calls).toEqual([]);
+		const state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.contextFailures).toBe(0);
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.pendingRoll).toBeUndefined();
+		database.monitors.eventLiveLeaseOwner = originalLeaseOwner as typeof database.monitors.eventLiveLeaseOwner;
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a lease stolen during awaited native compaction rolls back safety mutations", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-lease-during-compaction-"));
+	try {
+		let leaseStolen = false;
+		const compactionCalls: string[] = [];
+		const compaction: CompactionPort = {
+			run: async () => {
+				compactionCalls.push("run");
+				leaseStolen = true;
+				return { status: "succeeded", effectUnverified: true, contextTokensBefore: 120_000 };
+			},
+		};
+		const { database, registry, pipeline } = await harness(directory, {
+			contextFailureRollThreshold: 1,
+			compaction,
+			contextUsage: () => ({ percent: 60, tokens: 120_000 }),
+			respond: () => "",
+		});
+		const originalLeaseOwner = database.monitors.eventLiveLeaseOwner.bind(database.monitors);
+		database.monitors.eventLiveLeaseOwner = ((eventId: string, now?: number) =>
+			leaseStolen ? "another-lease" : originalLeaseOwner(eventId, now)) as typeof database.monitors.eventLiveLeaseOwner;
+		const monitor = registry.add({
+			name: "native-lease-during-compaction",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["lc.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "lc.tick"));
+		const eventId = await pipeline.submitAwaitable(monitor.monitorId, "lc.tick", { tick: 0 });
+		expect(database.monitors.failure(eventId)?.code).toBe("authoring_context_exhausted");
+		expect(compactionCalls).toEqual(["run"]);
+		const state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.contextFailures).toBe(0);
+		expect(state.lastContextTokens).toBeUndefined();
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.nativeCompaction).toBeUndefined();
+		expect(state.pendingRoll).toBeUndefined();
+		database.monitors.eventLiveLeaseOwner = originalLeaseOwner as typeof database.monitors.eventLiveLeaseOwner;
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an unsampled answer clears mismatched pending verification and resets the context streak", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-stale-pending-unsampled-"));
+	try {
+		let empty = true;
+		const compaction: CompactionPort = {
+			run: async () => ({ status: "succeeded", effectUnverified: true, contextTokensBefore: 120_000 }),
+		};
+		const { database, registry, pipeline } = await harness(directory, {
+			contextFailureRollThreshold: 1,
+			compaction,
+			contextUsage: () => undefined,
+			respond: (prompt) => (empty ? "" : echoNotes(prompt)),
+		});
+		const monitor = registry.add({
+			name: "native-stale-pending-unsampled",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["sp.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "sp.tick"));
+		await pipeline.submitAwaitable(monitor.monitorId, "sp.tick", { tick: 0 });
+		expect(pipeline.sessionSafetyState(sessionKey).pendingCompactionVerification).toEqual({
+			sessionId: "event-session-e0",
+			epoch: 0,
+			tokensBefore: 120_000,
+		});
+		database.transaction((tx) => database.bindings.rotateEpoch(tx, sessionKey));
+		empty = false;
+		await pipeline.submitAwaitable(monitor.monitorId, "sp.tick", { tick: 1 });
+		const state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.contextFailures).toBe(0);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(1);
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an unverified compaction without a baseline treats the next readable sample as inconclusive", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-no-baseline-sample-"));
+	try {
+		let empty = true;
+		let sample = false;
+		const compaction: CompactionPort = {
+			run: async () => ({ status: "succeeded", effectUnverified: true }),
+		};
+		const { database, registry, pipeline, sessionPort } = await harness(directory, {
+			contextFailureRollThreshold: 1,
+			compaction,
+			contextUsage: () => (sample ? { percent: 60, tokens: 120_000 } : undefined),
+			respond: (prompt) => (empty ? "" : echoNotes(prompt)),
+		});
+		const requestedSampleContext: Array<boolean | undefined> = [];
+		const request = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			requestedSampleContext.push(input.sampleContext);
+			return await request(input);
+		};
+		const monitor = registry.add({
+			name: "native-no-baseline-sample",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["nbs.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "nbs.tick"));
+		await pipeline.submitAwaitable(monitor.monitorId, "nbs.tick", { tick: 0 });
+		expect(pipeline.sessionSafetyState(sessionKey).pendingRoll).toBeUndefined();
+		empty = false;
+		sample = true;
+		await pipeline.submitAwaitable(monitor.monitorId, "nbs.tick", { tick: 1 });
+		expect(requestedSampleContext[1]).toBe(true);
+		const state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.contextFailures).toBe(0);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(0);
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("an unverified compaction proven to reduce context clears pending verification and keeps the session", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-reduced-"));
+	try {
+		let empty = true;
+		const compaction: CompactionPort = {
+			run: async () => ({ status: "succeeded", effectUnverified: true, contextTokensBefore: 120_000 }),
+		};
+		const { database, registry, pipeline, turns, sessionPort } = await harness(directory, {
+			contextFailureRollThreshold: 1,
+			compaction,
+			// Raw 125_000 is above the baseline, but 10_000 of it is this turn's
+			// growth: 115_000 discounted is below the 120_000 baseline.
+			contextUsage: () => ({ percent: 62.5, tokens: 125_000, turnTokensAdded: 10_000 }),
+			respond: (prompt) => (empty ? "" : echoNotes(prompt)),
+		});
+		const requestedSampleContext: Array<boolean | undefined> = [];
+		const request = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			requestedSampleContext.push(input.sampleContext);
+			return await request(input);
+		};
+		const monitor = registry.add({
+			name: "native-reduced",
+			trigger: { kind: "cron", schedule: "*/10 * * * *" },
+			eventTypes: ["nr.tick"],
+			burstPolicy: "serialize",
+		});
+		const sessionKey = originKey(monitorSessionOrigin(monitor.monitorId, "nr.tick"));
+		await pipeline.submitAwaitable(monitor.monitorId, "nr.tick", { tick: 0 });
+		expect(pipeline.sessionSafetyState(sessionKey).pendingRoll).toBeUndefined();
+		empty = false;
+		await pipeline.submitAwaitable(monitor.monitorId, "nr.tick", { tick: 1 });
+		expect(requestedSampleContext[1]).toBe(true);
+		await pipeline.submitAwaitable(monitor.monitorId, "nr.tick", { tick: 2 });
+		const state = pipeline.sessionSafetyState(sessionKey);
+		expect(state.pendingCompactionVerification).toBeUndefined();
+		expect(state.contextFailures).toBe(0);
+		expect(state.pendingRoll).toBeUndefined();
+		expect(turns.every((turn) => turn.sessionId === "event-session-e0")).toBe(true);
+		expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(0);
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a compaction port that reports success keeps the session, however long the failure streak", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-native-ok-"));
 	try {

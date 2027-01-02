@@ -93,6 +93,10 @@ export type NativeCompactionStatus = "succeeded" | "failed" | "skipped" | "unava
 
 export interface NativeCompactionResult {
 	readonly status: NativeCompactionStatus;
+	/** A `succeeded` run whose effect still needs a context reading to verify. */
+	readonly effectUnverified?: boolean;
+	/** Pre-compaction token baseline for verifying an unverified effect. */
+	readonly contextTokensBefore?: number;
 }
 
 /**

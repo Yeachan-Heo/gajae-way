@@ -162,6 +162,8 @@ interface CliOperationRecord {
 	contextUsage?: SessionContextUsage;
 	/** Estimated content bytes for the first context sample after a compaction. */
 	turnAddedBytes?: TurnAddedBytes;
+	/** True once this turn's post-compaction growth was consumed or accumulated. */
+	sampleSettled?: boolean;
 	readonly completion: Promise<void>;
 	resolveCompletion: () => void;
 }
@@ -285,6 +287,33 @@ function contentBytes(value: unknown): number {
 function estimateTurnTokensFromBytes(bytes: number): number {
 	if (bytes <= 0) return 0;
 	return Math.max(1, Math.floor(bytes / COMPACTION_TURN_TOKEN_ESTIMATE_BYTES));
+}
+
+interface CompactionSampleState {
+	readonly bytes: number;
+	readonly unmeasured: boolean;
+}
+
+/**
+ * Durable accumulator for post-compaction turn growth while no token sample has
+ * arrived yet. Legacy pending markers are the bare string `"1"` (zero bytes).
+ * `unmeasured` marks an interrupted in-flight turn whose growth was not tracked.
+ */
+function parseCompactionSampleState(value: string | undefined): CompactionSampleState | undefined {
+	if (value === undefined) return undefined;
+	if (value === "1") return { bytes: 0, unmeasured: false };
+	try {
+		const parsed = JSON.parse(value) as { readonly bytes?: unknown; readonly unmeasured?: unknown };
+		if (parsed !== null && typeof parsed === "object" && typeof parsed.bytes === "number") {
+			if (Number.isSafeInteger(parsed.bytes) && parsed.bytes >= 0)
+				return { bytes: parsed.bytes, unmeasured: parsed.unmeasured === true };
+		}
+	} catch {}
+	return { bytes: 0, unmeasured: false };
+}
+
+function serializeCompactionSampleState(state: CompactionSampleState): string {
+	return JSON.stringify({ bytes: state.bytes, ...(state.unmeasured ? { unmeasured: true } : {}) });
 }
 
 interface TurnAddedBytes {
@@ -1661,12 +1690,21 @@ export class CliSessionPort implements SessionPort {
 				outcomeUnknown: true,
 			};
 		}
+		const tokensBefore = this.#lastContextUsage(input.sessionId)?.tokens;
 		this.#invalidateContextUsage(input.sessionId);
 		if (this.#adapter.verifyCompactionEffect === true) {
-			// The next context sample AGY reports will be taken after the following
-			// turn has run; mark it so that turn's estimated growth is attached.
-			this.#database.core.metaSet(this.#compactionSamplePendingKey(input.sessionId), "1");
-			return { status: "succeeded", answered: true, effectUnverified: true };
+			// The next context sample this engine reports will be taken after the
+			// following turn has run; mark it so that turn's estimated growth is
+			// attached. Never overwrite an earlier pending accumulator: a second
+			// compaction before any sample must keep the growth already tracked.
+			const pendingKey = this.#compactionSamplePendingKey(input.sessionId);
+			if (this.#database.core.metaGet(pendingKey) === undefined) this.#database.core.metaSet(pendingKey, "1");
+			return {
+				status: "succeeded",
+				answered: true,
+				effectUnverified: true,
+				...(tokensBefore === undefined ? {} : { contextTokensBefore: tokensBefore }),
+			};
 		}
 		return { status: "succeeded", answered: true };
 	}
@@ -2003,21 +2041,31 @@ export class CliSessionPort implements SessionPort {
 		};
 	}
 
-	#persistOp(record: CliOperationRecord, options: { readonly bestEffort?: boolean } = {}): void {
+	#persistOp(
+		record: CliOperationRecord,
+		options: { readonly bestEffort?: boolean; readonly atomicMetaDeleteKey?: string } = {},
+	): boolean {
 		const unconfirmed = record.terminationUnconfirmed === true;
-		try {
+		const write = () => {
 			this.#database.core.metaSet(
 				this.#operationMetaKey(record.sessionId, record.opRef),
 				JSON.stringify(this.#operationPayload(record)),
 			);
+			if (options.atomicMetaDeleteKey !== undefined) this.#database.core.metaDelete(options.atomicMetaDeleteKey);
+		};
+		try {
+			if (options.atomicMetaDeleteKey === undefined) write();
+			else this.#database.transaction(() => write());
 		} catch (error) {
 			if (!options.bestEffort) throw error;
 			/* store may already be closed during shutdown */
+			return false;
 		}
 		if ((record.status === "terminal_ok" || record.status === "failed") && !unconfirmed) {
 			this.#trackTerminalOperation(record);
 			this.#prunePersistedTerminalOperations(this.#operationMetaKey(record.sessionId, record.opRef));
 		}
+		return true;
 	}
 
 	#prunePersistedTerminalOperations(protectKey?: string): void {
@@ -2251,8 +2299,19 @@ export class CliSessionPort implements SessionPort {
 			...(record.pid === undefined ? {} : { pid: record.pid }),
 			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
 		};
+		const identity = record.submitted === true ? this.#operationIdentity(key) : undefined;
 		try {
-			this.#database.core.metaSet(key, JSON.stringify(reconciled));
+			// The terminal operation and the unmeasured pending-sample flag commit
+			// together: a crash between them would make recovery skip the finished op.
+			this.#database.transaction(() => {
+				this.#database.core.metaSet(key, JSON.stringify(reconciled));
+				if (!identity || this.#adapter.verifyCompactionEffect !== true) return;
+				const pendingKey = this.#compactionSamplePendingKey(identity.sessionId);
+				const state = parseCompactionSampleState(this.#database.core.metaGet(pendingKey));
+				if (state !== undefined && !state.unmeasured) {
+					this.#database.core.metaSet(pendingKey, serializeCompactionSampleState({ ...state, unmeasured: true }));
+				}
+			});
 		} catch {
 			/* store may already be closed during shutdown */
 		}
@@ -3041,6 +3100,7 @@ export class CliSessionPort implements SessionPort {
 				this.#activeTurns.delete(record.sessionId);
 			}
 			this.#touchActivity(record.sessionId, "idle");
+			this.#settleUnrecordedTurnSample(record);
 			this.#persistOp(record, { bestEffort: true });
 			await this.#drainTails(record.sessionId, relay);
 			if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
@@ -3282,6 +3342,7 @@ export class CliSessionPort implements SessionPort {
 				this.#activeTurns.delete(record.sessionId);
 			}
 			this.#touchActivity(record.sessionId, "idle");
+			this.#settleUnrecordedTurnSample(record);
 			this.#persistOp(record, { bestEffort: true });
 			await this.#drainTails(record.sessionId, relay);
 			record.resolveCompletion();
@@ -3515,32 +3576,73 @@ export class CliSessionPort implements SessionPort {
 			);
 	}
 
+	#trackedTurnBytes(record: CliOperationRecord, responseText: string | undefined): number {
+		const tracker = record.turnAddedBytes;
+		if (!tracker) return 0;
+		let bytes =
+			tracker.promptBytes +
+			Math.max(tracker.assistantTextBytes, responseText === undefined ? 0 : Buffer.byteLength(responseText, "utf8"));
+		for (const value of tracker.toolParameterBytes.values()) bytes += value;
+		for (const value of tracker.toolOutputBytes.values()) bytes += value;
+		return bytes;
+	}
+
+	#accumulatePendingSampleBytes(sessionId: string, bytes: number): boolean {
+		if (bytes <= 0) return true;
+		const pendingKey = this.#compactionSamplePendingKey(sessionId);
+		let priorRaw: string | undefined;
+		try {
+			priorRaw = this.#database.core.metaGet(pendingKey);
+		} catch {
+			return false;
+		}
+		const prior = parseCompactionSampleState(priorRaw);
+		if (prior === undefined) return true;
+		try {
+			this.#database.core.metaSet(
+				pendingKey,
+				serializeCompactionSampleState({ bytes: prior.bytes + bytes, unmeasured: prior.unmeasured }),
+			);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Durably carries a turn without a token sample forward to the next sampled turn. */
+	#accumulateUnsampledTurnBytes(record: CliOperationRecord, responseText?: string): boolean {
+		if (!record.turnAddedBytes) return true;
+		const bytes = this.#trackedTurnBytes(record, responseText);
+		return this.#accumulatePendingSampleBytes(record.sessionId, bytes);
+	}
+
+	/** Stream/exit paths that end without a result event still owe their growth. */
+	#settleUnrecordedTurnSample(record: CliOperationRecord): void {
+		if (this.#adapter.verifyCompactionEffect !== true) return;
+		if (record.sampleSettled || !record.submitted) return;
+		if (!record.turnAddedBytes) {
+			record.sampleSettled = true;
+			return;
+		}
+		let pendingRaw: string | undefined;
+		try {
+			pendingRaw = this.#database.core.metaGet(this.#compactionSamplePendingKey(record.sessionId));
+		} catch {
+			return;
+		}
+		if (pendingRaw === undefined) {
+			record.sampleSettled = true;
+			return;
+		}
+		record.sampleSettled = this.#accumulateUnsampledTurnBytes(record);
+	}
+
 	#finalizeFromResult(
 		record: CliOperationRecord,
 		event: Extract<CliStreamEvent, { readonly event: "result" }>,
 		fallbackText: string,
 	): void {
 		record.terminalAt = this.#now();
-		if (event.usage?.totalTokens !== undefined) {
-			let turnTokensAdded: number | undefined;
-			if (this.#adapter.verifyCompactionEffect === true) {
-				const pendingKey = this.#compactionSamplePendingKey(record.sessionId);
-				if (this.#database.core.metaGet(pendingKey) !== undefined && record.turnAddedBytes !== undefined) {
-					const tracker = record.turnAddedBytes;
-					let bytes =
-						tracker.promptBytes + Math.max(tracker.assistantTextBytes, Buffer.byteLength(event.response ?? "", "utf8"));
-					for (const value of tracker.toolParameterBytes.values()) bytes += value;
-					for (const value of tracker.toolOutputBytes.values()) bytes += value;
-					turnTokensAdded = estimateTurnTokensFromBytes(bytes);
-					this.#database.core.metaDelete(pendingKey);
-				}
-			}
-			record.contextUsage = {
-				percent: event.usage.contextPercent ?? 0,
-				tokens: event.usage.totalTokens,
-				...(turnTokensAdded === undefined || turnTokensAdded === 0 ? {} : { turnTokensAdded }),
-			};
-		}
 		if (event.status === "SUCCESS") {
 			record.status = "terminal_ok";
 			record.replyText = event.response.trim() || fallbackText;
@@ -3549,6 +3651,35 @@ export class CliSessionPort implements SessionPort {
 			record.status = "failed";
 			record.errorCode = event.finishedReason ?? this.#code("turn_failed");
 			record.errorMessage = event.error ?? `${this.#engine} turn ended with status ${event.status}`;
+		}
+		if (this.#adapter.verifyCompactionEffect === true) {
+			if (event.usage?.totalTokens !== undefined) {
+				const pendingKey = this.#compactionSamplePendingKey(record.sessionId);
+				const pendingState = parseCompactionSampleState(this.#database.core.metaGet(pendingKey));
+				if (pendingState === undefined) {
+					record.contextUsage = { percent: event.usage.contextPercent ?? 0, tokens: event.usage.totalTokens };
+					record.sampleSettled = true;
+				} else {
+					const currentBytes = this.#trackedTurnBytes(record, event.response ?? "");
+					const turnTokensAdded = estimateTurnTokensFromBytes(pendingState.bytes + currentBytes);
+					record.contextUsage = {
+						percent: event.usage.contextPercent ?? 0,
+						tokens: event.usage.totalTokens,
+						...(turnTokensAdded === 0 ? {} : { turnTokensAdded }),
+						...(pendingState.unmeasured ? { turnGrowthUnmeasured: true } : {}),
+					};
+					record.sampleSettled = true;
+					if (this.#persistOp(record, { bestEffort: true, atomicMetaDeleteKey: pendingKey })) return;
+					// The corrected reading did not become durable: keep the marker and
+					// carry this turn's growth forward with the retained accumulator.
+					delete record.contextUsage;
+					record.sampleSettled = this.#accumulatePendingSampleBytes(record.sessionId, currentBytes);
+				}
+			} else {
+				record.sampleSettled = this.#accumulateUnsampledTurnBytes(record, event.response ?? "");
+			}
+		} else if (event.usage?.totalTokens !== undefined) {
+			record.contextUsage = { percent: event.usage.contextPercent ?? 0, tokens: event.usage.totalTokens };
 		}
 		this.#persistOp(record, { bestEffort: true });
 	}

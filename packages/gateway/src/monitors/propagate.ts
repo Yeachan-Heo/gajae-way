@@ -88,6 +88,7 @@ import {
 	MONITOR_PROTOCOL_FAILURE_ROLL_THRESHOLD,
 	MONITOR_STALLED_BUSY_REPLACEMENT_EVIDENCE_MS,
 	type MonitorDigestNote,
+	type NativeCompactionResult,
 	type NativeCompactionStatus,
 	type SessionRollReason,
 	unavailableCompactionPort,
@@ -455,6 +456,14 @@ export interface StalledBusyEvidence {
  * `turns` is recorded but never a roll trigger — it exists so an operator can
  * see how long a session has been alive next to the failure evidence.
  */
+export type PendingCompactionSampleResult = "noop" | "reduced" | "inconclusive";
+
+export interface PendingCompactionVerificationState {
+	readonly sessionId: string;
+	readonly epoch: number;
+	readonly tokensBefore: number | undefined;
+}
+
 export interface MonitorSessionSafetyState {
 	/** Authoring turns taken in the current epoch. OBSERVATIONAL ONLY. */
 	turns: number;
@@ -515,6 +524,11 @@ export interface MonitorSessionSafetyState {
 	firstAttemptBindFailures: number;
 	/** Result of the last native-compaction attempt, or undefined if never attempted. */
 	nativeCompaction: NativeCompactionStatus | undefined;
+	/**
+	 * A `succeeded` compaction whose effect is pending verification by the next
+	 * context sample. It is NOT proof of failure yet, so it never arms a roll alone.
+	 */
+	pendingCompactionVerification: PendingCompactionVerificationState | undefined;
 	/** Last observed context token count in the current session epoch. */
 	lastContextTokens: number | undefined;
 	/** Armed roll: consumed at the next dispatch boundary. */
@@ -807,6 +821,7 @@ export class MonitorPropagator {
 		this.#appliedServiceTiers.delete(current.sessionId);
 		const state = this.#safetyState(key);
 		state.pendingRoll = undefined;
+		state.pendingCompactionVerification = undefined;
 		state.lastContextTokens = undefined;
 		state.stalledSessionId = undefined;
 		state.contextFailures = 0;
@@ -2507,6 +2522,7 @@ export class MonitorPropagator {
 			// session is still the live one.
 			let boundSessionId: string | undefined;
 			let boundSessionEpoch: number | undefined;
+			let sampledContextUsage: SessionRequestResult["contextUsage"];
 			let dispatchPhase = "bind";
 			let dispatchOperation: string | undefined;
 			let dispatchOperationArgs: Record<string, unknown> | undefined;
@@ -2879,6 +2895,9 @@ export class MonitorPropagator {
 										this.#persistBindTimeoutCounter(sessionOriginKey, 0, boundEpoch);
 										safety.bindTimeoutFailures = 0;
 										safety.bindTimeoutEpoch = boundEpoch;
+										safety.pendingCompactionVerification = undefined;
+										safety.contextFailures = 0;
+										safety.lastContextTokens = undefined;
 										// Issue #780 P2 #2: Clear escalation streaks when epoch rotates to prevent
 										// cross-epoch escalation duplicates. Each new epoch starts with a fresh streak.
 										safety.escalatedForCurrentStreak = false;
@@ -3197,11 +3216,14 @@ export class MonitorPropagator {
 						// Bind the answer to this operation (#809): request() reads the
 						// op-owned turn.result over its own relay before closing it.
 						fetchWorkerOutput: true,
-						...(reusedOpRef === undefined && this.#registry.get(monitor.monitorId)?.contextRollTokens !== undefined
+						...(reusedOpRef === undefined &&
+						(this.#registry.get(monitor.monitorId)?.contextRollTokens !== undefined ||
+							this.#safety.get(sessionOriginKey)?.pendingCompactionVerification !== undefined)
 							? { sampleContext: true }
 							: {}),
 					};
 					const requestResult = reusedOpRef === undefined ? await this.#sessionPort.request(requestInput) : undefined;
+					sampledContextUsage = requestResult?.contextUsage;
 					const response =
 						requestResult !== undefined
 							? await this.#responseFromTurn(requestResult, turn, claimed)
@@ -3249,19 +3271,37 @@ export class MonitorPropagator {
 					// answer: it is not evidence of context exhaustion. An empty answer
 					// does not clear the context-failure streak here and never samples
 					// context or arms a size roll; it fails after the lease fence below.
-					if (boundSessionEpoch !== undefined && response.trim()) {
+					const responseLeaseOwned =
+						boundSessionEpoch !== undefined &&
+						response.trim().length > 0 &&
+						claimed.every((row) => this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now()) === leaseId);
+					if (responseLeaseOwned && boundSessionEpoch !== undefined) {
 						const safety = this.#safetyState(sessionOriginKey);
-						safety.contextFailures = 0;
 						// The runtime accepted and finished a turn, so it is not stalled.
 						safety.busyFailures = 0;
+						const currentAnswer =
+							this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch === boundSessionEpoch;
+						let verification: PendingCompactionSampleResult | undefined;
+						if (currentAnswer) {
+							const pending = safety.pendingCompactionVerification;
+							if (
+								pending !== undefined &&
+								(pending.sessionId !== boundSessionId || pending.epoch !== boundSessionEpoch)
+							)
+								safety.pendingCompactionVerification = undefined;
+						}
 						// Sampled inside request(); #responseFromTurn reads the op-owned
 						// turn.result and does not carry context data.
-						const contextUsage = requestResult?.contextUsage;
-						if (
-							contextUsage !== undefined &&
-							this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch === boundSessionEpoch
-						) {
+						const contextUsage = sampledContextUsage;
+						if (contextUsage !== undefined && currentAnswer) {
 							safety.lastContextTokens = contextUsage.tokens;
+							verification = this.#resolvePendingCompactionSample(
+								safety,
+								contextUsage,
+								sessionOriginKey,
+								boundSessionId,
+								boundSessionEpoch,
+							);
 							const currentMonitor = this.#registry.get(monitor.monitorId);
 							const contextRollTokens = currentMonitor?.contextRollTokens;
 							if (contextRollTokens !== undefined && !safety.pendingRoll && contextUsage.tokens >= contextRollTokens) {
@@ -3283,6 +3323,29 @@ export class MonitorPropagator {
 									),
 								);
 							}
+						}
+						if (verification === "noop") {
+							// A disproved compaction is a reason the existing failure streak
+							// may roll, not a fresh failure: never increment the streak.
+							const reason = decideSessionRoll({
+								consecutiveContextFailures: safety.contextFailures,
+								threshold: this.#contextFailureRollThreshold,
+								nativeCompaction: "failed",
+							});
+							if (
+								reason &&
+								(!safety.pendingRoll || safety.pendingRoll === "context_budget") &&
+								this.#registry.get(monitor.monitorId)
+							) {
+								safety.pendingRoll = reason;
+								console.warn(
+									`monitor session safety net armed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} context_failures=${safety.contextFailures}/${this.#contextFailureRollThreshold} native_compaction=noop turns=${safety.turns}`,
+								);
+							}
+							// Keep the streak across the verifying sample. If it was below the
+							// threshold it still counts toward a later context failure.
+						} else if (currentAnswer && safety.pendingCompactionVerification === undefined) {
+							safety.contextFailures = 0;
 						}
 					}
 					// Lease fencing: after an await, this attempt may no longer own the
@@ -3995,18 +4058,24 @@ export class MonitorPropagator {
 					console.error(
 						`monitor dispatch failed (${reportedCode}): events ${claimed.map((row) => row.event_id).join(",")}`,
 					);
-					await this.#recordAuthoringFailure({
-						sessionOriginKey,
-						failureClass,
-						// Passed for PURE classification only (executor sub-kind). The message
-						// is never logged or persisted from here.
-						error,
-						sessionId: boundSessionId,
-						boundEpoch: boundSessionEpoch,
-						replayed: replayedBatch,
-						monitor,
-						stalledProtectedUntil,
-					});
+					const failureLeaseOwned = () =>
+						claimed.length > 0 &&
+						claimed.every((row) => this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now()) === leaseId);
+					if (failureLeaseOwned())
+						await this.#recordAuthoringFailure({
+							sessionOriginKey,
+							failureClass,
+							// Passed for PURE classification only (executor sub-kind). The message
+							// is never logged or persisted from here.
+							error,
+							sessionId: boundSessionId,
+							boundEpoch: boundSessionEpoch,
+							replayed: replayedBatch,
+							monitor,
+							stalledProtectedUntil,
+							contextUsage: sampledContextUsage,
+							leaseOwned: failureLeaseOwned,
+						});
 				} finally {
 					clearTimeout(periodAlarm);
 					flushReadinessFailure();
@@ -4423,6 +4492,7 @@ export class MonitorPropagator {
 			stalledSessionId: armingTerminalRebind,
 			priorRunBusyFailures: 0,
 			nativeCompaction: undefined,
+			pendingCompactionVerification: undefined,
 			lastContextTokens: undefined,
 			pendingRoll: armingTerminalRebind ? "session_terminal_rebindable" : undefined,
 			lastRoll: undefined,
@@ -4728,6 +4798,44 @@ export class MonitorPropagator {
 		}
 	}
 
+	#resolvePendingCompactionSample(
+		state: MonitorSessionSafetyState,
+		contextUsage: NonNullable<SessionRequestResult["contextUsage"]>,
+		origin: string,
+		sessionId: string | undefined,
+		boundEpoch: number | undefined,
+	): PendingCompactionSampleResult | undefined {
+		const pending = state.pendingCompactionVerification;
+		if (pending === undefined) return undefined;
+		if (sessionId === undefined || boundEpoch === undefined) return undefined;
+		if (pending.sessionId !== sessionId || pending.epoch !== boundEpoch) {
+			state.pendingCompactionVerification = undefined;
+			return undefined;
+		}
+		state.pendingCompactionVerification = undefined;
+		if (contextUsage.turnGrowthUnmeasured === true) {
+			console.warn(
+				`monitor native compaction verification inconclusive for ${origin}: session=${pending.sessionId} turn growth was not fully measured`,
+			);
+			return "inconclusive";
+		}
+		if (pending.tokensBefore === undefined) {
+			console.warn(
+				`monitor native compaction verification inconclusive for ${origin}: session=${pending.sessionId} no baseline token count`,
+			);
+			return "inconclusive";
+		}
+		const comparedTokens = contextUsage.tokens - (contextUsage.turnTokensAdded ?? 0);
+		if (comparedTokens >= pending.tokensBefore) {
+			state.nativeCompaction = "failed";
+			console.warn(
+				`monitor native compaction verified noop for ${origin}: session=${pending.sessionId} tokens_before=${pending.tokensBefore} tokens_after=${contextUsage.tokens} turn_tokens_added=${contextUsage.turnTokensAdded ?? 0}`,
+			);
+			return "noop";
+		}
+		return "reduced";
+	}
+
 	/**
 	 * THE ONE monitor-session failure classifier and native-compaction request
 	 * point (issue #68).
@@ -4763,10 +4871,17 @@ export class MonitorPropagator {
 		monitor: MonitorRecord;
 		/** Absolute end of this single scheduled slot's protected retry window, when one applies. */
 		stalledProtectedUntil?: number;
+		/** Context sample carried by the failed turn, when its port produced one. */
+		contextUsage?: SessionRequestResult["contextUsage"];
+		/** Live dispatch lease ownership predicate; checked again after awaited side effects. */
+		leaseOwned?: () => boolean;
 	}): Promise<void> {
 		const { sessionOriginKey, failureClass, error, sessionId, boundEpoch, replayed, monitor } = input;
 		if (!this.#registry.get(monitor.monitorId)) return;
+		const leaseOwned = input.leaseOwned ?? (() => true);
+		if (!leaseOwned()) return;
 		const state = this.#safetyState(sessionOriginKey);
+		const stateSnapshot = { ...state };
 		const liveEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
 		const currentEpoch = boundEpoch !== undefined && boundEpoch === liveEpoch;
 		const liveBinding = !replayed && currentEpoch;
@@ -5009,20 +5124,69 @@ export class MonitorPropagator {
 			);
 			return;
 		}
+		const priorPending = state.pendingCompactionVerification;
+		const priorPendingMatches =
+			priorPending !== undefined && priorPending.sessionId === sessionId && priorPending.epoch === boundEpoch;
+		const priorPendingBaseline = priorPendingMatches ? priorPending.tokensBefore : undefined;
+		if (priorPending !== undefined && !priorPendingMatches) state.pendingCompactionVerification = undefined;
+		let verification: PendingCompactionSampleResult | undefined;
+		if (input.contextUsage !== undefined && liveBinding) {
+			state.lastContextTokens = input.contextUsage.tokens;
+			verification = this.#resolvePendingCompactionSample(
+				state,
+				input.contextUsage,
+				sessionOriginKey,
+				sessionId,
+				boundEpoch,
+			);
+		} else if (priorPendingMatches) {
+			// Repeated context failures with no readable sample cannot keep deferring
+			// forever: the pending verification was not disproved by evidence, so it
+			// must not silently disarm the roll policy any longer.
+			verification = "noop";
+			state.pendingCompactionVerification = undefined;
+			console.warn(
+				`monitor native compaction verification inconclusive for ${sessionOriginKey}: session=${priorPending.sessionId} no readable sample followed another context failure`,
+			);
+		}
+		// Count the current turn's context failure once; a disproved prior compaction
+		// consults that same streak but never adds a synthetic extra failure.
 		state.contextFailures += 1;
-		const status = sessionId ? await this.#requestNativeCompaction(sessionId) : "unavailable";
+		const compaction = sessionId ? await this.#requestNativeCompaction(sessionId) : { status: "unavailable" as const };
+		if (!leaseOwned()) {
+			Object.assign(state, stateSnapshot);
+			return;
+		}
+		const status = compaction.status;
 		state.nativeCompaction = status;
+		if (status === "succeeded" && compaction.effectUnverified === true) {
+			const tokensBefore = compaction.contextTokensBefore ?? state.lastContextTokens ?? priorPendingBaseline;
+			state.pendingCompactionVerification =
+				sessionId !== undefined && boundEpoch !== undefined
+					? { sessionId, epoch: boundEpoch, tokensBefore }
+					: undefined;
+			if (state.pendingCompactionVerification !== undefined) {
+				// Pending verification is not proof of failure; wait for a context sample
+				// unless a prior sample already proved the earlier compaction ineffective.
+				if (verification !== "noop") return;
+			}
+		} else {
+			state.pendingCompactionVerification = undefined;
+		}
+		const effectiveStatus =
+			status === "succeeded" && compaction.effectUnverified === true && verification === "noop" ? "failed" : status;
+		if (effectiveStatus !== status) state.nativeCompaction = effectiveStatus;
 		const reason = decideSessionRoll({
 			consecutiveContextFailures: state.contextFailures,
 			threshold: this.#contextFailureRollThreshold,
-			nativeCompaction: status,
+			nativeCompaction: effectiveStatus,
 		});
 		if (!reason || !this.#registry.get(monitor.monitorId)) return;
 		// Arm, do not roll here: the roll must happen at the dispatch boundary
 		// where no batch is in flight.
 		state.pendingRoll = reason;
 		console.warn(
-			`monitor session safety net armed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} context_failures=${state.contextFailures}/${this.#contextFailureRollThreshold} native_compaction=${status} turns=${state.turns}`,
+			`monitor session safety net armed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} context_failures=${state.contextFailures}/${this.#contextFailureRollThreshold} native_compaction=${effectiveStatus} turns=${state.turns}`,
 		);
 	}
 	/**
@@ -5030,11 +5194,11 @@ export class MonitorPropagator {
 	 * defence, and the ONLY place the gateway requests it. A port that throws did
 	 * not compact, so it reports `failed`; the thrown message never escapes.
 	 */
-	async #requestNativeCompaction(sessionId: string): Promise<NativeCompactionStatus> {
+	async #requestNativeCompaction(sessionId: string): Promise<NativeCompactionResult> {
 		try {
-			return (await this.#compaction.run(sessionId)).status;
+			return await this.#compaction.run(sessionId);
 		} catch {
-			return "failed";
+			return { status: "failed" };
 		}
 	}
 	/** Resolves when the current background retired-session sweep finishes (for tests and diagnostics). */
@@ -5267,6 +5431,7 @@ export class MonitorPropagator {
 		const handoffKey = monitorRollHandoffKey(sessionOriginKey);
 		if (!this.#registry.get(monitor.monitorId)) {
 			state.pendingRoll = undefined;
+			state.pendingCompactionVerification = undefined;
 			state.stalledSessionId = undefined;
 			state.lastContextTokens = undefined;
 			this.#database.transaction(() => {
@@ -5446,6 +5611,7 @@ export class MonitorPropagator {
 			);
 		}
 		state.pendingRoll = undefined;
+		state.pendingCompactionVerification = undefined;
 		state.lastRoll = reason;
 		// The new epoch starts with a clean slate: the previous session's failure
 		// evidence is about a session that no longer exists.

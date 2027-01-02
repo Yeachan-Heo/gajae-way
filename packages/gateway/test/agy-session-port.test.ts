@@ -40,6 +40,8 @@ function makeFakeAgySpawn(
 		readonly error?: string;
 		readonly withTool?: boolean;
 		readonly toolOutput?: string;
+		/** End after emitting activity without a result event (stream/exit path). */
+		readonly noResult?: boolean;
 		/** Omitted `null` leaves the result without a usage field. */
 		readonly totalTokens?: number | null;
 	},
@@ -144,6 +146,7 @@ function makeFakeAgySpawn(
 					},
 				});
 			}
+			if (outcome.noResult) return;
 			if (outcome.error) {
 				emit({
 					event: "result",
@@ -5174,7 +5177,7 @@ describe("AgySessionPort", () => {
 					repo: workspace,
 					originKey: "slack/dm/UNVERIFIED",
 				}),
-			).toEqual({ status: "succeeded", answered: true, effectUnverified: true });
+			).toEqual({ status: "succeeded", answered: true, effectUnverified: true, contextTokensBefore: 110 });
 		} finally {
 			await client.stop();
 			store.close();
@@ -5231,7 +5234,7 @@ describe("AgySessionPort", () => {
 					repo: workspace,
 					originKey: "slack/dm/COMPACT-GROWTH",
 				}),
-			).toEqual({ status: "succeeded", answered: true, effectUnverified: true });
+			).toEqual({ status: "succeeded", answered: true, effectUnverified: true, contextTokensBefore: 250_000 });
 
 			const second = await port.request({
 				sessionId: binding.sessionId,
@@ -5272,6 +5275,521 @@ describe("AgySessionPort", () => {
 		} finally {
 			await client.stop();
 			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("post-compaction growth without usage accumulates durably across a restart", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-no-usage-restart-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => {
+				if (prompt === "tool without usage")
+					return {
+						reply: "r".repeat(60),
+						withTool: true,
+						toolOutput: "z".repeat(300),
+						totalTokens: null,
+					};
+				if (prompt === "after restart") return { reply: "s".repeat(40), totalTokens: 210_000 };
+				return { reply: "first", totalTokens: 250_000 };
+			}),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/COMPACT-NO-USAGE-RESTART", epoch: 1, repo: workspace });
+			const first = await port1.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "before compaction",
+				opRef: "gw-no-usage-1",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(first.contextUsage).toEqual({ percent: 0, tokens: 250_000 });
+			expect(
+				await port1.runCompaction({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					originKey: "slack/dm/COMPACT-NO-USAGE-RESTART",
+				}),
+			).toMatchObject({ status: "succeeded", answered: true, effectUnverified: true });
+
+			const unsampled = await port1.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "tool without usage",
+				opRef: "gw-no-usage-2",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(unsampled.assistant.text).toBe("r".repeat(60));
+			expect(unsampled.contextUsage).toBeUndefined();
+
+			store1.close();
+			store1Closed = true;
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const rebound = await port2.bind({ originKey: "slack/dm/COMPACT-NO-USAGE-RESTART", epoch: 1, repo: workspace });
+			expect(rebound.sessionId).toBe(binding.sessionId);
+			const sampled = await port2.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "after restart",
+				opRef: "gw-no-usage-3",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			const toolParameterBytes = Buffer.byteLength(JSON.stringify({ Path: "/tmp/a" }), "utf8");
+			const firstTurnBytes = Buffer.byteLength("tool without usage", "utf8") + 60 + toolParameterBytes + 300;
+			const secondTurnBytes = Buffer.byteLength("after restart", "utf8") + 40;
+			const expectedTurnTokens = Math.floor((firstTurnBytes + secondTurnBytes) / 6);
+			expect(sampled.contextUsage).toEqual({ percent: 0, tokens: 210_000, turnTokensAdded: expectedTurnTokens });
+			expect(store2.core.metaGet(`agy_compaction_sample:${binding.sessionId}`)).toBeUndefined();
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
+			await client.stop();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("a pending compaction sample survives when its corrected reading cannot be persisted, across a restart", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-sample-atomic-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => {
+				if (prompt === "sample turn")
+					return {
+						reply: "r".repeat(60),
+						withTool: true,
+						toolOutput: "z".repeat(300),
+						totalTokens: 205_000,
+					};
+				if (prompt === "after restart") return { reply: "s".repeat(40), totalTokens: 220_000 };
+				return { reply: "first", totalTokens: 250_000 };
+			}),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		const originalMetaDelete = store1.core.metaDelete.bind(store1.core);
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/COMPACT-SAMPLE-ATOMIC", epoch: 1, repo: workspace });
+			await port1.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "before compaction",
+				opRef: "gw-atomic-1",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			await port1.runCompaction({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				originKey: "slack/dm/COMPACT-SAMPLE-ATOMIC",
+			});
+			const opKey = `agy_op:${binding.sessionId}:gw-atomic-2`;
+			const pendingKey = `agy_compaction_sample:${binding.sessionId}`;
+			store1.core.metaDelete = ((key: string) => {
+				if (key === pendingKey) throw new Error("crash before the marker delete can commit");
+				originalMetaDelete(key);
+			}) as typeof store1.core.metaDelete;
+			try {
+				await port1.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "sample turn",
+					opRef: "gw-atomic-2",
+					sampleContext: true,
+					pollMs: 1,
+					maxWaitMs: 5_000,
+				});
+			} finally {
+				store1.core.metaDelete = originalMetaDelete as typeof store1.core.metaDelete;
+			}
+			const toolParameterBytes = Buffer.byteLength(JSON.stringify({ Path: "/tmp/a" }), "utf8");
+			const firstTurnBytes = Buffer.byteLength("sample turn", "utf8") + 60 + toolParameterBytes + 300;
+			expect(JSON.parse(store1.core.metaGet(pendingKey) ?? "{}")).toEqual({ bytes: firstTurnBytes });
+			const fallbackOp = JSON.parse(store1.core.metaGet(opKey) ?? "{}");
+			expect(fallbackOp.contextUsage).toBeUndefined();
+
+			store1.close();
+			store1Closed = true;
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const rebound = await port2.bind({ originKey: "slack/dm/COMPACT-SAMPLE-ATOMIC", epoch: 1, repo: workspace });
+			expect(rebound.sessionId).toBe(binding.sessionId);
+			const sampled = await port2.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "after restart",
+				opRef: "gw-atomic-3",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			const secondTurnBytes = Buffer.byteLength("after restart", "utf8") + 40;
+			const expectedTurnTokens = Math.floor((firstTurnBytes + secondTurnBytes) / 6);
+			expect(sampled.contextUsage).toEqual({ percent: 0, tokens: 220_000, turnTokensAdded: expectedTurnTokens });
+		} finally {
+			store1.core.metaDelete = originalMetaDelete as typeof store1.core.metaDelete;
+			if (!store1Closed) store1.close();
+			store2?.close();
+			await client.stop();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("a second agy compaction before a sample keeps accumulated post-compaction growth", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-second-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => {
+				if (prompt === "tool without usage")
+					return {
+						reply: "r".repeat(60),
+						withTool: true,
+						toolOutput: "z".repeat(300),
+						totalTokens: null,
+					};
+				if (prompt === "sampled after second") return { reply: "s".repeat(40), totalTokens: 210_000 };
+				return { reply: "first", totalTokens: 250_000 };
+			}),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/COMPACT-SECOND", epoch: 1, repo: workspace });
+			await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "before",
+				opRef: "gw-second-1",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(
+				await port.runCompaction({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					originKey: "slack/dm/COMPACT-SECOND",
+				}),
+			).toEqual({ status: "succeeded", answered: true, effectUnverified: true, contextTokensBefore: 250_000 });
+			await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "tool without usage",
+				opRef: "gw-second-2",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			const markerBefore = store.core.metaGet(`agy_compaction_sample:${binding.sessionId}`);
+			expect(markerBefore).toContain('"bytes"');
+			// A second compaction before any sample must preserve the accumulator.
+			expect(
+				await port.runCompaction({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					originKey: "slack/dm/COMPACT-SECOND",
+				}),
+			).toEqual({ status: "succeeded", answered: true, effectUnverified: true });
+			expect(store.core.metaGet(`agy_compaction_sample:${binding.sessionId}`)).toBe(markerBefore);
+			const sampled = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "sampled after second",
+				opRef: "gw-second-3",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			const toolParameterBytes = Buffer.byteLength(JSON.stringify({ Path: "/tmp/a" }), "utf8");
+			const firstNoUsageBytes = Buffer.byteLength("tool without usage", "utf8") + 60 + toolParameterBytes + 300;
+			const sampledTurnBytes = Buffer.byteLength("sampled after second", "utf8") + 40;
+			expect(sampled.contextUsage).toEqual({
+				percent: 0,
+				tokens: 210_000,
+				turnTokensAdded: Math.floor((firstNoUsageBytes + sampledTurnBytes) / 6),
+			});
+		} finally {
+			await client.stop();
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("a post-compaction turn ending without a result event accumulates its growth", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-no-result-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => {
+				if (prompt === "no result turn")
+					return {
+						reply: "",
+						withTool: true,
+						toolOutput: "z".repeat(300),
+						noResult: true,
+					};
+				if (prompt === "sampled after failure") return { reply: "s".repeat(40), totalTokens: 210_000 };
+				return { reply: "first", totalTokens: 250_000 };
+			}),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port.bind({ originKey: "slack/dm/COMPACT-NO-RESULT", epoch: 1, repo: workspace });
+			await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "before",
+				opRef: "gw-no-result-1",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			await port.runCompaction({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				originKey: "slack/dm/COMPACT-NO-RESULT",
+			});
+			await port
+				.request({
+					sessionId: binding.sessionId,
+					repo: workspace,
+					text: "no result turn",
+					opRef: "gw-no-result-2",
+					sampleContext: true,
+					pollMs: 1,
+					maxWaitMs: 5_000,
+				})
+				.catch(() => undefined);
+			const sampled = await port.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "sampled after failure",
+				opRef: "gw-no-result-3",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			const toolParameterBytes = Buffer.byteLength(JSON.stringify({ Path: "/tmp/a" }), "utf8");
+			const failedTurnBytes = Buffer.byteLength("no result turn", "utf8") + toolParameterBytes + 300;
+			const sampledTurnBytes = Buffer.byteLength("sampled after failure", "utf8") + 40;
+			expect(sampled.contextUsage).toEqual({
+				percent: 0,
+				tokens: 210_000,
+				turnTokensAdded: Math.floor((failedTurnBytes + sampledTurnBytes) / 6),
+			});
+		} finally {
+			await client.stop();
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("a restart during an in-flight post-compaction turn marks the pending sample inconclusive", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-inflight-restart-"));
+		const workspace = join(home, "workspace");
+		const dbPath = join(home, "gateway.db");
+		const invocations: FakeTurnInvocation[] = [];
+		const baseSpawn = makeFakeAgySpawn(invocations, (prompt) => {
+			if (prompt === "after restart") return { reply: "s".repeat(40), totalTokens: 210_000 };
+			return { reply: "first", totalTokens: 250_000 };
+		});
+		const silent = makeSilentAgySpawn();
+		let useSilent = false;
+		const spawn = ((cmd: string[], opts?: { cwd?: string; env?: Record<string, string> }) => {
+			if (
+				useSilent &&
+				cmd[1] !== "--version" &&
+				!(cmd[1] === "server" && cmd[2] === "status") &&
+				cmd[1] !== "conversations"
+			)
+				return silent.spawn(cmd, opts);
+			return baseSpawn(cmd, opts);
+		}) as unknown as SpawnFn;
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			spawn,
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store1 = await Store.open(dbPath, { authority });
+		let store1Closed = false;
+		let store2: Store | undefined;
+		try {
+			const port1 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store1,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+			});
+			const binding = await port1.bind({ originKey: "slack/dm/COMPACT-INFLIGHT", epoch: 1, repo: workspace });
+			await port1.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "before",
+				opRef: "gw-inflight-1",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			await port1.runCompaction({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				originKey: "slack/dm/COMPACT-INFLIGHT",
+			});
+			useSilent = true;
+			await port1.send({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "interrupted in flight",
+				opRef: "gw-inflight-2",
+			});
+			while (!(await port1.turnRunning({ sessionId: binding.sessionId, repo: workspace }))) await Bun.sleep(1);
+			while (silent.invocations.length < 1) await Bun.sleep(1);
+			silent.activities[0]?.("interrupted tool growth");
+			await Bun.sleep(1);
+			const token = silent.invocations[0]?.env?.GAJAEWAY_AGY_PRODUCER_TOKEN;
+			expect(token).toBeDefined();
+			const pid = 9000 + silent.invocations.length;
+			store1.close();
+			store1Closed = true;
+			const producers = new Map<number, FakeProducerState>([
+				[
+					pid,
+					{
+						identity: `${pid}:start`,
+						command: "/usr/local/bin/agy --input-format stream-json --output-format stream-json",
+						env: new Map([["GAJAEWAY_AGY_PRODUCER_TOKEN", token ?? ""]]),
+						live: true,
+					},
+				],
+			]);
+			const { control } = makeProcessControl(producers);
+			const markerKey = `agy_compaction_sample:${binding.sessionId}`;
+			const opKey = `agy_op:${binding.sessionId}:gw-inflight-2`;
+			store2 = await Store.open(dbPath, { authority });
+			const port2 = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store2,
+				client,
+				config: { serverMode: "attached", sandbox: true },
+				authority,
+				processControl: control,
+			});
+			const report = await port2.status({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				opRef: "gw-inflight-2",
+			});
+			expect(report.status.status).toBe("failed");
+			expect(report.status.error?.code).toBe("agy_interrupted");
+			expect(store2.core.metaGet(opKey)).toContain('"status":"failed"');
+			expect(store2.core.metaGet(markerKey)).toContain('"unmeasured":true');
+			useSilent = false;
+			await port2.bind({ originKey: "slack/dm/COMPACT-INFLIGHT", epoch: 1, repo: workspace });
+			const sampled = await port2.request({
+				sessionId: binding.sessionId,
+				repo: workspace,
+				text: "after restart",
+				opRef: "gw-inflight-3",
+				sampleContext: true,
+				pollMs: 1,
+				maxWaitMs: 5_000,
+			});
+			expect(sampled.contextUsage).toMatchObject({
+				percent: 0,
+				tokens: 210_000,
+				turnGrowthUnmeasured: true,
+			});
+		} finally {
+			if (!store1Closed) store1.close();
+			store2?.close();
 			await rm(home, { recursive: true, force: true });
 		}
 	});
