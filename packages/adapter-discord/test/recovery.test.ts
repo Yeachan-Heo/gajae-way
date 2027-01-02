@@ -6437,20 +6437,22 @@ test("a declined acknowledgement fallback is not evicted by later acknowledgemen
 	expect(state.acknowledged[laterTwo]).toBeDefined();
 });
 
-test("expiring unresolved legacy ACKs checkpoints the recovery boundary before dropping them", () => {
+test("expiring unresolved legacy ACKs checkpoints only their own conversation boundary before dropping them", () => {
 	const now = Date.now();
 	const expired = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 60_000);
 	const expiredLater = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 30_000);
 	const recent = snowflakeFromTimestamp(now - 60_000);
-	const staleWatermark = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 120_000);
-	const aheadWatermark = snowflakeFromTimestamp(now - 120_000);
+	const staleA = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 120_000);
+	const staleB = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 180_000);
+	const staleThreadB = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 150_000);
+	const aheadA = snowflakeFromTimestamp(now - 120_000);
 	const initial: RecoveryCursorState = {
-		...cursorState({ stale: staleWatermark, ahead: aheadWatermark }),
-		quarantined: { parked: { watermark: staleWatermark, seq: 1 } },
+		...cursorState({ "channel-a": staleA, "channel-b": staleB, "channel-ahead": aheadA }),
+		quarantined: { "thread-b": { watermark: staleThreadB, seq: 1 } },
 		acknowledged: {
-			[expired]: { seq: 1, legacyUnresolved: true },
-			[expiredLater]: { seq: 2, legacyUnresolved: true },
-			[recent]: { seq: 3, legacyUnresolved: true },
+			[expired]: { seq: 1, legacyUnresolved: true, originKey: "discord/channel/channel-a" },
+			[expiredLater]: { seq: 2, legacyUnresolved: true, originKey: "discord/channel/channel-a" },
+			[recent]: { seq: 3, legacyUnresolved: true, originKey: "discord/channel/channel-a" },
 		},
 		sequence: 3,
 	};
@@ -6458,19 +6460,106 @@ test("expiring unresolved legacy ACKs checkpoints the recovery boundary before d
 	expect(next.acknowledged[expired]).toBeUndefined();
 	expect(next.acknowledged[expiredLater]).toBeUndefined();
 	expect(next.acknowledged[recent]).toMatchObject({ seq: 3, legacyUnresolved: true });
-	expect(next.recoveredThrough.stale).toBe(expiredLater);
-	expect(next.recoveredThrough.ahead).toBe(aheadWatermark);
-	expect(next.quarantined.parked?.watermark).toBe(expiredLater);
+	expect(next.recoveredThrough["channel-a"]).toBe(expiredLater);
+	expect(next.recoveredThrough["channel-b"]).toBe(staleB);
+	expect(next.recoveredThrough["channel-ahead"]).toBe(aheadA);
+	expect(next.quarantined["thread-b"]?.watermark).toBe(staleThreadB);
 	expect(next.deadLetters).toMatchObject([
-		{ messageId: expiredLater, conversationId: "unknown", summary: expect.stringContaining("2 message(s)") },
+		{
+			messageId: expiredLater,
+			conversationId: "discord/channel/channel-a",
+			summary: expect.stringContaining("2 message(s)"),
+		},
 	]);
 	expect(expireUnresolvedLegacyAcknowledgements(next, now)).toBe(next);
-	// Recording a new acknowledgement after expiry preserves the same checkpointed state.
+	// Recording a new acknowledgement after expiry preserves the same scoped state.
 	const fresh = snowflakeFromTimestamp(now - 10_000);
-	const recorded = recordAcknowledged(initial, fresh, "discord/channel/channel-1");
+	const recorded = recordAcknowledged(initial, fresh, "discord/channel/channel-b");
 	expect(recorded.acknowledged[expired]).toBeUndefined();
 	expect(recorded.acknowledged[fresh]).toBeDefined();
-	expect(recorded.recoveredThrough.stale).toBe(expiredLater);
+	expect(recorded.recoveredThrough["channel-a"]).toBe(expiredLater);
+	expect(recorded.recoveredThrough["channel-b"]).toBe(staleB);
+	expect(recorded.quarantined["thread-b"]?.watermark).toBe(staleThreadB);
+});
+
+test("expiring an unresolved legacy ACK without origin provenance leaves every watermark untouched", () => {
+	const now = Date.now();
+	const expired = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 60_000);
+	const staleA = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 120_000);
+	const staleB = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 180_000);
+	const initial: RecoveryCursorState = {
+		...cursorState({ "channel-a": staleA, "channel-b": staleB }),
+		quarantined: { "thread-b": { watermark: staleB, seq: 1 } },
+		acknowledged: { [expired]: { seq: 1, legacyUnresolved: true } },
+		sequence: 1,
+	};
+	const next = expireUnresolvedLegacyAcknowledgements(initial, now);
+	expect(next).toBe(initial);
+	expect(next.acknowledged[expired]).toMatchObject({ seq: 1, legacyUnresolved: true });
+	expect(next.recoveredThrough).toEqual({ "channel-a": staleA, "channel-b": staleB });
+	expect(next.quarantined["thread-b"]?.watermark).toBe(staleB);
+});
+
+test("expiring a Discord thread-starter ACK advances its thread and parent-channel aliases", () => {
+	const now = Date.now();
+	const messageId = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 60_000);
+	const staleThread = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 120_000);
+	const staleParent = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 180_000);
+	const untouched = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 240_000);
+	const threadOrigin = `discord/thread/${messageId}/parent=parent-chan`;
+	const threadState: RecoveryCursorState = {
+		...cursorState({ [messageId]: staleThread, "parent-chan": staleParent, untouched }),
+		acknowledged: { [messageId]: { seq: 1, legacyUnresolved: true, originKey: threadOrigin } },
+		sequence: 1,
+	};
+	const afterThread = expireUnresolvedLegacyAcknowledgements(threadState, now);
+	expect(afterThread.acknowledged[messageId]).toBeUndefined();
+	expect(afterThread.recoveredThrough[messageId]).toBe(messageId);
+	expect(afterThread.recoveredThrough["parent-chan"]).toBe(messageId);
+	expect(afterThread.recoveredThrough.untouched).toBe(untouched);
+	expect(afterThread.deadLetters).toMatchObject([{ messageId, conversationId: threadOrigin }]);
+
+	const channelState: RecoveryCursorState = {
+		...cursorState({ "parent-chan": staleParent, [messageId]: staleThread, untouched }),
+		acknowledged: {
+			[messageId]: { seq: 1, legacyUnresolved: true, originKey: "discord/channel/parent-chan" },
+		},
+		sequence: 1,
+	};
+	const afterChannel = expireUnresolvedLegacyAcknowledgements(channelState, now);
+	expect(afterChannel.recoveredThrough["parent-chan"]).toBe(messageId);
+	expect(afterChannel.recoveredThrough[messageId]).toBe(messageId);
+	expect(afterChannel.recoveredThrough.untouched).toBe(untouched);
+
+	const nonStarterThread = `discord/thread/thread-42/parent=parent-chan`;
+	const nonStarterState: RecoveryCursorState = {
+		...cursorState({ "thread-42": staleThread, "parent-chan": staleParent, untouched }),
+		acknowledged: {
+			[messageId]: { seq: 1, legacyUnresolved: true, originKey: nonStarterThread },
+		},
+		sequence: 1,
+	};
+	const afterNonStarter = expireUnresolvedLegacyAcknowledgements(nonStarterState, now);
+	expect(afterNonStarter.recoveredThrough["thread-42"]).toBe(messageId);
+	expect(afterNonStarter.recoveredThrough["parent-chan"]).toBe(staleParent);
+	expect(afterNonStarter.recoveredThrough.untouched).toBe(untouched);
+});
+
+test("expiring an unresolved legacy ACK with malformed origin provenance is held unchanged", () => {
+	const now = Date.now();
+	const expired = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 60_000);
+	const staleA = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS - 120_000);
+	const initial: RecoveryCursorState = {
+		...cursorState({ "channel-a": staleA }),
+		acknowledged: {
+			[expired]: { seq: 1, legacyUnresolved: true, originKey: "discord/channel" },
+		},
+		sequence: 1,
+	};
+	const next = expireUnresolvedLegacyAcknowledgements(initial, now);
+	expect(next).toBe(initial);
+	expect(next.recoveredThrough["channel-a"]).toBe(staleA);
+	expect(next.acknowledged[expired]).toMatchObject({ legacyUnresolved: true, originKey: "discord/channel" });
 });
 
 test("unknown-payload fences are bounded by count and replay horizon and then age out as ordinary acknowledgements", () => {

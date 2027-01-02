@@ -3300,9 +3300,10 @@ export class ReconnectingGateway {
 	}
 
 	/**
-	 * Read-only engagement authorization before admitting an image or preparing
-	 * bytes. A malformed or unavailable probe never authorizes work; `chat.send`
-	 * remains the authoritative final check when an intent is dispatched.
+	 * Engagement authorization before admitting an image or preparing bytes. A
+	 * malformed or unavailable probe never authorizes work; `chat.send` remains the
+	 * authoritative final check when an intent is dispatched. A negative probe with
+	 * a message id leaves a durable gateway decline receipt before its response.
 	 */
 	private async preflightImageEngagement(
 		origin: OriginRef,
@@ -6365,7 +6366,7 @@ export class ReconnectingGateway {
 		if (!passCurrent()) return "unavailable";
 		await this.ensureCursors();
 		const savedAck = this.#cursors?.acknowledged[message.id];
-		if (savedAck?.legacyUnresolved === true) return this.holdUnresolvedLegacyAck(message.id);
+		if (savedAck?.legacyUnresolved === true) return this.holdUnresolvedLegacyAck(message.id, origin);
 		if (pendingImage?.completed) {
 			if (!pendingImage.declined || pendingImage.adapterDeclined === true) {
 				this.#acceptThreadRoot(message.id);
@@ -7885,10 +7886,30 @@ export class ReconnectingGateway {
 	/**
 	 * Holds the durable recovery cursor before an unresolved legacy acknowledgement so
 	 * later evidence can still replay an accepted image the restored database lacks.
+	 * Observing the message in a conversation also records the origin provenance an
+	 * origin-less legacy ACK needs for safe, scoped expiry later.
 	 */
-	private holdUnresolvedLegacyAck(messageId: string): "hold" {
+	private holdUnresolvedLegacyAck(messageId: string, origin?: OriginRef): "hold" {
 		this.noteUnresolvedLegacyAck(messageId);
+		this.recordUnresolvedLegacyAckOrigin(messageId, origin);
 		return "hold";
+	}
+
+	private recordUnresolvedLegacyAckOrigin(messageId: string, origin: OriginRef | undefined): void {
+		if (origin === undefined) return;
+		const current = this.#cursors;
+		const entry = current?.acknowledged[messageId];
+		if (!current || entry?.legacyUnresolved !== true || entry.originKey !== undefined) return;
+		let key: string;
+		try {
+			key = originKey(origin);
+		} catch {
+			return;
+		}
+		this.persist({
+			...current,
+			acknowledged: { ...current.acknowledged, [messageId]: { ...entry, originKey: key } },
+		});
 	}
 
 	#cursorSaveDirty = false;

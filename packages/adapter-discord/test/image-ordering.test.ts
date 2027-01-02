@@ -11576,7 +11576,13 @@ test("an expired unresolved legacy ACK checkpoints past its message and is not r
 			recoveredThrough: { [channelId]: watermark },
 			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
 			// Persisted when the restored database lacked evidence for this base ACK.
-			acknowledged: { [expiredId]: { seq: 2, legacyUnresolved: true } },
+			acknowledged: {
+				[expiredId]: {
+					seq: 2,
+					legacyUnresolved: true,
+					originKey: `discord/dm/${channelId}/peer=human`,
+				},
+			},
 			sequence: 2,
 		});
 		const adapter = gateway(
@@ -11691,7 +11697,10 @@ test("expiring an unresolved legacy ACK clears held recovery resume state and re
 		await bounded(adapter.recoverMissedMessages());
 		await adapter.cursorsFlushed;
 		let cursors = await loadRecoveryCursors(cursorPath);
-		expect(cursors.acknowledged[expiredId]).toMatchObject({ legacyUnresolved: true });
+		expect(cursors.acknowledged[expiredId]).toMatchObject({
+			legacyUnresolved: true,
+			originKey: `discord/dm/${channelId}/peer=human`,
+		});
 		failNewer = false;
 		// Move past the unresolved ACK's 30-day horizon; expiry must checkpoint the
 		// cursor and drop the held resume state instead of replaying the old message.

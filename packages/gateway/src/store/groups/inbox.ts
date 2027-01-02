@@ -290,6 +290,10 @@ export class InboxGroup {
 
 	recordChatDeclinedReceipt(platform: string, messageId: string, originKey: string, now = Date.now()): void {
 		if (this.acceptedInboundEvidence(platform, messageId, originKey)) return;
+		// Declined receipts are per-message evidence. Never let a caller from an unrelated
+		// origin overwrite an existing receipt (or refresh its provenance); an equivalent
+		// Discord thread-starter alias is already covered by dispositionOriginKeys.
+		if (this.chatDeclinedReceipt(platform, messageId, now) !== undefined) return;
 		this.#core.metaSet(
 			`${CHAT_DECLINED_RECEIPT_PREFIX}${platform}:${messageId}`,
 			JSON.stringify({ originKey, recordedAt: now }),

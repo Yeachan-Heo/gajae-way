@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { preparePromptImages } from "@gajae-gateway/images";
@@ -128,6 +128,160 @@ test("a declined image message stays in the gateway context for the next engaged
 	expect(turns[0]).toContain("photo.png");
 	expect(preparations).toBe(0);
 });
+
+test("a negative image preflight remains durable when the adapter crashes before its declined marker commits", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-negative-preflight-crash-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "chan-1": { engagement: "mention-open" }, "chan-2": { engagement: "mention-open" } },
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const turns: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
+		respond: async (_session, text) => {
+			turns.push(text);
+			return "acknowledged";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	client = await GajaewayClient.connectSocket(config.socketPath, { adapterPlatform: "discord" });
+
+	const bot = { id: "bot-9" };
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 60_000);
+	const imageMessage = {
+		id: imageId,
+		content: "look at this screenshot",
+		author: { id: "human-1", username: "alice" },
+		channel: { id: "chan-1", name: "general" },
+		guild: { name: "guild" },
+		mentions: { has: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+		createdTimestamp: now - 60_000,
+	};
+	const engagement = decideInbound(imageMessage as never, bot, undefined);
+	if (!engagement) throw new Error("expected adapter engagement");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const outboxPath = join(directory, "image-outbox.json");
+	let crashAfterPreflight!: () => void;
+	const preflightReturned = new Promise<void>((resolve) => {
+		crashAfterPreflight = resolve;
+	});
+	const originalRequest = client.request.bind(client);
+	const wrappedRequest = (async (verb: string, params?: unknown) => {
+		const result = await originalRequest(verb, params);
+		if (
+			verb === "chat.preflight" &&
+			(params as { messageId?: string } | undefined)?.messageId === imageId &&
+			(result as { engaged?: boolean } | undefined)?.engaged === false
+		) {
+			crashAfterPreflight();
+			// Hold the adapter after the gateway's durable negative response and before it can
+			// receive and persist its local declined marker: a crash in that window.
+			await new Promise<void>(() => {});
+		}
+		return result;
+	}) as typeof client.request;
+	client.request = wrappedRequest;
+	let preparations = 0;
+	const crashedAdapter = new ReconnectingGateway(
+		config.socketPath,
+		{ channels: { fetch: async () => ({ messages: { fetch: async () => imageMessage } }) } } as never,
+		{
+			tokenFile: "token",
+			token: "redacted",
+			configPath: "config",
+			channels: { "chan-1": { engagement: "mention-open" } },
+		} as never,
+		undefined,
+		undefined,
+		cursorPath,
+		() => bot,
+		client,
+		async () => {},
+		undefined,
+		undefined,
+		async () => {
+			preparations++;
+			throw new Error("a declined image must not be prepared");
+		},
+	);
+	void crashedAdapter.processImage(imageMessage as never, engagement);
+	await preflightReturned;
+	// The gateway recorded the negative decision before returning; the adapter had not yet
+	// committed its local declined marker, leaving only the preflight pending outbox row.
+	expect(database.inbox.chatDeclinedReceipt("discord", imageId)).toBe(ORIGIN_KEY);
+	expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([
+		expect.objectContaining({ messageId: imageId, preflight: "pending" }),
+	]);
+	expect(database.inbox.contextUnread(ORIGIN_KEY)).toEqual([]);
+	client.request = originalRequest as typeof client.request;
+	// A caller from another channel cannot overwrite the first channel's receipt with a
+	// negative preflight for the same message id.
+	const otherOrigin = { platform: "discord", kind: "channel", conversationId: "chan-2" } as const;
+	const otherPreflight = await client.request("chat.preflight", {
+		origin: otherOrigin,
+		messageId: imageId,
+		engagement: { mentioned: false, group: true, authorId: "human-2", authorName: "bob" },
+	});
+	expect(otherPreflight).toEqual({ engaged: false });
+	expect(database.inbox.chatDeclinedReceipt("discord", imageId)).toBe(ORIGIN_KEY);
+	await crashedAdapter.close();
+
+	// A later engagement/policy change would now allow this image; restarting the adapter
+	// replays its pending outbox row and re-runs preflight, but the durable negative receipt
+	// must keep it context-only instead of preparing bytes or opening a turn.
+	const allowingEngagement = { mentioned: true, group: true, authorId: "human-1", authorName: "alice" };
+	const allowingPreflight = await client.request("chat.preflight", {
+		origin: discordMessageOrigin(imageMessage as never),
+		messageId: imageId,
+		engagement: allowingEngagement,
+	});
+	expect(allowingPreflight).toEqual({ engaged: false });
+	const replayMessage = { ...imageMessage, mentions: { has: () => true } };
+	const replayEngagement = decideInbound(replayMessage as never, bot, undefined);
+	if (!replayEngagement) throw new Error("expected replay engagement");
+	adapter = new ReconnectingGateway(
+		config.socketPath,
+		{ channels: { fetch: async () => ({ messages: { fetch: async () => replayMessage } }) } } as never,
+		{
+			tokenFile: "token",
+			token: "redacted",
+			configPath: "config",
+			channels: { "chan-1": { engagement: "mention-open" } },
+		} as never,
+		undefined,
+		undefined,
+		cursorPath,
+		() => bot,
+		client,
+		async () => {},
+		undefined,
+		undefined,
+		async () => {
+			preparations++;
+			throw new Error("a returned image replay must not be prepared");
+		},
+	);
+	expect(await adapter.processImage(replayMessage as never, replayEngagement)).toBe("acked");
+	expect(preparations).toBe(0);
+	expect(database.inbox.messageImagesJson(imageId, ORIGIN_KEY)).toBeUndefined();
+	expect(database.inbox.admissionMessage(imageId)).toBeUndefined();
+	expect(database.inbox.contextUnread(ORIGIN_KEY).filter((row) => row.message_id === imageId)).toHaveLength(1);
+	expect(turns).toEqual([]);
+	expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([
+		expect.objectContaining({ messageId: imageId, declined: true, completed: true }),
+	]);
+}, 15_000);
 
 test("a declined image whose context record fails is retried before later messages", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-discord-declined-image-context-retry-"));

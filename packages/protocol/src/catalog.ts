@@ -335,7 +335,10 @@ export interface PromptImage {
 	readonly mimeType: "image/jpeg";
 }
 
-/** Read-only engagement check before preparing inbound media; does not reserve admission. */
+/**
+ * Engagement check before preparing inbound media; does not reserve admission. A negative
+ * non-loopback result with a messageId persists a durable decline receipt before responding.
+ */
 export interface ChatPreflightParams {
 	readonly origin: OriginRef;
 	readonly engagement?: EngagementContext;

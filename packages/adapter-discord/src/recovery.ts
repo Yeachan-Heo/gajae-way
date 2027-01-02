@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { parseOriginKey } from "@gajae-gateway/protocol";
 import { adapterHome } from "./config";
 import { ensureDurableDirectory, IMAGE_REPLAY_RETENTION_MS, syncDirectory } from "./image-outbox";
 import type { DiscordInboundMessage } from "./main";
@@ -448,42 +449,75 @@ function pruneExpiredDeclinedAcknowledged(
 }
 
 /**
- * Removes unresolved legacy acknowledgements past the replay horizon and advances every
- * persisted recovery watermark past them before returning. Unresolved ACKs hold the durable
- * recovery cursor before their message; deleting one without that checkpoint would let the
- * next scan replay a previously context-only message under current engagement policy, or
- * replay messages beyond the intended horizon. Malformed ids cannot be aged and stay held.
+ * Recovery conversation keys whose watermark may have been held behind an acknowledged
+ * message. The ACK's stored origin names its own conversation; Discord thread starters
+ * are also visible under the parent channel (and channel-origin starters under their
+ * thread id, which equals the starter message id).
+ */
+function expiryConversationKeys(messageId: string, originKey: string | undefined): readonly string[] {
+	if (originKey === undefined) return [];
+	try {
+		const origin = parseOriginKey(originKey);
+		const keys = new Set<string>([origin.conversationId]);
+		if (origin.platform === "discord") {
+			if (origin.kind === "thread" && origin.conversationId === messageId && origin.parentId !== undefined)
+				keys.add(origin.parentId);
+			else if (origin.kind === "channel") keys.add(messageId);
+		}
+		return [...keys];
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Removes unresolved legacy acknowledgements past the replay horizon and advances only
+ * the persisted recovery watermark of the conversation each ACK belonged to. Unresolved
+ * ACKs hold the durable recovery cursor before their message; deleting one without that
+ * checkpoint would let the next scan replay a previously context-only message under
+ * current engagement policy, or replay messages beyond the intended horizon. An ACK
+ * without parseable origin provenance cannot be attributed to a conversation, so it
+ * stays held rather than risk advancing another conversation past its own history.
+ * Malformed ids cannot be aged and stay held.
  */
 export function expireUnresolvedLegacyAcknowledgements(
 	state: RecoveryCursorState,
 	nowMs = Date.now(),
 ): RecoveryCursorState {
 	const cutoff = nowMs - IMAGE_REPLAY_RETENTION_MS;
-	let checkpoint: string | undefined;
 	let acknowledged: Record<string, RecoveryAcknowledgedEntry> | undefined;
 	const expired = new Map<string, { newestId: string; count: number }>();
+	const checkpoints = new Map<string, string>();
 	for (const [id, entry] of Object.entries(state.acknowledged)) {
 		if (entry.legacyUnresolved !== true) continue;
 		const timestamp = snowflakeMessageTimestamp(id);
 		if (timestamp === undefined || timestamp >= cutoff) continue;
+		const conversationIds = expiryConversationKeys(id, entry.originKey);
+		if (conversationIds.length === 0) continue;
 		acknowledged ??= { ...state.acknowledged };
 		delete acknowledged[id];
-		const conversationId = entry.originKey ?? "unknown";
-		const seen = expired.get(conversationId);
-		expired.set(conversationId, {
+		const provenance = entry.originKey ?? "unknown";
+		const seen = expired.get(provenance);
+		expired.set(provenance, {
 			newestId: seen === undefined || snowflakeIsAfter(id, seen.newestId) ? id : seen.newestId,
 			count: (seen?.count ?? 0) + 1,
 		});
-		if (checkpoint === undefined || snowflakeIsAfter(id, checkpoint)) checkpoint = id;
+		for (const conversationId of conversationIds) {
+			const existing = checkpoints.get(conversationId);
+			if (existing === undefined || snowflakeIsAfter(id, existing)) checkpoints.set(conversationId, id);
+		}
 	}
-	if (acknowledged === undefined || checkpoint === undefined) return state;
-	const advance = (watermark: string): string => (snowflakeIsAfter(checkpoint, watermark) ? checkpoint : watermark);
-	const recoveredThrough = Object.fromEntries(
-		Object.entries(state.recoveredThrough).map(([id, watermark]) => [id, advance(watermark)]),
-	);
-	const quarantined = Object.fromEntries(
-		Object.entries(state.quarantined).map(([id, entry]) => [id, { ...entry, watermark: advance(entry.watermark) }]),
-	);
+	if (acknowledged === undefined) return state;
+	const recoveredThrough = { ...state.recoveredThrough };
+	const quarantined = { ...state.quarantined };
+	for (const [conversationId, checkpoint] of checkpoints) {
+		const watermark = recoveredThrough[conversationId];
+		if (watermark !== undefined && snowflakeIsAfter(checkpoint, watermark))
+			recoveredThrough[conversationId] = checkpoint;
+		const parked = quarantined[conversationId];
+		if (parked !== undefined && snowflakeIsAfter(checkpoint, parked.watermark))
+			quarantined[conversationId] = { ...parked, watermark: checkpoint };
+	}
 	let next: RecoveryCursorState = { ...state, acknowledged, recoveredThrough, quarantined };
 	// These messages are never replayed, so leave the operator a record of the gap. One
 	// record per conversation keeps a large expiry from evicting other dead letters.

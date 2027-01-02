@@ -3999,7 +3999,8 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", "non-loopback chat.preflight requires engagement");
 			if (params?.messageId !== undefined && (typeof params.messageId !== "string" || params.messageId === ""))
 				throw new ProtocolError("invalid_params", "chat.preflight messageId must be a non-empty string");
-			if (origin.platform !== "loopback" && params?.messageId !== undefined) {
+			const messageId = typeof params?.messageId === "string" ? params.messageId : undefined;
+			if (origin.platform !== "loopback" && messageId !== undefined) {
 				if (!preflightDispositionOriginAuthorized(connection, origin))
 					throw new ProtocolError(
 						"unauthorized",
@@ -4011,7 +4012,7 @@ async function handleRequest(
 				// is scoped to the supplied origin so it cannot disclose another conversation's
 				// message disposition.
 				const key = originKey(origin);
-				const disposition = options.database.inbox.inboundDisposition(origin.platform, params.messageId, key);
+				const disposition = options.database.inbox.inboundDisposition(origin.platform, messageId, key);
 				if (disposition === "accepted") {
 					connection.write({
 						v: PROFILE_VERSION,
@@ -4026,8 +4027,8 @@ async function handleRequest(
 					return;
 				}
 				if (
-					interruptedImageGate(options.database, runtime, origin.platform, params.messageId, key) ||
-					options.database.inbox.legacyContextMessage(origin.platform, params.messageId, key)
+					interruptedImageGate(options.database, runtime, origin.platform, messageId, key) ||
+					options.database.inbox.legacyContextMessage(origin.platform, messageId, key)
 				) {
 					connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
 					return;
@@ -4039,6 +4040,11 @@ async function handleRequest(
 				engagementDecision.engaged &&
 				(!engagementDecision.botAudienceAdmission ||
 					runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config)).admit);
+			// A negative preflight is an authoritative decline decision for this image id.
+			// Persist its receipt before responding so an adapter that crashes before writing
+			// its local declined marker cannot replay the image under a later policy change.
+			if (origin.platform !== "loopback" && messageId !== undefined && !engaged)
+				options.database.inbox.recordChatDeclinedReceipt(origin.platform, messageId, key);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged } });
 			return;
 		}
