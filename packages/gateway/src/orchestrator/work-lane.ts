@@ -865,6 +865,8 @@ export class WorkLaneManager {
 	readonly #failures = new Map<string, { failures: number; reason: string }>();
 	/** Folded directive-recovery diagnostics per open attempt; they outlive observer re-adoption. */
 	readonly #directiveRecoveryLogs = new Map<string, DirectiveRecoveryLogState>();
+	/** Directives whose first "new" steer is owned by an in-flight directive add, keyed by opRef and directive ID. */
+	readonly #initialDirectiveDeliveries = new Set<string>();
 	readonly #waiters = new Map<string, Set<Waiter>>();
 	/** Exact output belongs to an interested invocation, not its observer or later waiter. */
 	readonly #runCalls = new Map<string, RunCall>();
@@ -3968,6 +3970,7 @@ export class WorkLaneManager {
 			return { directive: inserted, attempts: targets };
 		});
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
+		for (const opRef of attempts.values()) this.#initialDirectiveDeliveries.add(`${opRef}:${directive.id}`);
 		for (const [name, opRef] of attempts) {
 			try {
 				await this.recover();
@@ -3983,6 +3986,8 @@ export class WorkLaneManager {
 						? String((error.detail as { reasonCode?: unknown } | undefined)?.reasonCode ?? error.code)
 						: "steer_failed";
 				propagated.push({ name, steered: false, reason });
+			} finally {
+				this.#initialDirectiveDeliveries.delete(`${opRef}:${directive.id}`);
 			}
 		}
 		console.error(
@@ -4185,7 +4190,9 @@ export class WorkLaneManager {
 		runtime: WorkAttemptRuntime,
 		accepted = hasAcceptanceEvidence(runtime),
 	): Promise<void> {
-		const active = this.#activeDirectives(runtime);
+		const active = this.#activeDirectives(runtime).filter(
+			(directive) => !this.#initialDirectiveDeliveries.has(`${runtime.opRef}:${directive.id}`),
+		);
 		if (!active.length) {
 			this.#flushDirectiveRecoveryLog(runtime.opRef);
 			return;

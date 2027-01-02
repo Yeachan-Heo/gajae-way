@@ -19594,6 +19594,21 @@ test("#604: an operator directive reaches a running lane before its next step an
 	expect(g.port.sends.at(-1)!.text).toBe("work");
 });
 
+test("#604: the observer leaves a directive that is still being added to its first delivery", async () => {
+	const f = await fixture();
+	await started(f, "running");
+	// The add waits for a recovery pass first; keep it waiting while the observer polls.
+	const recover = f.manager.recover.bind(f.manager);
+	f.manager.recover = async () => {
+		await Bun.sleep(700);
+		return recover();
+	};
+	const added = await f.manager.directive({ action: "add", text: "Do not render video." });
+	expect(added.propagated).toEqual([{ name: "running", steered: true }]);
+	expect(f.port.steers).toHaveLength(1);
+	expect(f.port.steers[0]!.text).toContain("New standing directive from your operator");
+});
+
 test("a directive is not retried against an engine that cannot steer a running lane", async () => {
 	const f = await fixture();
 	const result = await started(f, "running");
