@@ -546,6 +546,50 @@ function declinedFenceUsage(
 }
 
 /**
+ * Projected retained evidence, reserving the slot each unsettled or terminal row
+ * may later occupy. Terminal rows can still advance to completion evidence, and
+ * unresolved rows can settle as either terminal or completion evidence, so a
+ * channel that admits within these projections cannot later exceed its hard
+ * terminal or completion caps through those transitions. Declined fences keep
+ * their separate budget and are excluded; a declined row that converts to a
+ * non-declined completion is checked as a transfer instead.
+ */
+function projectedEvidenceUsage(
+	entries: readonly PendingImage[],
+	channelId: string,
+): {
+	readonly terminal: { readonly total: number; readonly channel: number };
+	readonly completed: { readonly total: number; readonly channel: number };
+} {
+	let terminalTotal = 0;
+	let terminalChannel = 0;
+	let unresolvedTotal = 0;
+	let unresolvedChannel = 0;
+	let completedTotal = 0;
+	let completedChannel = 0;
+	for (const entry of entries) {
+		const channel = entry.channelId === channelId;
+		if (entry.terminal) {
+			terminalTotal++;
+			if (channel) terminalChannel++;
+		} else if (!entry.completed) {
+			unresolvedTotal++;
+			if (channel) unresolvedChannel++;
+		} else if (entry.declined !== true) {
+			completedTotal++;
+			if (channel) completedChannel++;
+		}
+	}
+	return {
+		terminal: { total: terminalTotal + unresolvedTotal, channel: terminalChannel + unresolvedChannel },
+		completed: {
+			total: terminalTotal + unresolvedTotal + completedTotal,
+			channel: terminalChannel + unresolvedChannel + completedChannel,
+		},
+	};
+}
+
+/**
  * Keeps every readable row; time-based eviction is unsafe because a lagging
  * watermark could resurrect a rejected or already-delivered send. Completed and
  * terminal evidence is removed by watermark compaction in the caller, and
@@ -745,6 +789,10 @@ export class ImageOutbox {
 	 * Retain non-enumerable sources as replay intents after a gateway restore. A
 	 * declined fence queued for context repair is marked restored-pending so newer
 	 * ingress cannot pass it before its context-only continuation settles.
+	 * Restored intents already existed before the evidence reservation and are never
+	 * rejected here: they keep settling terminally even if a restored channel already
+	 * holds over-cap terminal or completion evidence, matching the restored-overfull
+	 * journal contract while new admissions stay refused until it drains.
 	 */
 	async invalidateCompleted(
 		retainGuild: (entry: PendingImage) => boolean,
@@ -849,22 +897,6 @@ export class ImageOutbox {
 					)
 						throw new ImageOutboxCapacityError();
 				}
-				// Evidence caps gate new intents only. A parked row is already an admitted
-				// intent, so its promotion must not be blocked by evidence that cannot be
-				// evicted; otherwise a bounded parked backlog would decay into terminal rows.
-				if (index === -1) {
-					const terminal = pruned.filter((pending) => pending.terminal);
-					const completed = pruned.filter((pending) => pending.completed && pending.declined !== true);
-					if (
-						terminal.filter((pending) => pending.channelId === entry.channelId).length >=
-							MAX_TERMINAL_IMAGES_PER_CHANNEL ||
-						terminal.length >= MAX_TERMINAL_IMAGES ||
-						completed.length >= MAX_COMPLETED_IMAGES ||
-						completed.filter((pending) => pending.channelId === entry.channelId).length >=
-							MAX_COMPLETED_IMAGES_PER_CHANNEL
-					)
-						throw new ImageOutboxCapacityError();
-				}
 				// Declined-disposition capacity is reserved whenever an intent first enters
 				// the dispatch-eligible set (either a brand-new non-pending intent or an
 				// existing pending/retryable row promoted to preflight=authorized). When the
@@ -907,15 +939,35 @@ export class ImageOutbox {
 						throw new ImageOutboxCapacityError();
 				}
 			}
-			if (entry.completed === true && entry.declined !== true && index === -1) {
-				// A completion tombstone inserted without a prior intent (a source-less
-				// accepted ACK, including a payloadUnknown fence) is admission too: charge
-				// it to the same global and per-channel completed-row bounds instead of
-				// bypassing them.
-				const completed = pruned.filter((pending) => pending.completed === true && pending.declined !== true);
+			// Evidence caps gate new rows and reserve the slot each unsettled or terminal
+			// row may later occupy. Terminal rows can advance to completion evidence and
+			// unresolved rows can settle as terminal or completion evidence, so projected
+			// capacity keeps per-channel and global evidence caps hard after settlement;
+			// existing reserved rows still progress so a full journal never freezes one.
+			if (index === -1 && entry.declined !== true) {
+				const projected = projectedEvidenceUsage(pruned, entry.channelId);
 				if (
-					completed.length > MAX_COMPLETED_IMAGES ||
-					completed.filter((pending) => pending.channelId === entry.channelId).length > MAX_COMPLETED_IMAGES_PER_CHANNEL
+					projected.completed.total > MAX_COMPLETED_IMAGES ||
+					projected.completed.channel > MAX_COMPLETED_IMAGES_PER_CHANNEL ||
+					(entry.completed !== true &&
+						(projected.terminal.channel > MAX_TERMINAL_IMAGES_PER_CHANNEL ||
+							projected.terminal.total > MAX_TERMINAL_IMAGES))
+				)
+					throw new ImageOutboxCapacityError();
+			}
+			if (
+				entry.completed === true &&
+				entry.declined !== true &&
+				existing?.completed === true &&
+				existing.declined === true
+			) {
+				// A declined fence that becomes accepted completion evidence leaves the
+				// separate declined budget for the shared completion budget, so it must not
+				// consume a completion slot already reserved by another admitted row.
+				const projected = projectedEvidenceUsage(pruned, entry.channelId);
+				if (
+					projected.completed.total > MAX_COMPLETED_IMAGES ||
+					projected.completed.channel > MAX_COMPLETED_IMAGES_PER_CHANNEL
 				)
 					throw new ImageOutboxCapacityError();
 			}

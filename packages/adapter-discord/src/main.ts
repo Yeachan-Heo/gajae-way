@@ -5444,6 +5444,18 @@ export class ReconnectingGateway {
 				}
 				await this.cursorsFlushed;
 				if (this.#cursorSaveFault || this.#cursors?.acknowledged[entry.messageId] === undefined) return "unavailable";
+				// A declined pending fence stays in the journal even though its accepted
+				// conversion was refused at the completion cap. Finalize the fence so it
+				// remains declined evidence without blocking newer ingress behind a pending
+				// context repair that can never be promoted.
+				const pending = await this.#imageOutbox.get(entry.messageId).catch(() => undefined);
+				if (
+					pending?.completed === true &&
+					pending.declined === true &&
+					(pending.declinedPending === true || pending.restoredContextPending === true)
+				) {
+					if (!(await this.finalizeDeclinedPendingFence(pending))) return "unavailable";
+				}
 				console.error(
 					`Discord image completion tombstone refused message=${entry.messageId} channel=${entry.channelId}: completed budget full; the durable acknowledgement remains the replay fence.`,
 				);

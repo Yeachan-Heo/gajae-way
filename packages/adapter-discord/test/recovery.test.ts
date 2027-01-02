@@ -3164,6 +3164,108 @@ test("a recovered declined thread image waits for its parent channel scan", asyn
 	}
 }, 12_000);
 
+test("a capacity-refused accepted completion finalizes a declined pending fence", async () => {
+	const directory = join(home, "capacity-refused-declined-pending-accepted");
+	const cursorPath = join(directory, "recovery-cursor.json");
+	const outboxPath = join(directory, "image-outbox.json");
+	const cleanupTimers = trackTimers();
+	const originalError = console.error;
+	console.error = () => {};
+	const now = Date.now();
+	const triggerId = snowflakeFromTimestamp(now - 60_000);
+	const imageId = snowflakeFromTimestamp(now - 30_000);
+	const imageReply = Object.assign(
+		message(imageId, {
+			content: "look at this",
+			author: { id: "human-1" },
+			channel: { id: triggerId, type: 11, parentId: "channel-1" } as never,
+			mentions: { has: () => false },
+			attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+		} as never),
+		{ createdTimestamp: now - 30_000 },
+	);
+	const thread = Object.assign(fakeChannel([imageReply]), { id: triggerId, parentId: "channel-1" });
+	const parent = Object.assign(fakeChannel([]), {
+		id: "channel-1",
+		threads: {
+			fetchActive: async () => ({ threads: [] }),
+			fetchArchived: async () => ({ threads: [], hasMore: false }),
+		},
+	});
+	let contextSends = 0;
+	const client = {
+		negotiatedCapabilities: ["chat.thread-root-reconcile"],
+		request: async (verb: string, params?: unknown) => {
+			if (verb === "gateway.adapterRecovery") return { pendingThreadRoots: [] };
+			if (verb !== "chat.send") return {};
+			const parsed = params as ChatSendParamsLite;
+			if (parsed.engagement?.contextOnly === true) {
+				contextSends++;
+				return { duplicate: true, engaged: false, turnId: null };
+			}
+			return { engaged: true, turnId: "turn-1" };
+		},
+	};
+	const gateway = gatewayWithDiscord(
+		{
+			channels: {
+				fetch: async (id: string) => {
+					if (id === "channel-1") return parent;
+					return id === triggerId ? thread : undefined;
+				},
+			},
+		},
+		client,
+		cursorPath,
+	);
+	try {
+		await mkdir(directory, { recursive: true });
+		await saveRecoveryCursors(cursorPath, { ...cursorState({}), gatewayDbIdentity: "test-db" });
+		const blockers = Array.from({ length: 2_000 }, (_, index) => ({
+			messageId: snowflakeFromTimestamp(now - 10 * 60_000 - index),
+			channelId: triggerId,
+			terminal: true,
+			audited: true,
+		}));
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: imageId,
+					channelId: triggerId,
+					createdAt: now,
+					completed: true,
+					completedAt: now,
+					declined: true,
+					declinedPending: true,
+					origin: {
+						platform: "discord",
+						kind: "thread",
+						conversationId: triggerId,
+						parentId: "channel-1",
+						threadVisibility: "public",
+					},
+				},
+				...blockers,
+			]),
+		);
+		await gateway.recoverMissedMessages();
+		for (let attempt = 0; attempt < 200 && contextSends === 0; attempt++) await Bun.sleep(5);
+		expect(contextSends).toBe(1);
+		const after = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		const imageRow = after.find((row) => row.messageId === imageId);
+		// The accepted conversion is refused at the completion cap, but the declined
+		// fence is finalized so it cannot keep blocking newer ingress as a pending repair.
+		expect(imageRow).toMatchObject({ messageId: imageId, completed: true, declined: true });
+		expect(imageRow?.declinedPending).toBeUndefined();
+		expect(after.filter((row) => row.messageId !== imageId)).toHaveLength(2_000);
+		expect(after.filter((row) => row.completed === true && row.declined !== true)).toHaveLength(0);
+	} finally {
+		console.error = originalError;
+		cleanupTimers();
+	}
+}, 12_000);
+
 test("an unrecoverable root send failure releases the barrier so thread replies proceed", async () => {
 	const cursorPath = join(home, "message-create-thread-barrier-unconfigured", "recovery-cursor.json");
 	const now = Date.now();
