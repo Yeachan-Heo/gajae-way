@@ -15,6 +15,7 @@ async function call(action) {
 		body: "{}",
 	});
 	if (!response.ok) throw new Error((await response.json()).error);
+	return response.json();
 }
 
 let rfb;

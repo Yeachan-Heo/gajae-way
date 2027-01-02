@@ -165,7 +165,7 @@ guestTest("stopping from another process before the install takes the lock cance
 	await at;
 	await stopScreen(runtimeB, "red");
 	release();
-	await starting;
+	expect(await starting).toBe(false);
 	expect(launched()).toBe("");
 });
 
@@ -184,7 +184,7 @@ guestTest("stopping from another process while the screen installs cancels the l
 	expect(launched()).toBe("");
 
 	writeFileSync(join(root, "release-install"), "");
-	await starting;
+	expect(await starting).toBe(false);
 	expect(launched()).toBe("");
 });
 
@@ -197,7 +197,7 @@ guestTest("stopping from another process between the install and the launch canc
 	await at;
 	await stopScreen(runtimeB, "red");
 	release();
-	await starting;
+	expect(await starting).toBe(false);
 	expect(launched()).toBe("");
 });
 
@@ -209,7 +209,23 @@ guestTest("stopping before the start reads the counter cancels the launch", asyn
 	await at;
 	await stopScreen(runtime, "red");
 	release();
-	await starting;
+	expect(await starting).toBe(false);
+	expect(launched()).toBe("");
+});
+
+guestTest("a start cancelled by a failed stop reports that the screen did not start", async () => {
+	const { root, exec, launched } = setup();
+	const runtime = {
+		exec: async (name: string, command: readonly string[], stdin?: string) => {
+			if (command[2]?.includes("Ends the desktop")) return { exitCode: 1, stdout: "", stderr: "guest refused" };
+			return exec(name, command, stdin);
+		},
+	} as unknown as GajaeRuntime;
+	const starting = startScreen(runtime, "red");
+	await waitFor(() => existsSync(join(root, "install-started")));
+	await expect(stopScreen(runtime, "red")).rejects.toThrow("stopping the screen failed: guest refused");
+	writeFileSync(join(root, "release-install"), "");
+	expect(await starting).toBe(false);
 	expect(launched()).toBe("");
 });
 
@@ -263,7 +279,7 @@ guestTest("the screen starts again after it was switched off", async () => {
 	await stopScreen(runtime, "red");
 	expect(stopped()).toContain("Xvnc|Xtigervnc");
 
-	await startScreen(runtime, "red");
+	expect(await startScreen(runtime, "red")).toBe(true);
 	expect(launched()).toContain("Xvnc");
 });
 
@@ -272,7 +288,7 @@ guestTest("two opens at once from separate processes both complete", async () =>
 	writeFileSync(join(browsers, ".complete"), "");
 	const runtimeA = { exec } as unknown as GajaeRuntime;
 	const runtimeB = { exec } as unknown as GajaeRuntime;
-	await Promise.all([startScreen(runtimeA, "red"), startScreen(runtimeB, "red")]);
+	expect(await Promise.all([startScreen(runtimeA, "red"), startScreen(runtimeB, "red")])).toEqual([true, true]);
 	expect(launched()).toContain("Xvnc");
 });
 
@@ -285,6 +301,7 @@ test("the viewer stays when turning the screen off fails and can try again", asy
 	const said: string[] = [];
 	const viewer = startViewer({
 		call: async (action: string) => {
+			if (action === "screen") return { started: true };
 			if (action === "screen-stop" && failStop) throw new Error("guest refused");
 		},
 		connect: () => {
@@ -327,7 +344,10 @@ test("a pending start that finishes after a failed stop connects", async () => {
 	const said: string[] = [];
 	const viewer = startViewer({
 		call: async (action: string) => {
-			if (action === "screen") await startGate;
+			if (action === "screen") {
+				await startGate;
+				return { started: true };
+			}
 			if (action === "screen-stop") throw new Error("guest refused");
 		},
 		connect: () => {
@@ -368,7 +388,10 @@ test("a start that finishes while a failed stop is pending connects when the sto
 	const said: string[] = [];
 	const viewer = startViewer({
 		call: async (action: string) => {
-			if (action === "screen") await startGate;
+			if (action === "screen") {
+				await startGate;
+				return { started: true };
+			}
 			if (action === "screen-stop") await stopGate;
 		},
 		connect: () => {
@@ -394,6 +417,87 @@ test("a start that finishes while a failed stop is pending connects when the sto
 	expect(backs).toBe(0);
 	expect(connects).toBe(1);
 	expect(said.at(-1)).toBe("화면을 끄지 못했어요. guest refused");
+});
+
+test("a start cancelled by a failed stop does not connect the viewer", async () => {
+	let resolveStart!: () => void;
+	const startGate = new Promise<void>((resolve) => {
+		resolveStart = resolve;
+	});
+	let failStop = true;
+	let connected = false;
+	let connects = 0;
+	let disconnects = 0;
+	let backs = 0;
+	const said: string[] = [];
+	const viewer = startViewer({
+		call: async (action: string) => {
+			if (action === "screen") {
+				await startGate;
+				return { started: false };
+			}
+			if (action === "screen-stop" && failStop) throw new Error("guest refused");
+		},
+		connect: () => {
+			connects += 1;
+			connected = true;
+		},
+		connected: () => connected,
+		disconnect: () => {
+			disconnects += 1;
+			connected = false;
+		},
+		back: () => {
+			backs += 1;
+		},
+		say: (message: string) => said.push(message),
+	});
+	await viewer.stop();
+	expect(backs).toBe(0);
+	expect(disconnects).toBe(0);
+	expect(said.at(-1)).toBe("화면을 끄지 못했어요. guest refused");
+
+	resolveStart();
+	await viewer.pending;
+	expect(said.at(-1)).toBe("화면을 끄지 못했어요. guest refused");
+	expect(connects).toBe(0);
+	expect(connected).toBe(false);
+
+	await viewer.stop();
+	expect(connects).toBe(0);
+	expect(backs).toBe(0);
+	failStop = false;
+	await viewer.stop();
+	expect(disconnects).toBe(1);
+	expect(backs).toBe(1);
+});
+
+test("a start cancelled without a viewer stop reports the screen is off", async () => {
+	let connected = false;
+	let connects = 0;
+	let backs = 0;
+	const said: string[] = [];
+	const viewer = startViewer({
+		call: async (action: string) => {
+			if (action === "screen") return { started: false };
+		},
+		connect: () => {
+			connects += 1;
+			connected = true;
+		},
+		connected: () => connected,
+		disconnect: () => {
+			connected = false;
+		},
+		back: () => {
+			backs += 1;
+		},
+		say: (message: string) => said.push(message),
+	});
+	await viewer.pending;
+	expect(connects).toBe(0);
+	expect(backs).toBe(0);
+	expect(said).toEqual(["화면이 꺼졌어요."]);
 });
 
 test("the viewer keeps the page on a failed stop and connects a late start", async () => {
@@ -433,7 +537,7 @@ test("the viewer keeps the page on a failed stop and connects a late start", asy
 		if (url.endsWith("/screen")) {
 			screenRequested = true;
 			await startGate;
-			return { ok: true, json: async () => ({}) };
+			return { ok: true, json: async () => ({ started: true }) };
 		}
 		if (url.endsWith("/screen-stop")) {
 			if (stopFails) return { ok: false, json: async () => ({ error: "guest refused" }) };

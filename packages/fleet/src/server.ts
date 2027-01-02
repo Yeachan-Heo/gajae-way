@@ -317,8 +317,7 @@ export function startFleetServer(options: FleetServerOptions) {
 				return {};
 			}
 			case "screen":
-				await startScreen(fleet.runtime, name);
-				return {};
+				return { started: await startScreen(fleet.runtime, name) };
 			case "screen-stop":
 				await stopScreen(fleet.runtime, name);
 				return {};

@@ -11,12 +11,15 @@ interface ScreenStart {
 	cancelled: boolean;
 }
 
+const STARTED = "gajae-screen:started";
+const CANCELLED = "gajae-screen:cancelled";
+
 /**
  * Starts in flight in this process, keyed by runtime and gajae. A stop on the same runtime
  * synchronously cancels every start registered before it, including one that has not yet read
  * the guest stop counter. Starts in another process are not in this map: the guest counter
  * still orders a stop from another process that lands after that start took its snapshot, but
- * a start in another process delayed before its snapshot cannot be ordered by local state.
+ * a start in another process delayed before its snapshot can launch after that stop.
  */
 const starting = new WeakMap<GajaeRuntime, Map<string, Set<ScreenStart>>>();
 
@@ -42,8 +45,11 @@ async function recordStops(runtime: GajaeRuntime, name: string): Promise<string>
 	return stops;
 }
 
-/** Installs the gajae's desktop when it is missing and starts it. The first time takes minutes. */
-export async function startScreen(runtime: GajaeRuntime, name: string): Promise<void> {
+/**
+ * Installs the gajae's desktop when it is missing and starts it. The first time takes minutes.
+ * Resolves false when a stop superseded this start before it launched the screen.
+ */
+export async function startScreen(runtime: GajaeRuntime, name: string): Promise<boolean> {
 	// Registered before the first await, so a stop on this runtime cancels a delayed start.
 	const run: ScreenStart = { cancelled: false };
 	const starts = startsOf(runtime);
@@ -55,21 +61,28 @@ export async function startScreen(runtime: GajaeRuntime, name: string): Promise<
 	active.add(run);
 	try {
 		const stops = await recordStops(runtime, name);
-		if (run.cancelled) return;
+		if (run.cancelled) return false;
 		const steps = [
-			{ step: "installing the screen", script: installScript, stdin: "" },
+			{ step: "installing the screen", script: installScript, stdin: "", launch: false },
 			{
 				step: "starting the screen",
 				script: 'base64 -d | sh -c "$1" sh "$2"',
 				stdin: Buffer.from(await Bun.file(wallpaper).arrayBuffer()).toString("base64"),
+				launch: true,
 			},
 		];
-		for (const { step, script, stdin } of steps) {
-			if (run.cancelled) return;
+		for (const { step, script, stdin, launch } of steps) {
+			if (run.cancelled) return false;
 			const result = await runtime.exec(name, ["sh", "-c", `${GUEST_PATH}${script}`, "sh", startScript, stops], stdin);
 			if (result.exitCode !== 0)
 				throw new Error(`${step} failed: ${result.stderr.trim().slice(-1000) || `exit ${result.exitCode}`}`);
+			if (!launch) continue;
+			const outcome = result.stdout.trim().split("\n").at(-1)?.trim();
+			if (outcome === CANCELLED) return false;
+			if (outcome === STARTED) return true;
+			throw new Error(`${step} failed: unexpected output ${outcome?.slice(0, 200) || "(empty)"}`);
 		}
+		return false;
 	} finally {
 		active.delete(run);
 		if (active.size === 0) starts.delete(name);

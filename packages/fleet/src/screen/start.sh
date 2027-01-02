@@ -107,7 +107,10 @@ case "$stops" in
 esac
 while [ "${stops#0}" != "$stops" ]; do stops="${stops#0}"; done
 [ -n "$stops" ] || stops=0
-[ "$stops" = "$RECORDED" ] || exit 0
+if [ "$stops" != "$RECORDED" ]; then
+	echo gajae-screen:cancelled
+	exit 0
+fi
 # The marker is from the old stop protocol; a new start must not be blocked by it.
 rm -f "$HOME/.gajaeway-screen.off"
 
@@ -125,3 +128,4 @@ fi
 feh --no-fehbg --bg-fill "$DIR/wallpaper.png"
 running openbox || launch openbox --config-file "$DIR/openbox/rc.xml"
 running tint2 || launch tint2 -c "$DIR/tint2rc"
+echo gajae-screen:started
