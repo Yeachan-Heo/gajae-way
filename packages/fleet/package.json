@@ -8,6 +8,7 @@
 	},
 	"dependencies": {
 		"@gajae-gateway/home": "workspace:*",
-		"@gajae-gateway/sdk": "workspace:*"
+		"@gajae-gateway/sdk": "workspace:*",
+		"@novnc/novnc": "1.7.0"
 	}
 }

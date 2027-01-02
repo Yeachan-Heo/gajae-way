@@ -242,6 +242,8 @@ function gajaeView(gajae) {
 	const detail = gajae.state === "running" ? details.get(path) : undefined;
 	const place = state.places.find(({ id }) => id === gajae.place);
 	const remove = button("삭제", () => (gajae.state === "failed" || confirm(`${gajae.name}을(를) 삭제할까요? 기억과 파일이 모두 사라지고 되돌릴 수 없어요.`)) && run(path, "삭제하는 중…", () => api(`${path}/delete`, {})), "quiet");
+	// The pod image has no desktop yet, and a pod cannot install one itself.
+	const screen = detail?.ready && place?.kind === "local" && button("화면", () => { location.href = `/viewer#${token}/${path.slice("gajaes/".length)}`; });
 	const power = gajae.state === "running" ? button("끄기", () => run(path, "끄는 중…", () => api(`${path}/stop`, {})))
 		: gajae.state === "stopped" ? button("켜기", () => run(path, "켜는 중…", () => api(`${path}/start`, {})), "primary") : undefined;
 	const failure = gajae.state === "running" ? failures.get(path) : undefined;
@@ -250,7 +252,7 @@ function gajaeView(gajae) {
 	else if (!waitingSince.has(path)) waitingSince.set(path, Date.now());
 	const slow = Date.now() - waitingSince.get(path) > 90_000;
 	const status = detail && !detail.ready ? (slow ? "준비가 오래 걸려요. 껐다 켜 보세요" : "일할 준비를 하는 중…") : STATES[gajae.state];
-	const view = [el("div", { className: "hero" }, mascot(gajae.color, 104), el("div", {}, text("h1", gajae.name), text("p", working ?? [status, detail && ENGINES[detail.engine], state.places.length > 1 && place && placeName(place)].filter(Boolean).join(" · "), "dim")), gajae.state !== "issuing" && remove, remake, power)];
+	const view = [el("div", { className: "hero" }, mascot(gajae.color, 104), el("div", {}, text("h1", gajae.name), text("p", working ?? [status, detail && ENGINES[detail.engine], state.places.length > 1 && place && placeName(place)].filter(Boolean).join(" · "), "dim")), gajae.state !== "issuing" && remove, remake, screen, power)];
 	if (gajae.error ?? failure) view.push(problem(gajae.error ?? failure));
 	if (detail) view.push(...brain(path, detail), ...messengers(path, gajae.name, detail), ...(place?.kind === "local" ? browser(detail) : []));
 	else if (gajae.state === "running" && !working && !failure) view.push(text("p", "상태를 확인하는 중…", "dim"));
