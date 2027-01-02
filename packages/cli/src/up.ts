@@ -1361,8 +1361,16 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			await roleAlive(role);
 		}
 
-		const registerSpawnedProcess = async (role: string, spawned: UpSpawnedProcess, cmd: string): Promise<void> => {
+		const spawnTracked = async (role: string, cmd: string, spec: UpSpawnSpec): Promise<boolean> => {
+			const markedSpec: UpSpawnSpec = {
+				...spec,
+				env: {
+					...spec.env,
+					[UP_LAUNCH_MARKER_ENV]: encodeUpLaunchMarker(home, role, cmd),
+				},
+			};
 			let interrupted: NodeJS.Signals | undefined;
+			let spawned: UpSpawnedProcess | undefined;
 			let interruptionCleanup: Promise<void> | undefined;
 			let pendingPersist: Promise<void> | undefined;
 			let pendingEntry: TrackedUpProcess | undefined;
@@ -1370,41 +1378,52 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			const interruptedPromise = new Promise<never>((_, reject) => {
 				rejectInterrupted = reject;
 			});
+			// An interruption can reject before a race observes it while an async spawn seam settles.
+			interruptedPromise.catch(() => {});
 			const signalHandlers: Array<[NodeJS.Signals, () => void]> = [];
 			const removeSignalHandlers = () => {
 				for (const [signal, handler] of signalHandlers) process.off(signal, handler);
 				signalHandlers.length = 0;
 			};
+			const interruptionError = (signal: NodeJS.Signals) =>
+				new SetupError(
+					spawned === undefined
+						? `gajaeway up interrupted by ${signal} while launching ${role}`
+						: `gajaeway up interrupted by ${signal} while registering ${role} pid=${spawned.pid}`,
+				);
 			for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) {
 				const handler = () => {
 					if (interrupted) return;
 					interrupted = signal;
 					interruptedDuringRegistration = signal;
-					interruptionCleanup = spawned.terminate();
-					interruptionCleanup.catch(() => {});
-					rejectInterrupted?.(
-						new SetupError(`gajaeway up interrupted by ${signal} while registering ${role} pid=${spawned.pid}`),
-					);
+					if (spawned !== undefined) {
+						interruptionCleanup = spawned.terminate();
+						interruptionCleanup.catch(() => {});
+					}
+					rejectInterrupted?.(interruptionError(signal));
 				};
 				signalHandlers.push([signal, handler]);
 				process.on(signal, handler);
 			}
 			const raceInterruption = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, interruptedPromise]);
 			try {
-				const startIdentity = await raceInterruption(Promise.resolve(readStartIdentity(spawned.pid)));
+				// Handlers are installed before the spawn so an interrupt cannot kill the CLI in
+				// the window between creating the detached child and owning its termination.
+				const spawnResult = spawnDetached(markedSpec);
+				spawned = spawnResult instanceof Promise ? await spawnResult : spawnResult;
+				if (interrupted !== undefined) throw interruptionError(interrupted);
+				if (spawned === undefined) return false;
+				const child = spawned;
+				const startIdentity = await raceInterruption(Promise.resolve(readStartIdentity(child.pid)));
 				if (startIdentity === undefined || startIdentity.length === 0) {
 					throw new SetupError(
-						`failed to read a stable start identity for ${role} pid=${spawned.pid}; refusing to leave an untracked child`,
+						`failed to read a stable start identity for ${role} pid=${child.pid}; refusing to leave an untracked child`,
 					);
 				}
-				if (interrupted) {
-					throw new SetupError(
-						`gajaeway up interrupted by ${interrupted} while registering ${role} pid=${spawned.pid}`,
-					);
-				}
+				if (interrupted) throw interruptionError(interrupted);
 				const entry: TrackedUpProcess = {
 					role,
-					pid: spawned.pid,
+					pid: child.pid,
 					cmd,
 					startedAt: new Date().toISOString(),
 					startIdentity,
@@ -1414,24 +1433,21 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				nextTracked.set(role, entry);
 				pendingPersist = persistTrackedPids(home, [...nextTracked.values()]);
 				await raceInterruption(pendingPersist);
-				if (interrupted) {
-					throw new SetupError(
-						`gajaeway up interrupted by ${interrupted} while registering ${role} pid=${spawned.pid}`,
-					);
-				}
+				if (interrupted) throw interruptionError(interrupted);
 				trackedByRole.set(role, entry);
 				aliveByRole.set(role, entry);
-				spawned.release();
+				child.release();
+				return true;
 			} catch (error) {
 				const original = error instanceof Error ? error.message : String(error);
 				let terminationError: unknown;
 				try {
 					if (interrupted) {
 						await pendingPersist?.catch(() => {});
-						await (interruptionCleanup ?? spawned.terminate());
+						await (interruptionCleanup ?? spawned?.terminate());
 						// Persist may have won the race with the interruption; overwrite it without the dead child.
 						await persistTrackedPids(home, [...trackedByRole.values()]).catch(() => {});
-					} else {
+					} else if (spawned !== undefined) {
 						await spawned.terminate();
 					}
 				} catch (caught) {
@@ -1446,35 +1462,19 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 				}
 				// Always release the handle so a termination failure cannot leave the CLI's
 				// event loop pinned by an owned subprocess.
-				spawned.release();
+				spawned?.release();
 				if (terminationError !== undefined) {
 					interruptedDuringRegistration = undefined;
 					const termination = terminationError instanceof Error ? terminationError.message : String(terminationError);
 					const reason = interrupted ? `interrupted by ${interrupted}` : original;
 					throw new SetupError(
-						`failed to register ${role} pid=${spawned.pid}: ${reason}; termination failed: ${termination}`,
+						`failed to register ${role} pid=${spawned?.pid ?? "unknown"}: ${reason}; termination failed: ${termination}`,
 					);
 				}
 				throw error;
 			} finally {
 				removeSignalHandlers();
 			}
-		};
-
-		const spawnTracked = async (role: string, cmd: string, spec: UpSpawnSpec): Promise<boolean> => {
-			const markedSpec: UpSpawnSpec = {
-				...spec,
-				env: {
-					...spec.env,
-					[UP_LAUNCH_MARKER_ENV]: encodeUpLaunchMarker(home, role, cmd),
-				},
-			};
-			const spawnResult = spawnDetached(markedSpec);
-			// Avoid an unnecessary microtask between the production spawn and signal-handler install.
-			const spawned = spawnResult instanceof Promise ? await spawnResult : spawnResult;
-			if (spawned === undefined) return false;
-			await registerSpawnedProcess(role, spawned, cmd);
-			return true;
 		};
 
 		const recordSpawnedDaemonSocket = async (): Promise<void> => {
