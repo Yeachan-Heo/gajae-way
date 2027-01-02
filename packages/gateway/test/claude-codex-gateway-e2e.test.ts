@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,6 +52,7 @@ appendFileSync(dir + "/calls.jsonl", JSON.stringify({
   args, conversation, resumed: resume !== undefined, prompt,
   token: process.env["GAJAEWAY_" + engine.toUpperCase() + "_PRODUCER_TOKEN"] !== undefined,
 }) + "\\n");
+if (prompt.includes("SLOW")) await Bun.sleep(1000);
 const reply = "REPLY[" + conversation + "]";
 const emit = (value) => console.log(JSON.stringify(value));
 if (engine === "claude") {
@@ -238,6 +240,58 @@ for (const engine of ["claude", "codex"] as const) {
 					expect(prompts.some((prompt) => prompt.includes(question))).toBe(true);
 				expect(prompts.join("\n")).not.toMatch(/INJECT|Mallory|U-EVIL/);
 				expect(prompts.find((prompt) => prompt.includes("second question"))).toContain("you were not asked to answer");
+			} finally {
+				await client?.close().catch(() => {});
+				await gateway.stop("test complete");
+				await rm(home, { recursive: true, force: true });
+			}
+		}, 40_000);
+
+		test("a message waiting for its own turn is not shown to the turn before it", async () => {
+			const home = await mkdtemp(join(tmpdir(), `gajaeway-${engine}-queued-`));
+			const executable = join(home, `fake-${engine}`);
+			await writeFile(executable, FAKE_CLI(engine, home), { mode: 0o755 });
+			const socketPath = join(home, "gateway.sock");
+			await writeFile(
+				join(home, "config.json"),
+				JSON.stringify({
+					schemaVersion: 1,
+					engine,
+					socketPath,
+					memory: { seedDefaultMonitors: false },
+					channels: { "slack:C-1": { engagement: "open" } },
+					[engine]: { executable },
+				}),
+			);
+			const gateway = await bootGateway({ home });
+			let client: GajaewayClient | undefined;
+			let replies = 0;
+			try {
+				client = await GajaewayClient.connectSocket(socketPath, { clientName: `${engine}-queued` });
+				client.onChatMessage((message) => {
+					if (message.text.includes("REPLY[")) replies++;
+					if (message.deliveryId)
+						void client?.request("delivery.ack", { deliveryId: message.deliveryId }).catch(() => {});
+				});
+				const bodies = ["SLOW start", "QUEUED-ONE", "QUEUED-TWO"];
+				for (const [index, text] of bodies.entries()) {
+					await client.request("chat.send", {
+						messageId: `q-${index}`,
+						origin: { platform: "slack", kind: "channel", conversationId: "C-1" },
+						text,
+						engagement: { mentioned: true, explicitMention: true, group: true, authorId: "U", authorName: "Ann" },
+					});
+					if (index === 0) await waitUntil(() => existsSync(join(home, "calls.jsonl")));
+				}
+				await waitUntil(() => replies >= 3);
+				const prompts = (await readFile(join(home, "calls.jsonl"), "utf8"))
+					.trim()
+					.split("\n")
+					.map((line) => (JSON.parse(line) as Call).prompt);
+				expect(prompts).toHaveLength(3);
+				expect(prompts[1]).toContain("QUEUED-ONE");
+				expect(prompts[1]).not.toContain("QUEUED-TWO");
+				expect(prompts[2]).toContain("QUEUED-TWO");
 			} finally {
 				await client?.close().catch(() => {});
 				await gateway.stop("test complete");

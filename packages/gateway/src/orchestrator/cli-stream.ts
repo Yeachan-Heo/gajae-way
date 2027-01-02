@@ -40,6 +40,8 @@ export type CliStreamEvent =
 			readonly finishedReason?: string;
 			readonly durationSeconds?: number;
 			readonly numTurns?: number;
+			/** The CLI started this run itself, for example to report finished background work. */
+			readonly autonomous?: true;
 			readonly usage?: CliUsage;
 	  };
 

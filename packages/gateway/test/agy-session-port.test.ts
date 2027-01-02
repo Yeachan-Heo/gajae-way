@@ -44,7 +44,7 @@ function makeFakeAgySpawn(
 		readonly totalTokens?: number | null;
 	},
 	lifecycle?: { readonly onEnd?: () => void },
-	options: { readonly compactExitCode?: number; readonly compactStderr?: string } = {},
+	options: { readonly compactError?: string } = {},
 ): SpawnFn {
 	let nextConv = 1;
 	return ((cmd: readonly string[], opts?: { cwd?: string }) => {
@@ -54,23 +54,6 @@ function makeFakeAgySpawn(
 		if (cmd[1] === "server" && cmd[2] === "status") {
 			return simpleProc(0, "Status: running\nPID: 7777\n");
 		}
-		if (cmd[1] === "conversations" && cmd[2] === "compact") {
-			invocations.push({ cmd, stdinLines: [], cwd: opts?.cwd ?? "" });
-			if (cmd[3] !== "--yes") {
-				return simpleProc(
-					1,
-					"",
-					"Error: refusing to change conversations in non-interactive mode without --yes (or pass --dry-run to preview)\n",
-				);
-			}
-			const exitCode = options.compactExitCode ?? 0;
-			return simpleProc(
-				exitCode,
-				exitCode === 0 ? "Compacted\n" : "",
-				exitCode === 0 ? "" : (options.compactStderr ?? ""),
-			);
-		}
-
 		const convFlagIdx = cmd.indexOf("--conversation");
 		const existingConv = convFlagIdx >= 0 ? cmd[convFlagIdx + 1] : undefined;
 		const convId = existingConv ?? `agy-conv-${nextConv++}`;
@@ -105,6 +88,24 @@ function makeFakeAgySpawn(
 			record.stdinLines.push(trimmed);
 			const parsed = JSON.parse(trimmed) as { message?: { content?: string } };
 			const prompt = parsed.message?.content ?? "";
+			if (prompt === "/compact") {
+				const failed = options.compactError !== undefined;
+				if (!failed)
+					emit({
+						event: "step_update",
+						step_update: { conversation_id: convId, step_index: 3, state: "DONE", step_type: "checkpoint" },
+					});
+				emit({
+					event: "result",
+					result: {
+						conversation_id: convId,
+						status: failed ? "ERROR" : "SUCCESS",
+						response: "",
+						...(failed ? { error: options.compactError } : {}),
+					},
+				});
+				return;
+			}
 			const outcome = replyFor(prompt, cmd, convId);
 			const activeConv = outcome.conversationId ?? convId;
 			emit({ event: "init", conversation_id: activeConv, init: { model: "gemini-4-neon-low", cwd: opts?.cwd ?? "/" } });
@@ -164,6 +165,15 @@ function makeFakeAgySpawn(
 						state: "DONE",
 						step_type: "agent_response",
 						text_delta: outcome.reply,
+						...(outcome.totalTokens === null
+							? {}
+							: {
+									usage: {
+										input_tokens: (outcome.totalTokens ?? 110) - 10,
+										output_tokens: 10,
+										total_tokens: outcome.totalTokens ?? 110,
+									},
+								}),
 					},
 				});
 				emit({
@@ -174,9 +184,8 @@ function makeFakeAgySpawn(
 						response: outcome.reply,
 						duration_seconds: 0.1,
 						num_turns: 1,
-						...(outcome.totalTokens === null
-							? {}
-							: { usage: { input_tokens: 100, output_tokens: 10, total_tokens: outcome.totalTokens ?? 110 } }),
+						// Cumulative over the conversation, so never the context size.
+						usage: { input_tokens: 9_000_000, output_tokens: 10, total_tokens: 9_000_010 },
 					},
 				});
 			}
@@ -513,14 +522,15 @@ describe("AgySessionPort", () => {
 			expect(secondCmd).toContain("--effort");
 			expect(secondCmd).toContain("high");
 
-			// Compaction delegates to `agy conversations compact --yes agy-conv-1`
+			// Compaction is the conversation's own `/compact`
 			const compact = await port.runCompaction({
 				sessionId: binding1.sessionId,
 				repo: workspace,
 				originKey: "slack/channel/C1",
 			});
 			expect(compact.status).toBe("succeeded");
-			expect(invocations[2]?.cmd.slice(1)).toEqual(["conversations", "compact", "--yes", "agy-conv-1"]);
+			expect(invocations[2]?.cmd).toContain("agy-conv-1");
+			expect(invocations[2]?.stdinLines.join()).toContain("/compact");
 
 			// `/new` rotates epoch -> fresh sessionId -> no --conversation on Turn 1 of epoch 2
 			store.transaction((tx) => {
@@ -3577,7 +3587,8 @@ describe("AgySessionPort", () => {
 				originKey: "slack/dm/COMPACT-CONTEXT-PERSISTED",
 			});
 			expect(compacted.status).toBe("succeeded");
-			expect(invocations.at(-1)?.cmd.slice(1)).toEqual(["conversations", "compact", "--yes", "agy-conv-1"]);
+			expect(invocations.at(-1)?.cmd).toContain("agy-conv-1");
+			expect(invocations.at(-1)?.stdinLines.join()).toContain("/compact");
 			expect(await usage()).toBeUndefined();
 			const persisted = store2.core.metaGet(`agy_op:${binding.sessionId}:gw-compact-persist-1`);
 			expect(persisted).toBeDefined();
@@ -4508,6 +4519,61 @@ describe("AgySessionPort", () => {
 		}
 	});
 
+	test("idle monitor workers give up their share of the pool to the next monitor, and conversations keep theirs", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-pool-share-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			maxPoolSize: 4,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}` })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true, transport: "persistent" },
+				authority,
+			});
+			const ask = async (sessionId: string, opRef: string) => {
+				const result = await port.request({
+					sessionId,
+					repo: workspace,
+					text: opRef,
+					opRef,
+					waitTimeoutMs: 10,
+					maxWaitMs: 2_000,
+					pollMs: 5,
+				});
+				expect(result.status.status.status).toBe("terminal_ok");
+			};
+			// The conversation is the least recently used worker, but not a monitor's to retire.
+			const talk = await port.bind({ originKey: "slack/dm/POOL-SHARE", epoch: 1, repo: workspace });
+			await ask(talk.sessionId, "gw-share-talk-1");
+			const monitors: string[] = [];
+			for (let index = 0; index < 3; index++) {
+				const monitor = await port.bind({ originKey: `monitor/eventtype/share-${index}`, epoch: 1, repo: workspace });
+				monitors.push(monitor.sessionId);
+				await ask(monitor.sessionId, `gw-share-monitor-${index}`);
+			}
+			expect(invocations).toHaveLength(4);
+			await ask(talk.sessionId, "gw-share-talk-2");
+			expect(invocations).toHaveLength(4);
+			for (const sessionId of [talk.sessionId, ...monitors]) await port.close({ sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("retires an idle persistent worker when another session is already queued for a slot", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-pool-queued-"));
 		const workspace = join(home, "workspace");
@@ -5137,146 +5203,7 @@ describe("AgySessionPort", () => {
 		}
 	});
 
-	test("a successful agy compaction is marked effect-unverified for post-turn verification", async () => {
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-unverified-"));
-		const workspace = join(home, "workspace");
-		const invocations: FakeTurnInvocation[] = [];
-		const client = new AgyClient({
-			executable: "/usr/local/bin/agy",
-			stateDir: join(home, "broker", "agy"),
-			gatewayHome: home,
-			cwd: workspace,
-			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}` })),
-		});
-		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
-		const store = await Store.open(join(home, "gateway.db"), { authority });
-		try {
-			const port = new AgySessionPort({
-				gatewayHome: home,
-				workspace,
-				database: store,
-				client,
-				config: { serverMode: "attached", sandbox: true },
-				authority,
-			});
-			const binding = await port.bind({ originKey: "slack/dm/UNVERIFIED", epoch: 1, repo: workspace });
-			await port.request({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				text: "seed conversation",
-				opRef: "gw-unverified-1",
-				pollMs: 1,
-				maxWaitMs: 5_000,
-			});
-			expect(
-				await port.runCompaction({
-					sessionId: binding.sessionId,
-					repo: workspace,
-					originKey: "slack/dm/UNVERIFIED",
-				}),
-			).toEqual({ status: "succeeded", answered: true, effectUnverified: true });
-		} finally {
-			await client.stop();
-			store.close();
-			await rm(home, { recursive: true, force: true });
-		}
-	});
-
-	test("a post-compaction agy context sample carries estimated turn growth once", async () => {
-		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-growth-"));
-		const workspace = join(home, "workspace");
-		const invocations: FakeTurnInvocation[] = [];
-		const client = new AgyClient({
-			executable: "/usr/local/bin/agy",
-			stateDir: join(home, "broker", "agy"),
-			gatewayHome: home,
-			cwd: workspace,
-			spawn: makeFakeAgySpawn(invocations, (prompt) => {
-				if (prompt === "after compaction")
-					return {
-						reply: "r".repeat(60),
-						withTool: true,
-						toolOutput: "z".repeat(300),
-						totalTokens: 210_000,
-					};
-				if (prompt === "later") return { reply: "later", totalTokens: 220_000 };
-				return { reply: "first", totalTokens: 250_000 };
-			}),
-		});
-		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
-		const store = await Store.open(join(home, "gateway.db"), { authority });
-		try {
-			const port = new AgySessionPort({
-				gatewayHome: home,
-				workspace,
-				database: store,
-				client,
-				config: { serverMode: "attached", sandbox: true },
-				authority,
-			});
-			const binding = await port.bind({ originKey: "slack/dm/COMPACT-GROWTH", epoch: 1, repo: workspace });
-			const first = await port.request({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				text: "before",
-				opRef: "gw-compact-growth-1",
-				sampleContext: true,
-				pollMs: 1,
-				maxWaitMs: 5_000,
-			});
-			expect(first.contextUsage).toEqual({ percent: 0, tokens: 250_000 });
-			expect(
-				await port.runCompaction({
-					sessionId: binding.sessionId,
-					repo: workspace,
-					originKey: "slack/dm/COMPACT-GROWTH",
-				}),
-			).toEqual({ status: "succeeded", answered: true, effectUnverified: true });
-
-			const second = await port.request({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				text: "after compaction",
-				opRef: "gw-compact-growth-2",
-				sampleContext: true,
-				pollMs: 1,
-				maxWaitMs: 5_000,
-			});
-			const toolParameterBytes = Buffer.byteLength(JSON.stringify({ Path: "/tmp/a" }), "utf8");
-			const expectedTurnTokens = Math.floor(
-				(Buffer.byteLength("after compaction", "utf8") + 60 + toolParameterBytes + 300) / 6,
-			);
-			const expectedSample = { percent: 0, tokens: 210_000, turnTokensAdded: expectedTurnTokens };
-			expect(second.contextUsage).toEqual(expectedSample);
-			const tail = await port.attachTail({
-				sessionId: binding.sessionId,
-				brokerGeneration: 1,
-				repo: workspace,
-			});
-			expect(await port.contextUsage({ sessionId: binding.sessionId, repo: workspace, relay: tail })).toEqual(
-				expectedSample,
-			);
-			const persisted = JSON.parse(store.core.metaGet(`agy_op:${binding.sessionId}:gw-compact-growth-2`) ?? "{}");
-			expect(persisted.contextUsage).toEqual(expectedSample);
-
-			const third = await port.request({
-				sessionId: binding.sessionId,
-				repo: workspace,
-				text: "later",
-				opRef: "gw-compact-growth-3",
-				sampleContext: true,
-				pollMs: 1,
-				maxWaitMs: 5_000,
-			});
-			expect(third.contextUsage).toEqual({ percent: 0, tokens: 220_000 });
-		} finally {
-			await client.stop();
-			store.close();
-			await rm(home, { recursive: true, force: true });
-		}
-	});
-
-	test("a failed agy compaction captures a safe diagnostic detail on exit_1", async () => {
+	test("a failed agy compaction captures a safe diagnostic detail", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-compact-failure-"));
 		const workspace = join(home, "workspace");
 		const invocations: FakeTurnInvocation[] = [];
@@ -5286,8 +5213,7 @@ describe("AgySessionPort", () => {
 			gatewayHome: home,
 			cwd: workspace,
 			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}` }), undefined, {
-				compactExitCode: 1,
-				compactStderr: "compact failed: /home/alice/.agy/session.db is locked\n",
+				compactError: "compact failed: /home/alice/.agy/session.db is locked",
 			}),
 		});
 		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
@@ -5315,10 +5241,11 @@ describe("AgySessionPort", () => {
 				repo: workspace,
 				originKey: "slack/dm/COMPACT-FAIL",
 			});
-			expect(invocations.at(-1)?.cmd.slice(1)).toEqual(["conversations", "compact", "--yes", "agy-conv-1"]);
+			expect(invocations.at(-1)?.cmd).toContain("agy-conv-1");
+			expect(invocations.at(-1)?.stdinLines.join()).toContain("/compact");
 			expect(result).toEqual({
 				status: "failed",
-				code: "exit_1",
+				code: "compaction_error",
 				detail: "compact failed: [path]",
 				answered: true,
 			});

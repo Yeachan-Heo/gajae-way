@@ -5,6 +5,8 @@ import {
 	CONFIG_SCHEMA_VERSION,
 	ConfigError,
 	type ConfigOverrides,
+	DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+	DEFAULT_WORK_MAX_LANES,
 	type GatewayConfig,
 	type GatewayConfigFile,
 	gatewayHome,
@@ -15,6 +17,16 @@ import {
 import { validateCliModelSelection } from "./orchestrator/cli-profiles";
 
 export * from "@gajae-gateway/protocol";
+
+/**
+ * Size of the runtime client's process pool. A CLI engine holds a slot for a
+ * whole turn, so work lanes need slots beside the persona sessions; GJC uses
+ * its pool only for short commands.
+ */
+export function runtimePoolSize(config: GatewayConfig): number {
+	const hosts = config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS;
+	return isCliEngine(config.engine) ? hosts + (config.work?.maxLanes ?? DEFAULT_WORK_MAX_LANES) : hosts;
+}
 
 function migrateSocketPath(value: string): string {
 	return isAbsolute(value) ? value : resolve(process.cwd(), value);

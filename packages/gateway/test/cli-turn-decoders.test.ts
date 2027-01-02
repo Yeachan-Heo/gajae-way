@@ -69,6 +69,21 @@ describe("claude stream", () => {
 		expect(output.at(-1)?.payload).toMatchObject({ usage: { totalTokens: 105, contextPercent: 11 } });
 	});
 
+	test("finds the context window of a model variant by its canonical name", () => {
+		const events = decode(new ClaudeTurnDecoder(), [
+			assistant([{ type: "text", text: "OK" }]),
+			{
+				type: "result",
+				subtype: "success",
+				is_error: false,
+				session_id,
+				result: "OK",
+				modelUsage: { "claude-opus-5-5[1m]": { contextWindow: 500, canonicalModel: "claude-opus-5-5" } },
+			},
+		]);
+		expect(events.at(-1)).toMatchObject({ usage: { totalTokens: 105, contextPercent: 21 } });
+	});
+
 	test("an API error is a failed turn, never a delivered reply", () => {
 		const message = "Failed to authenticate: OAuth session expired and could not be refreshed";
 		const output = frames("claude", new ClaudeTurnDecoder(), [
@@ -82,9 +97,14 @@ describe("claude stream", () => {
 		});
 	});
 
-	test("output after the result does not settle the turn twice", () => {
+	test("background work can report another result after the first", () => {
 		const result = { type: "result", subtype: "success", is_error: false, session_id, result: "A" };
-		expect(decode(new ClaudeTurnDecoder(), [result, { ...result, result: "B" }])).toHaveLength(1);
+		const events = decode(new ClaudeTurnDecoder(), [
+			result,
+			assistant([{ type: "text", text: "B" }]),
+			{ ...result, result: "B" },
+		]);
+		expect(events.flatMap((event) => (event.event === "result" ? [event.response] : []))).toEqual(["A", "B"]);
 	});
 
 	test("builds resumable headless arguments without the prompt in them", () => {
