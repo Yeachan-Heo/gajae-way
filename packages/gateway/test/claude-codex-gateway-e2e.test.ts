@@ -224,7 +224,8 @@ for (const engine of ["claude", "codex"] as const) {
 				const calls = async () =>
 					(await readFile(join(home, "calls.jsonl"), "utf8").catch(() => ""))
 						.split("\n")
-						.filter(Boolean)
+						// The last piece is empty, or a line that is still being written.
+						.slice(0, -1)
 						.map((line) => JSON.parse(line) as Call);
 				const started = async (text: string) => {
 					const deadline = Date.now() + 15_000;
