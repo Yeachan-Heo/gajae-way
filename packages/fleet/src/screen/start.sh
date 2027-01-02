@@ -9,11 +9,18 @@ umask 077
 # Two windows opening at once must not start two displays.
 exec 9> "$HOME/.gajaeway-screen.lock"
 flock 9
+# A stop either sets this marker before the launch or waits for this lock to end it.
+exec 8> "$HOME/.gajaeway-screen.control"
+flock 8
+if [ -e "$HOME/.gajaeway-screen.off" ]; then
+	cat > /dev/null
+	exit 0
+fi
 mkdir -p "$DIR/openbox" "$HOME/.themes/gajae/openbox-3" "$HOME/.local/share/applications"
 cat > "$DIR/wallpaper.png"
 
 # Detached, so they outlive the connection that started them, and without the lock.
-launch() { setsid nohup "$@" > /dev/null 2>&1 < /dev/null 9>&- & }
+launch() { setsid nohup "$@" > /dev/null 2>&1 < /dev/null 8>&- 9>&- & }
 running() { pgrep -u "$(id -u)" -x "$1" > /dev/null; }
 
 CHROME="$(find "$BROWSERS" -type f -name chrome -perm -u+x | sort | tail -n 1)"

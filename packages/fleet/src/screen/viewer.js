@@ -17,6 +17,7 @@ async function call(action) {
 }
 
 let rfb;
+let off = false;
 function connect() {
 	rfb = new RFB(get("screen"), `ws://${location.host}/screen/${place}/${name}?token=${token}`);
 	rfb.background = "#f4f2ec";
@@ -35,6 +36,7 @@ function connect() {
 get("name").textContent = name;
 get("back").onclick = back;
 get("off").onclick = async () => {
+	off = true;
 	rfb?.disconnect();
 	await call("screen-stop").catch(() => undefined);
 	back();
@@ -51,4 +53,11 @@ get("paste").onclick = async () => {
 };
 
 say("화면을 준비하는 중… 처음에는 몇 분 걸려요.");
-call("screen").then(connect, (error) => say(`화면을 열지 못했어요. ${error.message}`));
+call("screen").then(
+	() => {
+		if (!off) connect();
+	},
+	(error) => {
+		if (!off) say(`화면을 열지 못했어요. ${error.message}`);
+	},
+);

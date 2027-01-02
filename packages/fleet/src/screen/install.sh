@@ -7,6 +7,11 @@ BROWSERS="${BROWSERS:-/opt/gajae-browsers}"
 # Opening the screen again while it installs waits for the first install, then finds it done.
 exec 9> "$HOME/.gajaeway-screen.lock"
 flock 9
+# A start request is newer than any earlier stop, so its marker is cleared here.
+exec 8> "$HOME/.gajaeway-screen.control"
+flock 8
+rm -f "$HOME/.gajaeway-screen.off"
+exec 8>&-
 if command -v Xvnc > /dev/null && command -v tint2 > /dev/null && [ -f "$BROWSERS/.complete" ]; then exit 0; fi
 
 # Ubuntu's own background updates take the same lock. A file, because playwright runs apt too.
