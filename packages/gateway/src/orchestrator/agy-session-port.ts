@@ -1,6 +1,6 @@
 import type { AgyEngineConfig } from "../config";
 import type { AgyClient } from "./agy-client";
-import { encodeAgyUserInputFrame, parseAgyStreamLine, resolveAgyModelAndEffort } from "./agy-stream";
+import { AgyTurnDecoder, encodeAgyUserInputFrame, resolveAgyModelAndEffort } from "./agy-stream";
 import { CliSessionPort, type CliSessionPortOptions } from "./cli-session-port";
 import type { CliTurnAdapter } from "./cli-turn-adapter";
 
@@ -35,21 +35,22 @@ function agyTurnAdapter(config: AgyEngineConfig, serverMode: AgyClient["serverMo
 			return args;
 		},
 		encodePrompt: encodeAgyUserInputFrame,
-		createDecoder: () => ({
-			push(line) {
-				const event = parseAgyStreamLine(line);
-				return event ? [event] : [];
-			},
-		}),
+		createDecoder: () => new AgyTurnDecoder(),
 		resolveModel: (selection) => resolveAgyModelAndEffort(selection, config.effort),
 		isTurnCommand: (command) =>
 			command.includes("--input-format stream-json") && command.includes("--output-format stream-json"),
-		// Compaction runs without a TTY, where agy refuses to change a conversation
-		// unless `--yes` is passed. Keep the flag before the id so it is read as a
-		// flag even by a parser that stops at the first positional argument.
-		compactArgs: (conversationId) => ["conversations", "compact", "--yes", conversationId],
-		verifyCompactionEffect: true,
-		compactionFailureDetail: true,
+		// `agy conversations compact` only shrinks files on disk; the slash command shrinks the context.
+		...(config.disableSlashCommands === true
+			? {}
+			: {
+					compaction: {
+						prompt: "/compact",
+						isDone: (event) =>
+							event.event === "step_update" && event.stepType === "checkpoint" && event.state === "DONE",
+					},
+				}),
+		// Offline, agy cannot load its model list and refuses models it otherwise knows.
+		isUnsubmitted: (error) => /^(?:invalid model selection|authentication failed or timed out)/.test(error),
 	};
 }
 

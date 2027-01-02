@@ -19594,6 +19594,24 @@ test("#604: an operator directive reaches a running lane before its next step an
 	expect(g.port.sends.at(-1)!.text).toBe("work");
 });
 
+test("a directive is not retried against an engine that cannot steer a running lane", async () => {
+	const f = await fixture();
+	const result = await started(f, "running");
+	Object.defineProperty(f.port, "supportsLiveSteer", { value: false });
+	let attempts = 0;
+	f.port.steer = async () => {
+		attempts++;
+		throw new GjcCliError("live steering is unavailable", 0, "", { code: "steer_refused", refused: true });
+	};
+	const added = await f.manager.directive({ action: "add", text: "Do not render video." });
+	expect(added.propagated).toEqual([{ name: "running", steered: false, reason: "steer_refused:steer_refused" }]);
+	await Bun.sleep(700);
+	expect(attempts).toBe(1);
+	f.port.complete(result.opRef, "done");
+	await started(f, "later");
+	expect(f.port.sends.at(-1)!.text).toContain("Do not render video.");
+});
+
 test("#604: a conversation's directive binds only the lanes that conversation started, and lanes cannot set one", async () => {
 	const f = await fixture();
 	const personaKey = originKey(origin);

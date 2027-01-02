@@ -23,7 +23,7 @@ import type { RuntimeBrokerClient } from "./runtime-client";
 const COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_TURN_QUEUE_TIMEOUT_MS = 30 * 60_000;
 const MIN_CLI_POOL = 4;
-const MAX_CLI_POOL = 16;
+const MAX_CLI_POOL = 256;
 
 export interface CliCommandResult {
 	readonly exitCode: number;
@@ -237,11 +237,13 @@ export class CliClient implements RuntimeBrokerClient {
 	readonly #children = new Set<CliSpawnedProcess>();
 	readonly #queue: Array<{
 		priority: "interactive" | "background";
+		backgroundTurn: boolean;
 		resolve: () => void;
 		reject: (error: Error) => void;
 	}> = [];
 	#maxPoolSize: number;
 	#inflight = 0;
+	#backgroundTurns = 0;
 	#probeInFlight = false;
 	readonly #probeWaiters: Array<() => void> = [];
 	#generation = 0;
@@ -568,13 +570,14 @@ export class CliClient implements RuntimeBrokerClient {
 	): Promise<CliSpawnedProcess> {
 		const priority = options.priority ?? "interactive";
 		const queueTimeoutMs = options.queueTimeoutMs ?? DEFAULT_TURN_QUEUE_TIMEOUT_MS;
-		await this.#acquireSlot(priority, queueTimeoutMs, "turn", options.signal);
+		const backgroundTurn = priority === "background";
+		await this.#acquireSlot(priority, queueTimeoutMs, "turn", options.signal, backgroundTurn);
 		if (this.#stopped) {
-			this.#releaseSlot();
+			this.#releaseSlot(backgroundTurn);
 			throw new GjcCliUnavailableError(`${this.engine} client stopped`, "turn");
 		}
 		if (options.signal?.aborted) {
-			this.#releaseSlot();
+			this.#releaseSlot(backgroundTurn);
 			throw new CliTurnCancelledError(this.engine);
 		}
 		let child: CliSpawnedProcess;
@@ -589,10 +592,10 @@ export class CliClient implements RuntimeBrokerClient {
 				stderr: "pipe",
 			});
 		} catch (error) {
-			this.#releaseSlot();
+			this.#releaseSlot(backgroundTurn);
 			throw error;
 		}
-		this.#track(child, () => this.#releaseSlot());
+		this.#track(child, () => this.#releaseSlot(backgroundTurn));
 		return child;
 	}
 
@@ -605,49 +608,68 @@ export class CliClient implements RuntimeBrokerClient {
 		void child.exited.then(finish, finish);
 	}
 
+	/**
+	 * Background turns hold a slot for their whole run, so they may use at most
+	 * half of the pool; short background commands only queue behind interactive work.
+	 */
+	#backgroundTurnsFull(): boolean {
+		return this.#backgroundTurns >= Math.ceil(this.#maxPoolSize / 2);
+	}
+
+	#hasCapacity(backgroundTurn: boolean): boolean {
+		return this.#inflight < this.#maxPoolSize && !(backgroundTurn && this.#backgroundTurnsFull());
+	}
+
+	/** True when retiring an idle resident worker would admit this caller next. */
+	#canReclaimFor(backgroundTurn: boolean): boolean {
+		if (this.#inflight < this.#maxPoolSize || this.#stopped || !this.#reclaimIdleSlot) return false;
+		if (backgroundTurn && this.#backgroundTurnsFull()) return false;
+		return this.#queue.every((entry) => entry.backgroundTurn && this.#backgroundTurnsFull());
+	}
+
+	#takeSlot(backgroundTurn: boolean): void {
+		this.#inflight += 1;
+		if (backgroundTurn) this.#backgroundTurns += 1;
+	}
+
 	async #acquireSlot(
 		priority: "interactive" | "background",
 		queueTimeoutMs: number,
 		subcommand: string,
 		signal?: AbortSignal,
+		backgroundTurn = false,
 	): Promise<void> {
 		if (this.#stopped) {
 			throw new GjcCliUnavailableError(`${this.engine} client stopped`, subcommand);
 		}
 		if (signal?.aborted) throw new CliTurnCancelledError(this.engine);
-		if (this.#inflight >= this.#maxPoolSize && this.#queue.length === 0 && this.#reclaimIdleSlot) {
-			while (
-				this.#inflight >= this.#maxPoolSize &&
-				this.#queue.length === 0 &&
-				!this.#stopped &&
-				this.#reclaimIdleSlot
-			) {
-				if (signal?.aborted) throw new CliTurnCancelledError(this.engine);
-				let attempt = this.#reclaiming;
-				if (attempt === undefined) {
-					const reclaimer = this.#reclaimIdleSlot;
-					attempt = reclaimer(subcommand).finally(() => {
-						if (this.#reclaiming === attempt) this.#reclaiming = undefined;
-					});
-					this.#reclaiming = attempt;
-				}
-				let reclaimed = false;
-				try {
-					reclaimed = await attempt;
-				} catch (error) {
-					this.#log(
-						`${this.engine} idle slot reclamation failed: ${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
-					);
-				}
-				if (!reclaimed) break;
+		while (this.#canReclaimFor(backgroundTurn)) {
+			if (signal?.aborted) throw new CliTurnCancelledError(this.engine);
+			const reclaimer = this.#reclaimIdleSlot;
+			if (!reclaimer) break;
+			let attempt = this.#reclaiming;
+			if (attempt === undefined) {
+				attempt = reclaimer(subcommand).finally(() => {
+					if (this.#reclaiming === attempt) this.#reclaiming = undefined;
+				});
+				this.#reclaiming = attempt;
 			}
+			let reclaimed = false;
+			try {
+				reclaimed = await attempt;
+			} catch (error) {
+				this.#log(
+					`${this.engine} idle slot reclamation failed: ${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+				);
+			}
+			if (!reclaimed) break;
 		}
 		if (this.#stopped) {
 			throw new GjcCliUnavailableError(`${this.engine} client stopped`, subcommand);
 		}
 		if (signal?.aborted) throw new CliTurnCancelledError(this.engine);
-		if (this.#inflight < this.#maxPoolSize) {
-			this.#inflight += 1;
+		if (this.#hasCapacity(backgroundTurn)) {
+			this.#takeSlot(backgroundTurn);
 			return;
 		}
 		const startedAt = Date.now();
@@ -672,9 +694,10 @@ export class CliClient implements RuntimeBrokerClient {
 			};
 			const entry = {
 				priority,
+				backgroundTurn,
 				resolve: () => {
 					if (!settle()) return;
-					this.#inflight += 1;
+					this.#takeSlot(backgroundTurn);
 					resolveWait();
 				},
 				reject: (error: Error) => {
@@ -709,14 +732,17 @@ export class CliClient implements RuntimeBrokerClient {
 		});
 	}
 
-	#releaseSlot(): void {
+	#releaseSlot(backgroundTurn = false): void {
 		this.#inflight = Math.max(0, this.#inflight - 1);
+		if (backgroundTurn) this.#backgroundTurns = Math.max(0, this.#backgroundTurns - 1);
 		this.#drainQueue();
 	}
 
 	#drainQueue(): void {
-		while (this.#inflight < this.#maxPoolSize && this.#queue.length > 0 && !this.#stopped) {
-			const next = this.#queue.shift();
+		while (!this.#stopped) {
+			const index = this.#queue.findIndex((entry) => this.#hasCapacity(entry.backgroundTurn));
+			if (index < 0) return;
+			const [next] = this.#queue.splice(index, 1);
 			next?.resolve();
 		}
 	}

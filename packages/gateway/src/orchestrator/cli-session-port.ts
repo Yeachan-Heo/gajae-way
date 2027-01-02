@@ -20,8 +20,17 @@ import type { Store } from "../store";
 import type { BrokerAuthority } from "../store/groups/bindings";
 import type { CliClient, CliSpawnedProcess } from "./cli-client";
 import { validateCliModelSelection } from "./cli-profiles";
-import { type CliStreamEvent, type CliTurnDecoder, CliTurnFrameTranslator } from "./cli-stream";
+import { type CliStreamEvent, CliTurnFrameTranslator } from "./cli-stream";
 import type { CliTurnAdapter } from "./cli-turn-adapter";
+import {
+	attachEngineHost,
+	type CliResultEvent,
+	type EngineCapabilities,
+	type EngineHost,
+	engineCapabilities,
+	type HostEvent,
+	type RunEnd,
+} from "./engine-host";
 import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
 	isDeliverableReply,
@@ -140,6 +149,8 @@ export interface CliSessionPortOptions {
 
 interface CliOperationRecord {
 	readonly sessionId: string;
+	/** Monitor turns run unattended and must not hold up conversations or work lanes. */
+	readonly priority: "interactive" | "background";
 	readonly repo: string;
 	readonly opRef: string;
 	readonly commandId: string;
@@ -160,8 +171,6 @@ interface CliOperationRecord {
 	errorMessage?: string;
 	errorPhase?: string;
 	contextUsage?: SessionContextUsage;
-	/** Estimated content bytes for the first context sample after a compaction. */
-	turnAddedBytes?: TurnAddedBytes;
 	readonly completion: Promise<void>;
 	resolveCompletion: () => void;
 }
@@ -203,25 +212,42 @@ interface ActiveTurnState {
 	lastActivityAt: number;
 }
 
-interface PersistentWorker {
+/** One launched CLI process and the run it is serving. */
+interface HostedProcess {
 	readonly sessionId: string;
-	readonly repo: string;
 	readonly child: CliSpawnedProcess;
-	readonly decoder: CliTurnDecoder;
+	readonly host: EngineHost;
 	readonly modelKey: string;
 	readonly producerToken: string;
-	activeTurn?: {
-		readonly op: CliOperationRecord;
-		readonly translator: CliTurnFrameTranslator;
-		readonly relay: TailHandle | undefined;
-		readonly resolveTurn: () => void;
-		lastActivityAt: number;
-		sawResult: boolean;
-		lastText: string;
-	};
+	run?: ActiveRun;
 	recycleAfterTurn: boolean;
 	closed: boolean;
 	lastUsedAt: number;
+}
+
+interface ActiveRun {
+	readonly record: CliOperationRecord;
+	readonly translator: CliTurnFrameTranslator;
+	readonly relay: TailHandle | undefined;
+	readonly end: (end: RunEnd) => void;
+	/** The last assistant message, for a result that carries no text. */
+	text: string;
+	/** The model answered or used a tool, so the prompt reached it. */
+	worked: boolean;
+	/** The latest result of a run whose process has not ended yet. */
+	result?: CliResultEvent;
+}
+
+/** Everything an accepted turn needs to launch. */
+interface TurnLaunch {
+	readonly promptText: string;
+	readonly conversationId: string | undefined;
+	readonly model: string | undefined;
+	readonly effort: string | undefined;
+	readonly staged: StagedImages;
+	readonly env: CliTurnEnvironment | undefined;
+	readonly relay: TailHandle | undefined;
+	readonly launch: AbortController;
 }
 
 interface StagedImages {
@@ -260,49 +286,7 @@ const BUSY_POLL_MS = 250;
 const PRODUCER_TERM_GRACE_MS = 2_000;
 const PRODUCER_KILL_GRACE_MS = 1_000;
 const PRODUCER_EXIT_POLL_MS = 25;
-
-/**
- * Conservative bytes-per-token ratio for a turn's added content. AGY reports
- * token usage only with a turn result, so the first context sample after a
- * compaction also includes the following turn's prompt, tool activity, and
- * reply. Counting 6 UTF-8 bytes per token deliberately undercounts the ~3-4
- * bytes/token typical of English and code (and undercounts denser CJK text), so
- * the discount cannot turn a genuinely non-reducing compaction into an apparent
- * reduction while still crediting ordinary turn growth.
- */
-const COMPACTION_TURN_TOKEN_ESTIMATE_BYTES = 6;
-
-function contentBytes(value: unknown): number {
-	if (value === undefined || value === null) return 0;
-	if (typeof value === "string") return Buffer.byteLength(value, "utf8");
-	try {
-		return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
-	} catch {
-		return 0;
-	}
-}
-
-function estimateTurnTokensFromBytes(bytes: number): number {
-	if (bytes <= 0) return 0;
-	return Math.max(1, Math.floor(bytes / COMPACTION_TURN_TOKEN_ESTIMATE_BYTES));
-}
-
-interface TurnAddedBytes {
-	promptBytes: number;
-	assistantTextBytes: number;
-	readonly toolParameterBytes: Map<number, number>;
-	readonly toolOutputBytes: Map<number, number>;
-}
-
-function createTurnAddedBytes(promptText: string): TurnAddedBytes {
-	return {
-		promptBytes: Buffer.byteLength(promptText, "utf8"),
-		assistantTextBytes: 0,
-		toolParameterBytes: new Map(),
-		toolOutputBytes: new Map(),
-	};
-}
-
+const COMPACTION_TIMEOUT_MS = 120_000;
 function parsePersistedCliOperation(raw: string): PersistedCliOperation | undefined {
 	try {
 		const value: unknown = JSON.parse(raw);
@@ -832,8 +816,7 @@ class CliTailHandle implements TailHandle {
  * turns resume full conversation context.
  */
 export class CliSessionPort implements SessionPort {
-	/** Only a persistent worker accepts live steering frames; per-turn engines queue follow-ups for the next turn. */
-	readonly supportsLiveSteer: boolean;
+	readonly capabilities: EngineCapabilities;
 	readonly #gatewayHome?: string;
 	readonly #workspace: string;
 	readonly #database: Store;
@@ -866,7 +849,7 @@ export class CliSessionPort implements SessionPort {
 	readonly #producerFences = new Map<string, ProducerFence>();
 	readonly #activeTurns = new Map<string, ActiveTurnState>();
 	readonly #tails = new Map<string, Set<CliTailHandle>>();
-	readonly #persistentWorkers = new Map<string, PersistentWorker>();
+	readonly #residents = new Map<string, HostedProcess>();
 	/** Live steer outcomes keyed by session and clientRef so replay never writes a second frame. */
 	readonly #steerOutcomes = new Map<string, "accepted" | "uncertain">();
 	readonly #sessionActivity = new Map<string, { state: string; at: number }>();
@@ -879,7 +862,7 @@ export class CliSessionPort implements SessionPort {
 		this.#client = options.client;
 		this.#adapter = options.adapter;
 		this.#engine = options.adapter.engine;
-		this.supportsLiveSteer = options.adapter.transport === "persistent";
+		this.capabilities = engineCapabilities(options.adapter);
 		this.#producerTokenEnv = `GAJAEWAY_${this.#engine.toUpperCase()}_PRODUCER_TOKEN`;
 		this.#addDirs = options.addDirs ?? [];
 		this.#authority = { ...options.authority };
@@ -907,7 +890,7 @@ export class CliSessionPort implements SessionPort {
 		this.#hasInjectedProcessControl = options.processControl !== undefined;
 		this.#log = options.log;
 		this.#database.bindings.assertAuthority(this.#authority);
-		this.#client.setIdleSlotReclaimer(() => this.#reclaimIdlePersistentWorker());
+		this.#client.setIdleSlotReclaimer(() => this.#reclaimIdleResident());
 		this.#recovery = this.#reconcileInterruptedOperations();
 	}
 
@@ -936,10 +919,6 @@ export class CliSessionPort implements SessionPort {
 		return `${this.#engine}_op:${sessionId}:${opRef}`;
 	}
 
-	#compactionSamplePendingKey(sessionId: string): string {
-		return `${this.#engine}_compaction_sample:${sessionId}`;
-	}
-
 	#operationMetaKeys(): string[] {
 		return this.#database.core.metaKeysInRange(`${this.#engine}_op:`, `${this.#engine}_op;`);
 	}
@@ -958,6 +937,11 @@ export class CliSessionPort implements SessionPort {
 			{ opRef: record.opRef, commandId: record.commandId, turnId: record.turnId },
 			this.#engine,
 		);
+	}
+
+	/** Per-turn engines queue follow-ups for the next turn. */
+	get supportsLiveSteer(): boolean {
+		return this.capabilities.steer;
 	}
 
 	async #awaitRecovery(): Promise<void> {
@@ -1089,7 +1073,14 @@ export class CliSessionPort implements SessionPort {
 		);
 	}
 
-	async runningJobs(_input: { sessionId: string; repo: string }): Promise<readonly RunningHostJob[]> {
+	/**
+	 * CLIs do not list their background jobs, so a process that is running a turn
+	 * or not confirmed gone cannot be answered for. A per-turn process is gone
+	 * between turns and its jobs with it; an idle resident one is assumed to have none.
+	 */
+	async runningJobs(input: { sessionId: string; repo: string }): Promise<readonly RunningHostJob[]> {
+		if (await this.turnRunning(input))
+			throw new Error(`${this.#engine} does not report the background jobs of a running process`);
 		return [];
 	}
 
@@ -1140,6 +1131,8 @@ export class CliSessionPort implements SessionPort {
 			if (observation !== undefined && this.#now() >= observation.deadlineAtMs) throw observation.timeout();
 		};
 		if (sendDeadlineExpired()) throw new PromptSubmissionDeadlineExpiredError(this.#engine);
+		if (input.holdAwaitedJobs === true)
+			this.#log?.(`session_hold_awaited_jobs_withheld session=${input.sessionId} reason=${this.#engine}_unsupported`);
 		const opKey = `${input.sessionId}:${input.opRef}`;
 
 		const existing = this.#operations.get(opKey);
@@ -1228,8 +1221,8 @@ export class CliSessionPort implements SessionPort {
 				// take. Retire the idle worker before the per-turn fallback: a resident
 				// worker holds its CLI pool slot for its whole lifetime, so leaving it
 				// resident would queue the fallback behind this session's own worker.
-				const worker = this.#persistentWorkers.get(input.sessionId);
-				const retired = await this.#closePersistentWorker(input.sessionId);
+				const worker = this.#residents.get(input.sessionId);
+				const retired = await this.#closeResident(input.sessionId);
 				if (!retired) {
 					if (staged.dir) await rm(staged.dir, { recursive: true, force: true }).catch(() => {});
 					const pid = worker?.child.pid;
@@ -1249,7 +1242,7 @@ export class CliSessionPort implements SessionPort {
 			let producerToken: string = randomUUID();
 			let producerPid: number | undefined;
 			if (transport === "persistent" && staged.dir === undefined) {
-				const worker = this.#persistentWorkers.get(input.sessionId);
+				const worker = this.#residents.get(input.sessionId);
 				if (worker && !worker.closed && worker.modelKey === `${model ?? ""}:${effort ?? ""}`) {
 					producerToken = worker.producerToken;
 					producerPid = worker.child.pid;
@@ -1261,6 +1254,7 @@ export class CliSessionPort implements SessionPort {
 			});
 			const record: CliOperationRecord = {
 				sessionId: input.sessionId,
+				priority: owned.originKey.startsWith("monitor/") ? "background" : "interactive",
 				repo,
 				opRef: input.opRef,
 				commandId,
@@ -1275,11 +1269,6 @@ export class CliSessionPort implements SessionPort {
 				completion,
 				resolveCompletion,
 			};
-			if (
-				this.#adapter.verifyCompactionEffect === true &&
-				this.#database.core.metaGet(this.#compactionSamplePendingKey(input.sessionId)) !== undefined
-			)
-				record.turnAddedBytes = createTurnAddedBytes(promptText);
 			let intentPersisted = false;
 			try {
 				// Recheck after asynchronous staging, immediately before the acceptance/write fence.
@@ -1320,32 +1309,16 @@ export class CliSessionPort implements SessionPort {
 			// Yield one microtask so callers finish recording `turnAccept` and `tail.correlate`
 			// before fast or cached streams emit `agent_start` / `agent_end`.
 			queueMicrotask(() => {
-				if (transport === "persistent" && staged.dir === undefined) {
-					void this.#runPersistentTurn(
-						record,
-						promptText,
-						repo,
-						cliConversationId,
-						model,
-						effort,
-						turnEnv,
-						input.relay,
-						launch,
-					);
-				} else {
-					void this.#runPerTurn(
-						record,
-						promptText,
-						repo,
-						cliConversationId,
-						model,
-						effort,
-						staged,
-						turnEnv,
-						input.relay,
-						launch,
-					);
-				}
+				void this.#runTurn(record, {
+					promptText,
+					conversationId: cliConversationId,
+					model,
+					effort,
+					staged,
+					env: turnEnv,
+					relay: input.relay,
+					launch,
+				});
 			});
 
 			return {
@@ -1374,21 +1347,11 @@ export class CliSessionPort implements SessionPort {
 		if (outcome === "uncertain") {
 			throw new Error(`${this.#engine} live steering outcome is uncertain for client reference ${input.clientRef}`);
 		}
-		const worker = this.#persistentWorkers.get(input.sessionId);
-		if (
-			worker &&
-			!worker.closed &&
-			worker.activeTurn !== undefined &&
-			worker.child.stdin &&
-			typeof worker.child.stdin !== "number"
-		) {
+		const worker = this.#residents.get(input.sessionId);
+		if (worker?.run && !worker.closed && worker.host.steer) {
 			input.beforeWrite?.();
-			const frame = this.#adapter.encodePrompt(input.text);
 			this.#steerOutcomes.set(outcomeKey, "uncertain");
-			worker.child.stdin.write(frame);
-			await worker.child.stdin.flush();
-			if (worker.activeTurn?.op.turnAddedBytes)
-				worker.activeTurn.op.turnAddedBytes.promptBytes += Buffer.byteLength(input.text, "utf8");
+			await worker.host.steer(input.text);
 			this.#steerOutcomes.set(outcomeKey, "accepted");
 			return;
 		}
@@ -1446,15 +1409,15 @@ export class CliSessionPort implements SessionPort {
 	 * failed switch cannot leave a rejected selection behind.
 	 */
 	async #applySessionModel(sessionId: string, selection: GjcModelSelection | undefined): Promise<void> {
-		const worker = this.#persistentWorkers.get(sessionId);
-		if (worker && !worker.closed && worker.activeTurn !== undefined) {
+		const worker = this.#residents.get(sessionId);
+		if (worker && !worker.closed && worker.run !== undefined) {
 			if (selection === undefined) this.#deleteSessionModel(sessionId);
 			else this.#setSessionModel(sessionId, selection);
 			const { model, effort } = this.#adapter.resolveModel(selection);
 			worker.recycleAfterTurn = worker.modelKey !== `${model ?? ""}:${effort ?? ""}`;
 			return;
 		}
-		const retired = await this.#closePersistentWorker(sessionId);
+		const retired = await this.#closeResident(sessionId);
 		if (!retired) {
 			const pid = worker?.child.pid;
 			throw new GjcCliError(
@@ -1635,40 +1598,71 @@ export class CliSessionPort implements SessionPort {
 	async runCompaction(input: SessionCompactionInput): Promise<SessionCompactionResult> {
 		this.#database.bindings.assertAuthority(this.#authority);
 		await this.#awaitRecovery();
-		if (!this.#adapter.compactArgs) return { status: "unavailable" };
+		const { compaction } = this.#adapter;
+		if (!compaction) return { status: "unavailable" };
 		const conversationId = this.#getCliConversationId(input.sessionId);
 		if (!conversationId) return { status: "skipped" };
+		// A resident process holds the conversation in memory and would not see the compacted one.
+		if (!(await this.#closeResident(input.sessionId))) return { status: "failed", code: "worker_retire_unconfirmed" };
+		const { model, effort } = this.#adapter.resolveModel(this.#getSessionModel(input.sessionId));
+		const producerToken = randomUUID();
+		let child: CliSpawnedProcess;
 		try {
-			const result = await this.#client.runCommand(this.#adapter.compactArgs(conversationId), {
-				timeoutMs: 120_000,
-				priority: "background",
+			child = await this.#client.spawnTurn(this.#buildArgs({ conversationId, model, effort }), {
+				cwd: resolve(input.repo || this.#workspace),
+				env: { [this.#producerTokenEnv]: producerToken },
+				queueTimeoutMs: COMPACTION_TIMEOUT_MS,
 			});
-			const detail =
-				this.#adapter.compactionFailureDetail === true
-					? sanitizeDiagnosticDetail(result.stderr || result.stdout, 200)
-					: "";
-			if (result.exitCode !== 0)
-				return {
-					status: "failed",
-					code: `exit_${result.exitCode}`,
-					...(detail ? { detail } : {}),
-					answered: true,
-				};
 		} catch (error) {
 			return {
 				status: "failed",
-				code: sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "compaction_error",
-				outcomeUnknown: true,
+				code: sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "compaction_spawn_failed",
 			};
 		}
-		this.#invalidateContextUsage(input.sessionId);
-		if (this.#adapter.verifyCompactionEffect === true) {
-			// The next context sample AGY reports will be taken after the following
-			// turn has run; mark it so that turn's estimated growth is attached.
-			this.#database.core.metaSet(this.#compactionSamplePendingKey(input.sessionId), "1");
-			return { status: "succeeded", answered: true, effectUnverified: true };
+		let compacted = false;
+		const { promise: ended, resolve: end } = Promise.withResolvers<RunEnd>();
+		const host = attachEngineHost(this.#adapter, child, false, (event) => {
+			if (event.type === "output" && compaction.isDone(event.event)) compacted = true;
+			else if (event.type === "run_ended") end(event.end);
+		});
+		const timeout = Promise.withResolvers<"timeout">();
+		const timer = setTimeout(() => timeout.resolve("timeout"), COMPACTION_TIMEOUT_MS);
+		let outcome: RunEnd | "timeout";
+		try {
+			await host.submit("compaction", compaction.prompt);
+			outcome = await Promise.race([ended, timeout.promise]);
+		} catch (error) {
+			outcome = { kind: "failed", error };
+		} finally {
+			clearTimeout(timer);
 		}
-		return { status: "succeeded", answered: true };
+		if (
+			!(outcome !== "timeout" && (outcome.kind === "no_result" || (outcome.kind === "result" && !outcome.processAlive)))
+		) {
+			if (!(await this.#terminateChild(child))) {
+				this.#armRuntimeChildFence(input.sessionId, child, producerToken);
+				return { status: "failed", code: "termination_unconfirmed", outcomeUnknown: true };
+			}
+		}
+		if (compacted) {
+			this.#invalidateContextUsage(input.sessionId);
+			return { status: "succeeded", answered: true };
+		}
+		if (outcome === "timeout") return { status: "failed", code: "timeout", answered: true };
+		if (outcome.kind === "result" && outcome.result.status === "SUCCESS") return { status: "skipped", answered: true };
+		const reported =
+			outcome.kind === "result"
+				? (outcome.result.error ?? "")
+				: outcome.kind === "no_result"
+					? outcome.reported
+					: String(outcome.error);
+		const detail = sanitizeDiagnosticDetail(reported, 200);
+		return {
+			status: "failed",
+			code: outcome.kind === "no_result" ? `exit_${outcome.exitCode}` : "compaction_error",
+			...(detail ? { detail } : {}),
+			answered: true,
+		};
 	}
 
 	checkStalls(now = this.#now()): void {
@@ -1814,7 +1808,7 @@ export class CliSessionPort implements SessionPort {
 		}
 		this.#pendingLaunches.get(input.sessionId)?.abort();
 		if (active) {
-			const confirmed = await this.#terminatePerTurnChild(active.child);
+			const confirmed = await this.#terminateChild(active.child);
 			if (!confirmed) {
 				throw new GjcCliError(
 					`${this.#engine} per-turn process ${active.child.pid} did not exit after termination`,
@@ -1827,8 +1821,8 @@ export class CliSessionPort implements SessionPort {
 				);
 			}
 		}
-		const worker = this.#persistentWorkers.get(input.sessionId);
-		const workerConfirmed = await this.#closePersistentWorker(input.sessionId);
+		const worker = this.#residents.get(input.sessionId);
+		const workerConfirmed = await this.#closeResident(input.sessionId);
 		if (!workerConfirmed) {
 			const pid = worker?.child.pid;
 			throw new GjcCliError(
@@ -1855,7 +1849,7 @@ export class CliSessionPort implements SessionPort {
 		}
 		await this.#awaitRecovery();
 		const active = this.#activeTurns.get(input.sessionId);
-		const worker = this.#persistentWorkers.get(input.sessionId);
+		const worker = this.#residents.get(input.sessionId);
 		const target = active?.child ?? worker?.child;
 		if (!target) {
 			// A queued launch has no child yet, but it must never submit its prompt after
@@ -1899,10 +1893,10 @@ export class CliSessionPort implements SessionPort {
 		if (killed) return { outcome: "terminated", pid };
 		if (worker && worker.child === target) {
 			worker.closed = true;
-			if (this.#persistentWorkers.get(worker.sessionId) === worker) {
-				this.#persistentWorkers.delete(worker.sessionId);
+			if (this.#residents.get(worker.sessionId) === worker) {
+				this.#residents.delete(worker.sessionId);
 			}
-			if (worker.activeTurn) this.#markUnconfirmedProducer(worker.activeTurn.op, worker.child);
+			if (worker.run) this.#markUnconfirmedProducer(worker.run.record, worker.child);
 			else this.#armRuntimeChildFence(worker.sessionId, worker.child, worker.producerToken);
 		}
 		return { outcome: "terminating", pid };
@@ -2730,176 +2724,204 @@ export class CliSessionPort implements SessionPort {
 		if (this.#pendingLaunches.get(sessionId) === launch) this.#pendingLaunches.delete(sessionId);
 	}
 
-	/** Finalizes a launch that ended before its prompt was submitted. */
-	#failPendingLaunch(
-		record: CliOperationRecord,
-		translator: CliTurnFrameTranslator,
-		conversationId: string | undefined,
-		relay: TailHandle | undefined,
-		code: string,
-		message: string,
-	): void {
+	/** Settles a run as failed and tells its observers. */
+	#settleFailure(run: ActiveRun, code: string, message: string): void {
+		const { record } = run;
 		record.status = "failed";
-		record.submitted = false;
 		record.terminalAt = this.#now();
 		record.errorCode = code;
 		record.errorMessage = message;
-		for (const frame of translator.push({
+		this.#emitRunFrames(run, {
 			event: "result",
-			conversationId: conversationId ?? "",
+			conversationId: "",
 			status: "ERROR",
 			response: "",
 			error: message,
 			finishedReason: code,
-		})) {
-			this.#emitToTails(record.sessionId, relay, frame);
+		});
+	}
+
+	#emitRunFrames(run: ActiveRun, event: CliStreamEvent): void {
+		for (const frame of run.translator.push(event)) {
+			if (frame.kind === "message_end" && frame.assistantText !== undefined) run.text = frame.assistantText;
+			this.#emitToTails(run.record.sessionId, run.relay, frame);
 		}
 	}
 
-	/**
-	 * Finalizes a pending launch cancelled by host termination or session close:
-	 * resolves the operation without ever writing the prompt, and removes any
-	 * staged image directory.
-	 */
-	async #finishCancelledLaunch(
-		record: CliOperationRecord,
-		translator: CliTurnFrameTranslator,
-		conversationId: string | undefined,
-		relay: TailHandle | undefined,
-		launch: AbortController,
-		stagedDir?: string,
-	): Promise<void> {
-		this.#clearPendingLaunch(record.sessionId, launch);
-		this.#pendingStarts.delete(record.sessionId);
-		this.#failPendingLaunch(
-			record,
-			translator,
-			conversationId,
-			relay,
-			this.#code("launch_cancelled"),
-			`${this.#engine} host termination cancelled the pending launch`,
-		);
-		this.#persistOp(record, { bestEffort: true });
-		if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
-		await this.#drainTails(record.sessionId, relay);
-		record.resolveCompletion();
+	async #settleResult(run: ActiveRun, result: CliResultEvent): Promise<void> {
+		const event = result.usage ? result : await this.#withContextUsage(run.record.sessionId, result);
+		this.#emitRunFrames(run, event);
+		this.#finalizeFromResult(run.record, event, run.text);
 	}
 
-	/** Fails a launch closed when its durable pre-submission metadata could not be persisted. */
-	async #failPreSubmissionPersist(
-		record: CliOperationRecord,
-		translator: CliTurnFrameTranslator,
-		conversationId: string | undefined,
-		relay: TailHandle | undefined,
-		launch: AbortController,
-		error: unknown,
-		stagedDir?: string,
-	): Promise<void> {
-		this.#clearPendingLaunch(record.sessionId, launch);
-		this.#pendingStarts.delete(record.sessionId);
-		record.status = "failed";
-		record.submitted = false;
-		record.terminalAt = this.#now();
-		record.errorCode = this.#code("persist_failed");
-		record.errorPhase = "submission";
-		record.errorMessage =
-			sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) ||
-			`${this.#engine} operation persistence failed`;
-		this.#persistOp(record, { bestEffort: true });
-		for (const frame of translator.push({
-			event: "result",
-			conversationId: conversationId ?? "",
-			status: "ERROR",
-			response: "",
-			error: record.errorMessage,
-			finishedReason: record.errorCode,
-		})) {
-			this.#emitToTails(record.sessionId, relay, frame);
+	/** Applies what a result says about the native conversation before anything settles on it. */
+	#acceptResult(run: ActiveRun, result: CliResultEvent): CliResultEvent {
+		if (result.status !== "SUCCESS" && result.error !== undefined) {
+			const code = this.#forgetMissingConversation(run.record, result.error);
+			if (code !== undefined) return { ...result, conversationId: "", finishedReason: code };
+			if (!run.worked && this.#adapter.isUnsubmitted?.(result.error)) {
+				run.record.submitted = false;
+				run.record.errorPhase = "submission";
+			}
 		}
-		if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
-		await this.#drainTails(record.sessionId, relay);
-		record.resolveCompletion();
+		if (result.conversationId) this.#setCliConversationId(run.record.sessionId, result.conversationId);
+		return result;
 	}
 
-	async #runPerTurn(
-		record: CliOperationRecord,
-		promptText: string,
-		repo: string,
-		conversationId: string | undefined,
-		model: string | undefined,
-		effort: string | undefined,
-		staged: StagedImages,
-		turnEnv: CliTurnEnvironment | undefined,
-		relay: TailHandle | undefined,
-		launch: AbortController,
-	): Promise<void> {
-		const args = this.#buildArgs({ conversationId, model, effort, staged });
-		const stagedDir = staged.dir;
-		const turnDecoder = this.#adapter.createDecoder();
-		const translator = this.#newTranslator(record);
-		if (launch.signal.aborted) {
-			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch, stagedDir);
+	#onHostEvent(hosted: HostedProcess, event: HostEvent): void {
+		const { run, sessionId } = hosted;
+		if (event.type === "closed") {
+			void this.#onResidentClosed(hosted);
 			return;
 		}
-		let child: CliSpawnedProcess;
-		try {
+		if (event.type === "unattributed") {
+			if (event.event.conversationId) this.#setCliConversationId(sessionId, event.event.conversationId);
+			if (event.event.event === "result")
+				this.#log?.(`${this.#engine}_output_unattributed session=${sessionId} event=result`);
+			return;
+		}
+		if (run?.record.turnId !== event.runId) return;
+		const now = this.#now();
+		const active = this.#activeTurns.get(sessionId);
+		if (active) active.lastActivityAt = now;
+		run.record.lastActivityAt = now;
+		switch (event.type) {
+			case "output":
+				if (
+					event.event.event === "step_update" &&
+					(event.event.stepType === "agent_response" || event.event.stepType === "tool")
+				)
+					run.worked = true;
+				if (event.event.conversationId) this.#setCliConversationId(sessionId, event.event.conversationId);
+				this.#emitRunFrames(run, event.event);
+				return;
+			case "run_reported":
+				run.result = this.#acceptResult(run, event.result);
+				this.#persistHeldResult(run.record, run.result, run.text);
+				return;
+			case "run_ended":
+				hosted.run = undefined;
+				run.end(event.end);
+				return;
+		}
+	}
+
+	/** Output closing does not prove a resident process exited: retire it, then fail the run it left open. */
+	async #onResidentClosed(hosted: HostedProcess): Promise<void> {
+		await this.#terminateResident(hosted, hosted.run?.record);
+		const run = hosted.run;
+		hosted.run = undefined;
+		run?.end({ kind: "failed", error: undefined });
+	}
+
+	/** Ends a launch that never reached the model. */
+	async #failLaunch(
+		run: ActiveRun,
+		launch: AbortController,
+		stagedDir: string | undefined,
+		failure: { readonly code: string; readonly message: string; readonly phase?: string },
+	): Promise<void> {
+		const { record } = run;
+		this.#clearPendingLaunch(record.sessionId, launch);
+		this.#pendingStarts.delete(record.sessionId);
+		record.submitted = false;
+		if (failure.phase !== undefined) record.errorPhase = failure.phase;
+		this.#settleFailure(run, this.#code(failure.code), failure.message);
+		this.#persistOp(record, { bestEffort: true });
+		if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
+		await this.#drainTails(record.sessionId, run.relay);
+		record.resolveCompletion();
+	}
+
+	/** Ends a launch cancelled by host termination or session close, without ever writing its prompt. */
+	async #cancelLaunch(run: ActiveRun, launch: AbortController, stagedDir: string | undefined): Promise<void> {
+		await this.#failLaunch(run, launch, stagedDir, {
+			code: "launch_cancelled",
+			message: `${this.#engine} host termination cancelled the pending launch`,
+		});
+	}
+
+	async #endProcess(record: CliOperationRecord, child: CliSpawnedProcess): Promise<void> {
+		// Keep the session fenced until the child's exit is confirmed.
+		if (!(await this.#terminateChild(child))) this.#markUnconfirmedProducer(record, child);
+	}
+
+	/** Runs one accepted turn on a fresh per-turn process or the session's resident one. */
+	async #runTurn(record: CliOperationRecord, turn: TurnLaunch): Promise<void> {
+		const { relay, launch, model, effort, conversationId } = turn;
+		const { sessionId } = record;
+		const stagedDir = turn.staged.dir;
+		const resident = this.#adapter.transport === "persistent" && stagedDir === undefined;
+		const modelKey = `${model ?? ""}:${effort ?? ""}`;
+		const { promise: ended, resolve: end } = Promise.withResolvers<RunEnd>();
+		const run: ActiveRun = { record, translator: this.#newTranslator(record), relay, text: "", worked: false, end };
+		if (launch.signal.aborted) return await this.#cancelLaunch(run, launch, stagedDir);
+
+		let hosted = resident ? this.#residents.get(sessionId) : undefined;
+		if (hosted && (hosted.closed || hosted.modelKey !== modelKey)) {
+			if (!(await this.#closeResident(sessionId)))
+				return await this.#failLaunch(run, launch, stagedDir, {
+					code: "worker_retire_unconfirmed",
+					message: `previous ${this.#engine} persistent worker did not exit after termination`,
+				});
+			hosted = undefined;
+			if (launch.signal.aborted) return await this.#cancelLaunch(run, launch, stagedDir);
+		}
+
+		let child = hosted?.child;
+		if (!child) {
 			const producerToken = record.producerToken ?? randomUUID();
 			record.producerToken = producerToken;
-			child = await this.#client.spawnTurn(args, {
-				cwd: repo,
-				env: { ...(turnEnv?.env ?? {}), [this.#producerTokenEnv]: producerToken },
-				unsetEnv: turnEnv?.unsetEnv,
-				signal: launch.signal,
-			});
-		} catch (error) {
+			try {
+				child = await this.#client.spawnTurn(this.#buildArgs({ conversationId, model, effort, staged: turn.staged }), {
+					cwd: record.repo,
+					env: { ...(turn.env?.env ?? {}), [this.#producerTokenEnv]: producerToken },
+					unsetEnv: turn.env?.unsetEnv,
+					priority: record.priority,
+					signal: launch.signal,
+				});
+			} catch (error) {
+				if (launch.signal.aborted) return await this.#cancelLaunch(run, launch, stagedDir);
+				return await this.#failLaunch(run, launch, stagedDir, {
+					code: "spawn_failed",
+					phase: "submission",
+					message: sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "spawn failed",
+				});
+			}
 			if (launch.signal.aborted) {
-				await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch, stagedDir);
-				return;
+				await this.#endProcess(record, child);
+				return await this.#cancelLaunch(run, launch, stagedDir);
 			}
-			this.#clearPendingLaunch(record.sessionId, launch);
-			this.#pendingStarts.delete(record.sessionId);
-			record.status = "failed";
-			record.submitted = false;
-			record.terminalAt = this.#now();
-			record.errorCode = this.#code("spawn_failed");
-			record.errorPhase = "submission";
-			record.errorMessage =
-				sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "spawn failed";
-			this.#persistOp(record, { bestEffort: true });
-			for (const frame of translator.push({
-				event: "result",
-				conversationId: conversationId ?? "",
-				status: "ERROR",
-				response: "",
-				error: record.errorMessage,
-				finishedReason: record.errorCode,
-			})) {
-				this.#emitToTails(record.sessionId, relay, frame);
-			}
-			record.resolveCompletion();
-			if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
-			return;
-		}
+		} else if (hosted) record.producerToken = hosted.producerToken;
 
-		if (launch.signal.aborted) {
-			const confirmed = await this.#terminatePerTurnChild(child);
-			if (!confirmed) this.#markUnconfirmedProducer(record, child);
-			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch, stagedDir);
-			return;
-		}
-
-		this.#pendingStarts.delete(record.sessionId);
-		this.#clearPendingLaunch(record.sessionId, launch);
 		record.pid = child.pid;
 		record.status = "in_flight";
 		record.submitted = true;
 		try {
 			this.#persistOp(record);
 		} catch (error) {
-			const confirmed = await this.#terminatePerTurnChild(child);
-			if (!confirmed) this.#markUnconfirmedProducer(record, child);
-			await this.#failPreSubmissionPersist(record, translator, conversationId, relay, launch, error, stagedDir);
-			return;
+			if (!hosted) await this.#endProcess(record, child);
+			return await this.#failLaunch(run, launch, stagedDir, {
+				code: "persist_failed",
+				phase: "submission",
+				message:
+					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) ||
+					`${this.#engine} operation persistence failed`,
+			});
+		}
+		if (!hosted) {
+			const created: HostedProcess = {
+				sessionId,
+				child,
+				host: attachEngineHost(this.#adapter, child, resident, (event) => this.#onHostEvent(created, event)),
+				modelKey,
+				producerToken: record.producerToken ?? "",
+				closed: false,
+				recycleAfterTurn: false,
+				lastUsedAt: this.#now(),
+			};
+			hosted = created;
+			if (resident) this.#residents.set(sessionId, hosted);
 		}
 		const active: ActiveTurnState = {
 			opRef: record.opRef,
@@ -2907,148 +2929,143 @@ export class CliSessionPort implements SessionPort {
 			startedAt: record.startedAt,
 			lastActivityAt: this.#now(),
 		};
+		hosted.lastUsedAt = active.lastActivityAt;
 		record.lastActivityAt = active.lastActivityAt;
-		this.#activeTurns.set(record.sessionId, active);
-		this.#touchActivity(record.sessionId, "running");
-
-		let sawResult = false;
-		let accumulatedResponse = "";
-		let stderrText = "";
+		this.#pendingStarts.delete(sessionId);
+		this.#clearPendingLaunch(sessionId, launch);
+		this.#activeTurns.set(sessionId, active);
+		this.#touchActivity(sessionId, "running");
+		hosted.run = run;
 
 		try {
-			if (child.stdin && typeof child.stdin !== "number") {
-				child.stdin.write(this.#adapter.encodePrompt(promptText));
-				await child.stdin.flush();
-				await child.stdin.end();
+			try {
+				await hosted.host.submit(record.turnId, turn.promptText);
+			} catch (error) {
+				// The prompt may have been partly delivered to a live process: detach the
+				// run so late output cannot be attributed to it, then end the process.
+				hosted.run = undefined;
+				this.#settleFailure(
+					run,
+					this.#code(resident ? "persistent_write_failed" : "stream_error"),
+					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || `${this.#engine} write failed`,
+				);
+				if (resident) await this.#terminateResident(hosted, record);
+				else await this.#endProcess(record, child);
+				return;
 			}
-
-			const stderrPromise =
-				child.stderr instanceof ReadableStream ? new Response(child.stderr).text() : Promise.resolve("");
-
-			if (child.stdout instanceof ReadableStream) {
-				const reader = child.stdout.getReader();
-				const decoder = new TextDecoder();
-				let buffer = "";
-				while (true) {
-					const { done, value } = await reader.read();
-					if (done) break;
-					buffer += decoder.decode(value, { stream: true });
-					let nl = buffer.indexOf("\n");
-					while (nl >= 0) {
-						const line = buffer.slice(0, nl);
-						buffer = buffer.slice(nl + 1);
-						this.#handleStreamLine(
-							turnDecoder,
-							line,
-							record,
-							active,
-							translator,
-							relay,
-							() => accumulatedResponse,
-							(text) => {
-								accumulatedResponse = text;
-							},
-							() => {
-								sawResult = true;
-							},
-						);
-						nl = buffer.indexOf("\n");
-					}
-				}
-				buffer += decoder.decode();
-				if (buffer.trim().length > 0) {
-					this.#handleStreamLine(
-						turnDecoder,
-						buffer,
-						record,
-						active,
-						translator,
-						relay,
-						() => accumulatedResponse,
-						(text) => {
-							accumulatedResponse = text;
-						},
-						() => {
-							sawResult = true;
-						},
-					);
-				}
-			}
-
-			const [exitCode, stderr] = await Promise.all([child.exited, stderrPromise]);
-			stderrText = stderr.trim();
-
-			if (!sawResult) {
-				if (!this.#adapter.alwaysReportsResult && exitCode === 0 && accumulatedResponse.length > 0) {
-					record.status = "terminal_ok";
-					record.replyText = accumulatedResponse;
-					record.stopReason = "end_turn";
-					record.terminalAt = this.#now();
-					for (const frame of translator.push({
-						event: "result",
-						conversationId: this.#getCliConversationId(record.sessionId) ?? "",
-						status: "SUCCESS",
-						response: accumulatedResponse,
-					})) {
-						this.#emitToTails(record.sessionId, relay, frame);
-					}
-				} else {
-					// A trailing stdout error event can be a non-fatal reconnect warning; the
-					// process-level stderr reason explains a no-result exit and must win.
-					const reported = stderrText || turnDecoder.lastError || "";
-					const missingCode = this.#forgetMissingConversation(record, reported);
-					record.status = "failed";
-					record.terminalAt = this.#now();
-					record.errorCode = missingCode ?? this.#code(`exit_${exitCode}`);
-					record.errorMessage = sanitizeDiagnostic(reported) || `${this.#engine} exited with code ${exitCode}`;
-					for (const frame of translator.push({
-						event: "result",
-						conversationId: this.#getCliConversationId(record.sessionId) ?? "",
-						status: "ERROR",
-						response: "",
-						error: record.errorMessage,
-						finishedReason: record.errorCode,
-					})) {
-						this.#emitToTails(record.sessionId, relay, frame);
-					}
-				}
-			}
+			await this.#settleRun(run, await ended, child, resident);
 		} catch (error) {
-			if (!sawResult) {
-				record.status = "failed";
-				record.terminalAt = this.#now();
-				record.errorCode = this.#code("stream_error");
-				record.errorMessage =
-					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || `${this.#engine} stream error`;
-				for (const frame of translator.push({
-					event: "result",
-					conversationId: this.#getCliConversationId(record.sessionId) ?? "",
-					status: "ERROR",
-					response: "",
-					error: record.errorMessage,
-					finishedReason: record.errorCode,
-				})) {
-					this.#emitToTails(record.sessionId, relay, frame);
-				}
-			}
-			// Keep the session fenced until the child's exit is confirmed.
-			const confirmed = await this.#terminatePerTurnChild(child);
-			if (!confirmed) this.#markUnconfirmedProducer(record, child);
+			// A reported result is already stored; a store closed by shutdown must not reject here.
+			this.#log?.(
+				`${this.#engine}_turn_settle_failed session=${sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+			);
 		} finally {
-			this.#pendingStarts.delete(record.sessionId);
-			this.#clearPendingLaunch(record.sessionId, launch);
-			if (this.#activeTurns.get(record.sessionId) === active) {
-				this.#activeTurns.delete(record.sessionId);
-			}
-			this.#touchActivity(record.sessionId, "idle");
+			hosted.lastUsedAt = this.#now();
+			// A queued turn needs a slot: retire this now-idle process so its resident slot releases.
+			if (resident && !hosted.closed && (hosted.recycleAfterTurn || this.#client.hasQueuedWaiters))
+				await this.#closeResident(sessionId, record);
+			if (this.#activeTurns.get(sessionId) === active) this.#activeTurns.delete(sessionId);
+			this.#touchActivity(sessionId, "idle");
 			this.#persistOp(record, { bestEffort: true });
-			await this.#drainTails(record.sessionId, relay);
+			await this.#drainTails(sessionId, relay);
 			if (stagedDir) await rm(stagedDir, { recursive: true, force: true }).catch(() => {});
 			record.resolveCompletion();
 		}
 	}
 
-	async #terminatePerTurnChild(child: CliSpawnedProcess): Promise<boolean> {
+	async #settleRun(run: ActiveRun, end: RunEnd, child: CliSpawnedProcess, resident: boolean): Promise<void> {
+		const { record } = run;
+		switch (end.kind) {
+			case "result":
+				if (!resident && end.processAlive) await this.#endProcess(record, child);
+				await this.#settleResult(run, run.result ?? this.#acceptResult(run, end.result));
+				return;
+			case "no_result": {
+				if (!this.#adapter.alwaysReportsResult && end.exitCode === 0 && run.text.length > 0) {
+					await this.#settleResult(run, {
+						event: "result",
+						conversationId: "",
+						status: "SUCCESS",
+						response: run.text,
+					});
+					return;
+				}
+				const missingCode = this.#forgetMissingConversation(record, end.reported);
+				this.#settleFailure(
+					run,
+					missingCode ?? this.#code(`exit_${end.exitCode}`),
+					sanitizeDiagnostic(end.reported) || `${this.#engine} exited with code ${end.exitCode}`,
+				);
+				return;
+			}
+			case "failed":
+				if (resident) {
+					this.#settleFailure(
+						run,
+						this.#code("worker_exited"),
+						`persistent ${this.#engine} worker exited before turn result`,
+					);
+					return;
+				}
+				if (run.result) await this.#settleResult(run, run.result);
+				else
+					this.#settleFailure(
+						run,
+						this.#code("stream_error"),
+						sanitizeDiagnostic(end.error instanceof Error ? end.error.message : String(end.error)) ||
+							`${this.#engine} stream error`,
+					);
+				await this.#endProcess(record, child);
+				return;
+		}
+	}
+
+	/**
+	 * Stores a result while its process may still be running, so a gateway that
+	 * stops now keeps the reply. The unconfirmed mark has recovery fence the
+	 * process before the session runs again.
+	 */
+	#persistHeldResult(record: CliOperationRecord, event: CliResultEvent, fallbackText: string): void {
+		const payload: PersistedCliOperation = {
+			...this.#operationPayload(record),
+			terminalAt: this.#now(),
+			terminationUnconfirmed: true,
+			...(event.status === "SUCCESS"
+				? {
+						status: "terminal_ok",
+						replyText: event.response.trim() || fallbackText,
+						stopReason: event.finishedReason ?? "end_turn",
+					}
+				: {
+						status: "failed",
+						errorCode: event.finishedReason ?? this.#code("turn_failed"),
+						errorMessage: event.error ?? `${this.#engine} turn ended with status ${event.status}`,
+					}),
+		};
+		try {
+			this.#database.core.metaSet(this.#operationMetaKey(record.sessionId, record.opRef), JSON.stringify(payload));
+		} catch {
+			/* store may already be closed during shutdown */
+		}
+	}
+
+	/** Adds the context size a CLI keeps outside its stream; a failed read leaves it unknown. */
+	async #withContextUsage(sessionId: string, event: CliResultEvent): Promise<CliResultEvent> {
+		if (!this.#adapter.readContextUsage) return event;
+		try {
+			const conversationId = this.#getCliConversationId(sessionId);
+			if (!conversationId) return event;
+			const usage = await this.#adapter.readContextUsage(conversationId);
+			return usage ? { ...event, usage } : event;
+		} catch (error) {
+			this.#log?.(
+				`${this.#engine}_context_usage_unreadable session=${sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+			);
+			return event;
+		}
+	}
+
+	async #terminateChild(child: CliSpawnedProcess): Promise<boolean> {
 		const TIMED_OUT = Symbol("timed-out");
 		const waitForExit = async (timeoutMs: number): Promise<boolean> => {
 			let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3081,327 +3098,25 @@ export class CliSessionPort implements SessionPort {
 		return await waitForExit(PRODUCER_KILL_GRACE_MS);
 	}
 
-	async #runPersistentTurn(
-		record: CliOperationRecord,
-		promptText: string,
-		repo: string,
-		conversationId: string | undefined,
-		model: string | undefined,
-		effort: string | undefined,
-		turnEnv: CliTurnEnvironment | undefined,
-		relay: TailHandle | undefined,
-		launch: AbortController,
-	): Promise<void> {
-		const modelKey = `${model ?? ""}:${effort ?? ""}`;
-		const translator = this.#newTranslator(record);
-		if (launch.signal.aborted) {
-			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
-			return;
-		}
-		let worker = this.#persistentWorkers.get(record.sessionId);
-		if (worker && (worker.closed || worker.modelKey !== modelKey)) {
-			const retired = await this.#closePersistentWorker(record.sessionId);
-			if (!retired) {
-				this.#clearPendingLaunch(record.sessionId, launch);
-				this.#pendingStarts.delete(record.sessionId);
-				record.status = "failed";
-				record.submitted = false;
-				record.terminalAt = this.#now();
-				record.errorCode = this.#code("worker_retire_unconfirmed");
-				record.errorMessage = `previous ${this.#engine} persistent worker did not exit after termination`;
-				for (const frame of translator.push({
-					event: "result",
-					conversationId: conversationId ?? "",
-					status: "ERROR",
-					response: "",
-					error: record.errorMessage,
-					finishedReason: record.errorCode,
-				})) {
-					this.#emitToTails(record.sessionId, relay, frame);
-				}
-				this.#persistOp(record, { bestEffort: true });
-				await this.#drainTails(record.sessionId, relay);
-				record.resolveCompletion();
-				return;
-			}
-			worker = undefined;
-		}
-		if (!worker && launch.signal.aborted) {
-			await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
-			return;
-		}
-		let spawnedWorker = false;
-		if (!worker) {
-			const args = this.#buildArgs({ conversationId, model, effort });
-			let child: CliSpawnedProcess;
-			const producerToken = record.producerToken ?? randomUUID();
-			record.producerToken = producerToken;
-			try {
-				child = await this.#client.spawnTurn(args, {
-					cwd: repo,
-					env: { ...(turnEnv?.env ?? {}), [this.#producerTokenEnv]: producerToken },
-					unsetEnv: turnEnv?.unsetEnv,
-					signal: launch.signal,
-				});
-			} catch (error) {
-				if (launch.signal.aborted) {
-					await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
-					return;
-				}
-				this.#clearPendingLaunch(record.sessionId, launch);
-				this.#pendingStarts.delete(record.sessionId);
-				record.status = "failed";
-				record.submitted = false;
-				record.terminalAt = this.#now();
-				record.errorCode = this.#code("spawn_failed");
-				record.errorPhase = "submission";
-				record.errorMessage =
-					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "spawn failed";
-				for (const frame of translator.push({
-					event: "result",
-					conversationId: conversationId ?? "",
-					status: "ERROR",
-					response: "",
-					error: record.errorMessage,
-					finishedReason: record.errorCode,
-				})) {
-					this.#emitToTails(record.sessionId, relay, frame);
-				}
-				this.#persistOp(record, { bestEffort: true });
-				await this.#drainTails(record.sessionId, relay);
-				record.resolveCompletion();
-				return;
-			}
-			if (launch.signal.aborted) {
-				const confirmed = await this.#terminatePerTurnChild(child);
-				if (!confirmed) this.#markUnconfirmedProducer(record, child);
-				await this.#finishCancelledLaunch(record, translator, conversationId, relay, launch);
-				return;
-			}
-			worker = {
-				sessionId: record.sessionId,
-				repo,
-				child,
-				decoder: this.#adapter.createDecoder(),
-				modelKey,
-				producerToken,
-				closed: false,
-				recycleAfterTurn: false,
-				lastUsedAt: this.#now(),
-			};
-			spawnedWorker = true;
-		}
-
-		record.pid = worker.child.pid;
-		record.producerToken = worker.producerToken;
-		record.status = "in_flight";
-		record.submitted = true;
-		try {
-			this.#persistOp(record);
-		} catch (error) {
-			if (spawnedWorker) await this.#terminatePersistentWorker(worker, record);
-			await this.#failPreSubmissionPersist(record, translator, conversationId, relay, launch, error);
-			return;
-		}
-		if (spawnedWorker) {
-			this.#persistentWorkers.set(record.sessionId, worker);
-			this.#pumpPersistentWorker(worker);
-		}
-		worker.lastUsedAt = this.#now();
-		const active: ActiveTurnState = {
-			opRef: record.opRef,
-			child: worker.child,
-			startedAt: record.startedAt,
-			lastActivityAt: this.#now(),
-		};
-		record.lastActivityAt = active.lastActivityAt;
-		this.#pendingStarts.delete(record.sessionId);
-		this.#clearPendingLaunch(record.sessionId, launch);
-		this.#activeTurns.set(record.sessionId, active);
-		this.#touchActivity(record.sessionId, "running");
-
-		let resolveTurn!: () => void;
-		const turnDone = new Promise<void>((res) => {
-			resolveTurn = res;
-		});
-		worker.activeTurn = {
-			op: record,
-			translator,
-			relay,
-			resolveTurn,
-			lastActivityAt: this.#now(),
-			sawResult: false,
-			lastText: "",
-		};
-
-		try {
-			if (worker.child.stdin && typeof worker.child.stdin !== "number") {
-				worker.child.stdin.write(this.#adapter.encodePrompt(promptText));
-				await worker.child.stdin.flush();
-			} else {
-				throw new Error(`persistent ${this.#engine} worker stdin is unavailable`);
-			}
-			await turnDone;
-		} catch (error) {
-			if (record.status === "in_flight") {
-				record.status = "failed";
-				record.terminalAt = this.#now();
-				record.errorCode = this.#code("persistent_write_failed");
-				record.errorMessage =
-					sanitizeDiagnostic(error instanceof Error ? error.message : String(error)) || "persistent worker failed";
-				for (const frame of translator.push({
-					event: "result",
-					conversationId: conversationId ?? "",
-					status: "ERROR",
-					response: "",
-					error: record.errorMessage,
-					finishedReason: record.errorCode,
-				})) {
-					this.#emitToTails(record.sessionId, relay, frame);
-				}
-			}
-			// A failed write/flush may have partially delivered the prompt while the
-			// worker is still alive. Detach the turn so late output cannot be
-			// attributed to it, then retire the worker and retain a session fence
-			// until its exit is confirmed.
-			if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
-			await this.#terminatePersistentWorker(worker, record);
-		} finally {
-			this.#pendingStarts.delete(record.sessionId);
-			this.#clearPendingLaunch(record.sessionId, launch);
-			worker.lastUsedAt = this.#now();
-			if (worker.recycleAfterTurn && !worker.closed) {
-				if (worker.activeTurn?.op === record) worker.activeTurn = undefined;
-				await this.#closePersistentWorker(record.sessionId, record);
-			} else if (!worker.closed && worker.activeTurn === undefined && this.#client.hasQueuedWaiters) {
-				// A turn is already queued for a pool slot. Retire this now-idle
-				// worker so its resident slot releases and the waiter can start.
-				await this.#closePersistentWorker(record.sessionId, record);
-			}
-			if (this.#activeTurns.get(record.sessionId) === active) {
-				this.#activeTurns.delete(record.sessionId);
-			}
-			this.#touchActivity(record.sessionId, "idle");
-			this.#persistOp(record, { bestEffort: true });
-			await this.#drainTails(record.sessionId, relay);
-			record.resolveCompletion();
-		}
-	}
-
-	#pumpPersistentWorker(worker: PersistentWorker): void {
-		void this.#drainPersistentStderr(worker);
-		void (async () => {
-			try {
-				if (worker.child.stdout instanceof ReadableStream) {
-					const reader = worker.child.stdout.getReader();
-					const decoder = new TextDecoder();
-					let buffer = "";
-					while (true) {
-						const { done, value } = await reader.read();
-						if (done) break;
-						buffer += decoder.decode(value, { stream: true });
-						let nl = buffer.indexOf("\n");
-						while (nl >= 0) {
-							const line = buffer.slice(0, nl);
-							buffer = buffer.slice(nl + 1);
-							this.#handlePersistentLine(worker, line);
-							nl = buffer.indexOf("\n");
-						}
-					}
-				}
-			} catch {
-				/* stream errors fall through to worker cleanup */
-			} finally {
-				// stdout EOF/error does not guarantee the subprocess exited; retire the worker
-				// and retain the session fence until its exit is confirmed.
-				const conversationId = this.#getCliConversationId(worker.sessionId) ?? "";
-				await this.#terminatePersistentWorker(worker, worker.activeTurn?.op);
-				const turn = worker.activeTurn;
-				if (turn && !turn.sawResult) {
-					turn.op.status = "failed";
-					turn.op.terminalAt = this.#now();
-					turn.op.errorCode = this.#code("worker_exited");
-					turn.op.errorMessage = `persistent ${this.#engine} worker exited before turn result`;
-					for (const frame of turn.translator.push({
-						event: "result",
-						conversationId,
-						status: "ERROR",
-						response: "",
-						error: turn.op.errorMessage,
-						finishedReason: turn.op.errorCode,
-					})) {
-						this.#emitToTails(worker.sessionId, turn.relay, frame);
-					}
-					worker.activeTurn = undefined;
-					turn.resolveTurn();
-				}
-			}
-		})();
-	}
-
-	async #drainPersistentStderr(worker: PersistentWorker): Promise<void> {
-		if (!(worker.child.stderr instanceof ReadableStream)) return;
-		const stream = worker.child.stderr;
-		try {
-			const reader = stream.getReader();
-			try {
-				while (true) {
-					const { done } = await reader.read();
-					if (done) break;
-				}
-			} finally {
-				reader.releaseLock();
-			}
-		} catch {
-			/* worker stderr closed or errored */
-		}
-	}
-
-	#handlePersistentLine(worker: PersistentWorker, line: string): void {
-		for (const event of worker.decoder.push(line)) {
-			if (event.conversationId) this.#setCliConversationId(worker.sessionId, event.conversationId);
-			const turn = worker.activeTurn;
-			if (!turn) continue;
-			this.#trackTurnAddedBytes(turn.op, event);
-			const active = this.#activeTurns.get(worker.sessionId);
-			if (active) active.lastActivityAt = this.#now();
-			turn.lastActivityAt = this.#now();
-			turn.op.lastActivityAt = turn.lastActivityAt;
-
-			for (const frame of turn.translator.push(event)) {
-				if (frame.kind === "message_end" && frame.assistantText !== undefined) {
-					turn.lastText = frame.assistantText;
-				}
-				this.#emitToTails(worker.sessionId, turn.relay, frame);
-			}
-			if (event.event === "result") {
-				turn.sawResult = true;
-				this.#finalizeFromResult(turn.op, event, turn.lastText);
-				worker.activeTurn = undefined;
-				turn.resolveTurn();
-			}
-		}
-	}
-
 	/** Retires the least-recently-used idle resident worker or reports none available. */
-	async #reclaimIdlePersistentWorker(): Promise<boolean> {
-		let candidate: PersistentWorker | undefined;
-		for (const worker of this.#persistentWorkers.values()) {
-			if (worker.closed || worker.activeTurn !== undefined) continue;
+	async #reclaimIdleResident(): Promise<boolean> {
+		let candidate: HostedProcess | undefined;
+		for (const worker of this.#residents.values()) {
+			if (worker.closed || worker.run !== undefined) continue;
 			if (this.#activeTurns.has(worker.sessionId) || this.#pendingStarts.has(worker.sessionId)) continue;
 			if (candidate === undefined || worker.lastUsedAt < candidate.lastUsedAt) candidate = worker;
 		}
 		if (candidate === undefined) return false;
-		return await this.#closePersistentWorker(candidate.sessionId);
+		return await this.#closeResident(candidate.sessionId);
 	}
 
-	async #closePersistentWorker(sessionId: string, ownerOp?: CliOperationRecord): Promise<boolean> {
-		const worker = this.#persistentWorkers.get(sessionId);
+	async #closeResident(sessionId: string, ownerOp?: CliOperationRecord): Promise<boolean> {
+		const worker = this.#residents.get(sessionId);
 		if (!worker) return true;
-		return await this.#terminatePersistentWorker(worker, ownerOp);
+		return await this.#terminateResident(worker, ownerOp);
 	}
 
-	#matchingWorkerOperation(worker: PersistentWorker): CliOperationRecord | undefined {
+	#matchingWorkerOperation(worker: HostedProcess): CliOperationRecord | undefined {
 		const history = this.#sessionOperations.get(worker.sessionId);
 		if (!history) return undefined;
 		for (let i = history.length - 1; i >= 0; i--) {
@@ -3412,60 +3127,23 @@ export class CliSessionPort implements SessionPort {
 		return undefined;
 	}
 
-	async #terminatePersistentWorker(worker: PersistentWorker, ownerOp?: CliOperationRecord): Promise<boolean> {
+	async #terminateResident(worker: HostedProcess, ownerOp?: CliOperationRecord): Promise<boolean> {
 		worker.closed = true;
 		try {
-			if (worker.child.stdin && typeof worker.child.stdin !== "number") {
-				await worker.child.stdin.end();
-			}
+			await worker.host.closeInput();
 		} catch {
 			/* ignore */
 		}
-		const confirmed = await this.#terminatePerTurnChild(worker.child);
-		if (this.#persistentWorkers.get(worker.sessionId) === worker) {
-			this.#persistentWorkers.delete(worker.sessionId);
+		const confirmed = await this.#terminateChild(worker.child);
+		if (this.#residents.get(worker.sessionId) === worker) {
+			this.#residents.delete(worker.sessionId);
 		}
 		if (!confirmed) {
-			const op = ownerOp ?? worker.activeTurn?.op ?? this.#matchingWorkerOperation(worker);
+			const op = ownerOp ?? worker.run?.record ?? this.#matchingWorkerOperation(worker);
 			if (op) this.#markUnconfirmedProducer(op, worker.child);
 			else this.#armRuntimeChildFence(worker.sessionId, worker.child, worker.producerToken);
 		}
 		return confirmed;
-	}
-
-	#handleStreamLine(
-		decoder: CliTurnDecoder,
-		line: string,
-		record: CliOperationRecord,
-		active: ActiveTurnState,
-		translator: CliTurnFrameTranslator,
-		relay: TailHandle | undefined,
-		getAssistantText: () => string,
-		onAssistantText: (text: string) => void,
-		onResult: () => void,
-	): void {
-		for (const decoded of decoder.push(line)) {
-			let event = decoded;
-			this.#trackTurnAddedBytes(record, event);
-			active.lastActivityAt = this.#now();
-			record.lastActivityAt = active.lastActivityAt;
-			this.#touchActivity(record.sessionId, "running");
-			if (event.event === "result" && event.status !== "SUCCESS" && event.error !== undefined) {
-				const code = this.#forgetMissingConversation(record, event.error);
-				if (code !== undefined) event = { ...event, conversationId: "", finishedReason: code };
-			}
-			if (event.conversationId) this.#setCliConversationId(record.sessionId, event.conversationId);
-			for (const frame of translator.push(event)) {
-				if (frame.kind === "message_end" && frame.assistantText !== undefined) {
-					onAssistantText(frame.assistantText);
-				}
-				this.#emitToTails(record.sessionId, relay, frame);
-			}
-			if (event.event === "result") {
-				onResult();
-				this.#finalizeFromResult(record, event, getAssistantText());
-			}
-		}
 	}
 
 	/**
@@ -3493,52 +3171,12 @@ export class CliSessionPort implements SessionPort {
 		return this.#code("conversation_missing");
 	}
 
-	#trackTurnAddedBytes(record: CliOperationRecord, event: CliStreamEvent): void {
-		const tracker = record.turnAddedBytes;
-		if (!tracker || event.event !== "step_update") return;
-		if (event.stepType === "agent_response") {
-			if (event.textDelta !== undefined) tracker.assistantTextBytes += Buffer.byteLength(event.textDelta, "utf8");
-			return;
-		}
-		if (event.stepType !== "tool" || event.toolInfo === undefined) return;
-		const parametersBytes = contentBytes(event.toolInfo.parameters);
-		const outputBytes = contentBytes(event.toolInfo.output);
-		if (parametersBytes > 0)
-			tracker.toolParameterBytes.set(
-				event.stepIndex,
-				Math.max(tracker.toolParameterBytes.get(event.stepIndex) ?? 0, parametersBytes),
-			);
-		if (outputBytes > 0)
-			tracker.toolOutputBytes.set(
-				event.stepIndex,
-				Math.max(tracker.toolOutputBytes.get(event.stepIndex) ?? 0, outputBytes),
-			);
-	}
-
-	#finalizeFromResult(
-		record: CliOperationRecord,
-		event: Extract<CliStreamEvent, { readonly event: "result" }>,
-		fallbackText: string,
-	): void {
+	#finalizeFromResult(record: CliOperationRecord, event: CliResultEvent, fallbackText: string): void {
 		record.terminalAt = this.#now();
 		if (event.usage?.totalTokens !== undefined) {
-			let turnTokensAdded: number | undefined;
-			if (this.#adapter.verifyCompactionEffect === true) {
-				const pendingKey = this.#compactionSamplePendingKey(record.sessionId);
-				if (this.#database.core.metaGet(pendingKey) !== undefined && record.turnAddedBytes !== undefined) {
-					const tracker = record.turnAddedBytes;
-					let bytes =
-						tracker.promptBytes + Math.max(tracker.assistantTextBytes, Buffer.byteLength(event.response ?? "", "utf8"));
-					for (const value of tracker.toolParameterBytes.values()) bytes += value;
-					for (const value of tracker.toolOutputBytes.values()) bytes += value;
-					turnTokensAdded = estimateTurnTokensFromBytes(bytes);
-					this.#database.core.metaDelete(pendingKey);
-				}
-			}
 			record.contextUsage = {
 				percent: event.usage.contextPercent ?? 0,
 				tokens: event.usage.totalTokens,
-				...(turnTokensAdded === undefined || turnTokensAdded === 0 ? {} : { turnTokensAdded }),
 			};
 		}
 		if (event.status === "SUCCESS") {

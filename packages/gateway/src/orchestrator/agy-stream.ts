@@ -1,5 +1,5 @@
 import { AGY_EFFORT_LEVELS, type AgyEffortLevel, type GjcModelSelection } from "../config";
-import type { CliStreamEvent, CliUsage } from "./cli-stream";
+import type { CliStreamEvent, CliTurnDecoder, CliUsage } from "./cli-stream";
 import { splitThinkingSuffix } from "./session-port";
 
 /**
@@ -147,6 +147,37 @@ export function parseAgyStreamLine(line: string): CliStreamEvent | undefined {
 	}
 
 	return undefined;
+}
+
+/**
+ * Decodes one agy process's output (verified against 1.6.7). The usage on a
+ * result adds up every request the conversation ever made, so it grows without
+ * bound; the context size is what the last model request read and wrote.
+ */
+export class AgyTurnDecoder implements CliTurnDecoder {
+	#contextTokens: number | undefined;
+
+	push(line: string): readonly CliStreamEvent[] {
+		const event = parseAgyStreamLine(line);
+		if (!event) return [];
+		if (event.event === "step_update" && event.usage) {
+			const { inputTokens = 0, cacheReadTokens = 0, outputTokens = 0 } = event.usage;
+			// A checkpoint replaced the history it was computed from; the next request shows the new size.
+			this.#contextTokens = event.stepType === "checkpoint" ? undefined : inputTokens + cacheReadTokens + outputTokens;
+		}
+		if (event.event !== "result") return [event];
+		const { usage: _cumulative, ...result } = event;
+		return [
+			{
+				...result,
+				...(this.#contextTokens === undefined ? {} : { usage: { totalTokens: this.#contextTokens } }),
+				// agy reports being stopped as an ordinary error; the turn was cut off and may already have acted.
+				...(event.status !== "SUCCESS" && event.finishedReason === "interrupted"
+					? { finishedReason: "agy_interrupted" }
+					: {}),
+			},
+		];
+	}
 }
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[A-Za-z]`, "g");

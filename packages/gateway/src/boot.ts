@@ -3,7 +3,13 @@ import { join } from "node:path";
 import { acquireLease, clearGatewayStoppingMarker, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 import { isCliEngine } from "@gajae-gateway/protocol";
 
-import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, DEFAULT_WORK_MAX_LANES, loadConfig } from "./config";
+import {
+	type ConfigOverrides,
+	DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+	DEFAULT_WORK_MAX_LANES,
+	loadConfig,
+	runtimePoolSize,
+} from "./config";
 import { DeliveryService } from "./delivery/delivery";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
 import { seedDefaultMonitors } from "./monitors/defaults";
@@ -147,7 +153,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				liveOutageLimitMs: options.broker?.liveOutageLimitMs,
 				onLiveOutageExceeded: options.broker?.onLiveOutageExceeded,
 				log: options.broker?.log,
-				maxPoolSize: config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+				maxPoolSize: runtimePoolSize(config),
 				onUnavailable: (at) => {
 					sloRecorder?.note("broker_unavailable", at);
 					options.broker?.onUnavailable?.(at);
@@ -187,7 +193,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				pinnedVersion,
 				// The effective host cap (persona default when unset), so the CLI pool
 				// is never smaller than the session hosts it serves.
-				maxPoolSize: config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+				maxPoolSize: runtimePoolSize(config),
 				onUnavailable: (at) => {
 					sloRecorder?.note("broker_unavailable", at);
 					options.broker?.onUnavailable?.(at);

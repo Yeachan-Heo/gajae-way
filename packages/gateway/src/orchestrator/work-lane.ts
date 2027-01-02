@@ -4058,7 +4058,8 @@ export class WorkLaneManager {
 		return this.#activeDirectives(runtime).some(({ id }) => {
 			const delivery = this.#readDelivery(opRef, id);
 			if (!delivery || delivery.state === "confirmed") return false;
-			if (delivery.provenance === "steer") return true;
+			// An engine without live steering gives the lane its directives with the next attempt's prompt.
+			if (delivery.provenance === "steer") return this.#port.supportsLiveSteer !== false;
 			return delivery.provenance === "initial" && accepted;
 		});
 	}

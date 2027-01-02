@@ -78,10 +78,10 @@ import {
 	type ConfigOverrides,
 	DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
 	DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
-	DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
 	type GatewayConfig,
 	type ReloadResult,
 	reloadConfig,
+	runtimePoolSize,
 } from "../config";
 import { ACK_TIMEOUT_MS, buildDeliveryPayload, DeliveryService, isPostDeliveryId } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
@@ -518,7 +518,7 @@ async function applyConfigReload(
 			runtime.personaSessions.setSessionModel(result.config.model);
 			runtime.monitors.setDefaultModel(result.config.model);
 		}
-		options.broker?.setMaxPoolSize(result.config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS);
+		options.broker?.setMaxPoolSize(runtimePoolSize(result.config));
 		console.info(
 			`gateway config reload (${trigger}) ok; applied=[${result.changed.join(",")}] restart-required=[${result.restartRequired.join(",")}] ignored=[${result.ignored.join(",")}]`,
 		);
@@ -5314,11 +5314,19 @@ async function createInboundTurnLifecycle(
 		const prepared = options.database.transaction((tx) =>
 			options.database.inbox.contextWindow(tx, key, row.message_id),
 		);
+		// Without live steering, messages that arrived during the last turn wait for
+		// turns of their own. Shown here as unread context they would be answered twice.
+		const queued = new Set(
+			runtime.sessionPort.supportsLiveSteer === false
+				? prepared.selectedMessageIds.filter(
+						(id) => id !== row.message_id && options.database.inbox.messageRow(id, key)?.state === "pending",
+					)
+				: [],
+		);
+		const readIds = prepared.selectedMessageIds.filter((id) => !queued.has(id));
 		// A pointer-update turn reads its ORIGINAL message's row (the edited body
 		// lives there); commit that id, not the synthetic edit row.
-		contextMessageIds = laneReport
-			? [...prepared.selectedMessageIds]
-			: [...prepared.selectedMessageIds, editedOriginalId(row.message_id) ?? row.message_id];
+		contextMessageIds = laneReport ? readIds : [...readIds, editedOriginalId(row.message_id) ?? row.message_id];
 		contextOmissionRevision = prepared.omissionRevision;
 
 		const parentKey =
@@ -5338,8 +5346,9 @@ async function createInboundTurnLifecycle(
 			[key, ...(parentKey === undefined ? [] : [parentKey])].some(
 				(candidate) => options.database.inbox.messageRow(messageId, candidate)?.source === "platform",
 			);
-		const contextRows = prepared.rows.filter((entry) => mayEnterPrompt(entry.message_id));
-		const withheld = prepared.rows.length - contextRows.length;
+		const unreadRows = prepared.rows.filter((entry) => !queued.has(entry.message_id));
+		const contextRows = unreadRows.filter((entry) => mayEnterPrompt(entry.message_id));
+		const withheld = unreadRows.length - contextRows.length;
 		const quoted = engagement?.replyTo;
 		const headerEngagement =
 			quoted && quoted.fromSelf !== true && !(quoted.messageId && mayEnterPrompt(quoted.messageId))

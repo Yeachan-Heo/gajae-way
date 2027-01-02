@@ -1,7 +1,9 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { stripCliProviderPrefix } from "@gajae-gateway/protocol";
 import type { CodexEngineConfig } from "../config";
 import type { CliRuntimeAdapter } from "./cli-client";
-import type { CliStreamEvent, CliTurnDecoder } from "./cli-stream";
+import type { CliStreamEvent, CliTurnDecoder, CliUsage } from "./cli-stream";
 import { type CliTurnAdapter, selectorOf } from "./cli-turn-adapter";
 import { splitThinkingSuffix } from "./session-port";
 
@@ -70,7 +72,8 @@ function toolOf(item: Json): { readonly toolName: string; readonly parameters: J
  * Decodes `codex exec --json` lines (verified against 0.153.4). `error` events
  * and `error` items also report warnings and reconnects, so only `turn.failed`
  * ends a turn. `turn.completed` usage is cumulative over the thread and says
- * nothing about the current context size, so it is not reported.
+ * nothing about the current context size, so it is not reported; see
+ * `readCodexContextUsage`.
  */
 export class CodexTurnDecoder implements CliTurnDecoder {
 	readonly #steps = new Map<string, number>();
@@ -159,6 +162,42 @@ export class CodexTurnDecoder implements CliTurnDecoder {
 	}
 }
 
+const ROLLOUT_TAIL_BYTES = 256 * 1024;
+
+/**
+ * Reads a thread's context size from the last `token_count` record of its
+ * rollout file (verified against 0.153.4); `codex exec --json` does not report it.
+ */
+export async function readCodexContextUsage(
+	threadId: string,
+	codexHome = process.env.CODEX_HOME || join(homedir(), ".codex"),
+): Promise<CliUsage | undefined> {
+	if (!/^[A-Za-z0-9-]+$/.test(threadId)) return undefined;
+	const rollouts = new Bun.Glob(`*/*/*/rollout-*-${threadId}.jsonl`);
+	for await (const path of rollouts.scan({ cwd: join(codexHome, "sessions"), absolute: true })) {
+		const file = Bun.file(path);
+		const lines = (await file.slice(Math.max(0, file.size - ROLLOUT_TAIL_BYTES)).text()).split("\n");
+		for (const line of lines.reverse()) {
+			if (!line.includes('"token_count"')) continue;
+			let record: Json | undefined;
+			try {
+				record = asRecord(JSON.parse(line));
+			} catch {
+				continue;
+			}
+			const payload = asRecord(record?.payload);
+			if (payload?.type !== "token_count") continue;
+			const info = asRecord(payload.info);
+			const totalTokens = asRecord(info?.last_token_usage)?.total_tokens;
+			if (typeof totalTokens !== "number" || !(totalTokens > 0)) continue;
+			const window = info?.model_context_window;
+			if (typeof window !== "number" || !(window > 0)) return undefined;
+			return { totalTokens, contextPercent: Math.round((100 * totalTokens) / window) };
+		}
+	}
+	return undefined;
+}
+
 /** Launches one `codex exec` process per turn and resumes the thread by its native id. */
 export function codexTurnAdapter(config: CodexEngineConfig): CliTurnAdapter {
 	return {
@@ -185,6 +224,7 @@ export function codexTurnAdapter(config: CodexEngineConfig): CliTurnAdapter {
 		},
 		encodePrompt: (prompt) => prompt,
 		createDecoder: () => new CodexTurnDecoder(),
+		readContextUsage: (threadId) => readCodexContextUsage(threadId),
 		resolveModel(selection) {
 			const selector = selectorOf(selection);
 			const { model, thinking } = selector
