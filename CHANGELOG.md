@@ -13,6 +13,7 @@
 
 ### Fixes
 - **cli**: Include View Channel and Attach Files in the Discord invite link; the link requested voice activity detection instead of Attach Files
+- **fleet**: Keep a VM's screen off when another fleet process had a start pending during a stop, and stay on the screen window with an error when turning the screen off fails
 
 ## [0.7.2] - 2026-12-31
 
