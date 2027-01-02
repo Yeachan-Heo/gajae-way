@@ -67,7 +67,7 @@ After services are enabled, use the OS service manager (and `gajaeway ops restar
 curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
 ```
 
-This installs the app from the latest release and opens it; run it again to update. From a checkout, `sh scripts/build-macos-app.sh` writes `dist/Gajae.app`. Lima is bundled. The app is signed ad hoc unless the release has signing secrets (see below), so use the installer: macOS blocks an ad-hoc signed app that was downloaded with a browser. The first gajae also builds the base VM (`gajaebase`), so it takes longer than later ones, which are clones. Nothing from the Mac is mounted into a VM. Quitting the app leaves the VMs running; they do not start by themselves after the Mac restarts. Delete `gajaebase` with `limactl delete gajaebase` to pick up newer releases for gajaes issued afterwards; existing ones are unaffected. The app lists and deletes only the Lima VMs it recorded creating in `~/.gajaeway-fleet/ownership.json`; any other `gajae-*` VM is left alone and has to be managed with `limactl`.
+This installs the app from the latest release and opens it; run it again to update. A release built with signing secrets (see below) also has `Gajae-macos-arm64.dmg`: open it and drag the app to Applications. Without them the app is signed ad hoc and only the installer works, because macOS blocks an ad-hoc signed app that was downloaded with a browser. From a checkout, `sh scripts/build-macos-app.sh` writes `dist/Gajae.app`, the zip, and the DMG. Lima is bundled. The first gajae also builds the base VM (`gajaebase`), so it takes longer than later ones, which are clones. Nothing from the Mac is mounted into a VM. Quitting the app leaves the VMs running; they do not start by themselves after the Mac restarts. Delete `gajaebase` with `limactl delete gajaebase` to pick up newer releases for gajaes issued afterwards; existing ones are unaffected. The app lists and deletes only the Lima VMs it recorded creating in `~/.gajaeway-fleet/ownership.json`; any other `gajae-*` VM is left alone and has to be managed with `limactl`.
 
 ### Your own server
 
@@ -89,7 +89,7 @@ The server listens on `127.0.0.1` only, and every API call needs the random toke
 
 ### Releasing the app and image
 
-A release tag builds `Gajae-macos-arm64.zip` and publishes the versioned multi-arch image before the GitHub release and app asset become public. After the first image is pushed, set the `gajae` package to public in its GitHub package settings, or clusters cannot pull it. For a Developer ID signed and notarized app, add the repository secrets `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_PASSWORD`.
+A release tag builds `Gajae-macos-arm64.zip` and publishes the versioned multi-arch image before the GitHub release and app asset become public. After the first image is pushed, set the `gajae` package to public in its GitHub package settings, or clusters cannot pull it. For a Developer ID signed and notarized app, and the `Gajae-macos-arm64.dmg` that is released only with one, add the repository secrets `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_PASSWORD`.
 
 ## Agent-to-Employee onboarding
 
