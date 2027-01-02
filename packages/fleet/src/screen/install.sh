@@ -1,0 +1,26 @@
+# Installs the desktop a person can watch and use, and its browser. Rerunning is safe.
+# Needs root through sudo, so a pod gets this at image build and a VM on first use.
+# BROWSERS is where Chromium goes; it must be the same when start.sh runs.
+set -eu
+
+BROWSERS="${BROWSERS:-/opt/gajae-browsers}"
+if command -v Xvnc > /dev/null && command -v tint2 > /dev/null && [ -f "$BROWSERS/.complete" ]; then exit 0; fi
+
+sudo apt-get update -q -o Acquire::Retries=5
+sudo apt-get install -y -q -o Acquire::Retries=5 --no-install-recommends \
+	tigervnc-standalone-server openbox tint2 feh xterm x11-xserver-utils fonts-noto-cjk fonts-inter
+sudo env "PATH=$PATH" "PLAYWRIGHT_BROWSERS_PATH=$BROWSERS" bunx playwright@1.66.1 install --with-deps --no-shell chromium
+sudo chmod -R a+rX "$BROWSERS"
+
+# Ubuntu refuses the browser's own sandbox unless the program is allowed by name.
+if [ -d /etc/apparmor.d ] && command -v apparmor_parser > /dev/null; then
+	sudo tee /etc/apparmor.d/gajae-chromium > /dev/null <<EOF
+abi <abi/4.0>,
+include <tunables/global>
+profile gajae-chromium $BROWSERS/chromium-*/chrome-linux*/chrome flags=(unconfined) {
+  userns,
+}
+EOF
+	if [ -d /sys/kernel/security/apparmor ]; then sudo apparmor_parser -r /etc/apparmor.d/gajae-chromium; fi
+fi
+sudo touch "$BROWSERS/.complete"

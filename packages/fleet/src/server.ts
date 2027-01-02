@@ -26,6 +26,8 @@ import {
 } from "./messenger";
 import type { Places } from "./places";
 import { assertGajaeName, LeftoverGajaeError } from "./runtime";
+import { type ScreenSocket, screenCommand, screenHandlers, startScreen, stopScreen } from "./screen";
+import viewer from "./screen/viewer.html";
 import page from "./ui.html" with { type: "text" };
 import { CREDENTIAL_KINDS, type CredentialKind, type Vault } from "./vault";
 
@@ -147,8 +149,8 @@ export function startFleetServer(options: FleetServerOptions) {
 		return { step: "approve", url: app.approveUrl };
 	}
 
-	function authorized(request: Request): boolean {
-		const given = Buffer.from(request.headers.get("x-fleet-token") ?? "");
+	function authorized(value: string | null): boolean {
+		const given = Buffer.from(value ?? "");
 		const expected = Buffer.from(token);
 		return given.length === expected.length && timingSafeEqual(given, expected);
 	}
@@ -256,6 +258,12 @@ export function startFleetServer(options: FleetServerOptions) {
 				await connectApi(fleet.runtime, name, JSON.parse(secret) as CustomApi);
 				return {};
 			}
+			case "screen":
+				await startScreen(fleet.runtime, name);
+				return {};
+			case "screen-stop":
+				await stopScreen(fleet.runtime, name);
+				return {};
 			case "models":
 				return { models: await listModels(fleet.runtime, name, (await fleet.inspect(name)).engine) };
 			case "model":
@@ -374,7 +382,11 @@ export function startFleetServer(options: FleetServerOptions) {
 		port: options.port ?? 0,
 		// Starting a VM can take longer than Bun's maximum idle timeout.
 		idleTimeout: 0,
-		async fetch(request) {
+		development: false,
+		// Static and the same for everyone; it can do nothing without the token in its address.
+		routes: { "/viewer": viewer },
+		websocket: { ...screenHandlers, data: {} as ScreenSocket, idleTimeout: 0, maxPayloadLength: 1024 * 1024 },
+		async fetch(request, http) {
 			const url = new URL(request.url);
 			// Refusing foreign Host values stops DNS rebinding from reaching this port.
 			if (url.hostname !== "127.0.0.1") return new Response(null, { status: 403 });
@@ -393,8 +405,21 @@ export function startFleetServer(options: FleetServerOptions) {
 				return new Response(Bun.file(PICTURES[url.pathname] as string), {
 					headers: { "cache-control": "max-age=86400" },
 				});
+			if (url.pathname.startsWith("/screen/")) {
+				// A browser cannot set headers on a WebSocket, so here the token is in the address.
+				if (!authorized(url.searchParams.get("token"))) return new Response(null, { status: 401 });
+				const [place = "", name = ""] = url.pathname.slice(8).split("/").map(decodeURIComponent);
+				try {
+					const command = screenCommand((await places.fleet(place)).runtime, gajaeName(name));
+					if (http.upgrade(request, { data: { command } })) return undefined;
+				} catch {
+					// An unknown place or name is answered like any other bad request.
+				}
+				return new Response(null, { status: 400 });
+			}
 			if (!url.pathname.startsWith("/api/")) return new Response(null, { status: 404 });
-			if (!authorized(request)) return Response.json({ error: "unauthorized" }, { status: 401 });
+			if (!authorized(request.headers.get("x-fleet-token")))
+				return Response.json({ error: "unauthorized" }, { status: 401 });
 			try {
 				const body = request.method === "POST" ? ((await request.json()) as Body) : {};
 				const path = url.pathname.slice(5).split("/").map(decodeURIComponent);
