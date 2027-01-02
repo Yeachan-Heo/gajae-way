@@ -22,6 +22,8 @@ export const CAPABILITIES = [
 	"chat.reactions",
 	/** Durable native image inputs on chat.send. */
 	"chat.images",
+	/** gateway.status reports the database generation identity for restore reconciliation. */
+	"gateway.status.databaseIdentity",
 	/** Continuous coverage tracking and inspection on monitors (continuousCoverage). */
 	"monitor.coverage",
 	/** Change-only fact suppression on monitor delivery (changeOnlyPolicy). */
@@ -38,6 +40,8 @@ export const CAPABILITIES = [
 	"work.retire.preserve",
 	/** chat.send reconciles an existing Discord thread root across its parent-channel and thread origins, preserving joined-thread history. */
 	"chat.thread-root-reconcile",
+	/** gateway.adapterRecovery classifies candidate legacy acknowledgement ids against durable accepted, declined, and legacy context evidence. */
+	"gateway.adapterRecovery.inboundEvidence",
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];

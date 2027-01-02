@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { readFile, unlink } from "node:fs/promises";
+import { readFile, stat, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { type GatewayStoppingMarker, writeGatewayStoppingMarker } from "@gajae-gateway/home";
 import { validatePromptImages } from "@gajae-gateway/images";
 import {
+	ADAPTER_RECOVERY_EVIDENCE_MAX_IDS,
 	type AdapterOwnersParams,
 	type AdapterOwnersResult,
 	type AdapterRecoveryParams,
@@ -660,6 +661,8 @@ interface Runtime {
 	readonly reactions: ReactionBudget;
 	/** Configurable consecutive-turn budget plus the always-on runaway rate limit for bot authors. */
 	readonly botAudienceTurns: BotAudienceTurnGuard;
+	/** Images whose pre-turn gate this process is awaiting; any other pending marker was left by a crash. */
+	readonly liveImageGates: Set<string>;
 	/** Accepted-but-not-yet-dispatched inbound messages, keyed by message id. */
 	readonly inbound: Map<string, InboundContext>;
 	/** Requests stop() quiesces; shutdown and restart-drain barriers are deliberately excluded. */
@@ -1303,6 +1306,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
+	options.database.inbox.markLegacyContextFloor();
 	const engine = options.config.engine ?? "gjc";
 	if (isCliEngine(engine)) reconcileCliMonitorOverrides(engine, options.database, options.config.gjc.agentDir);
 	const registry = new MonitorRegistry(options.database, { engine, agentDir: options.config.gjc.agentDir });
@@ -1786,6 +1790,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		...(stopBrokerGenerationListener ? { stopBrokerGenerationListener } : {}),
 		reactions: new ReactionBudget(),
 		botAudienceTurns,
+		liveImageGates: new Set(),
 		cycle: new RuntimeCycleProjector(options.database, memory, {
 			engine: options.config.engine ?? "gjc",
 			maxLanes: lanes.maxLanes,
@@ -1831,6 +1836,20 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		.catch((error: unknown) => console.error(`persona startup recovery failed: ${diagnostic(error)}`));
 	return runtime;
 }
+/**
+ * Identity of the database file this gateway process opened. The supported offline
+ * restore swaps the file, so `dev:ino` changes; an in-place rewrite of the live file
+ * keeps its inode and is outside the supported restore path.
+ */
+async function databaseIdentity(path: string): Promise<string | undefined> {
+	try {
+		const info = await stat(path);
+		return `${info.dev}:${info.ino}`;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Monitor-batch settlement (issue #29 defect 2): the delivery ledger row for a
  * monitor batch carries turn_id === batch_id. When the adapter confirms that
@@ -2231,6 +2250,54 @@ function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): M
 	return redacted;
 }
 
+/**
+ * Whether this connection may read durable inbound disposition metadata for `origin`.
+ * Hosted session principals are strictly scoped to their bound conversation origin;
+ * adapters are scoped to the chat platform they declared on hello. Token-less and
+ * untyped connections have no authorized origin and fail closed.
+ */
+function preflightDispositionOriginAuthorized(connection: Connection, origin: OriginRef): boolean {
+	if (connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) {
+		const principal = connection.sessionPrincipal;
+		if (principal === undefined) return false;
+		try {
+			return originKey(origin) === principal.originKey;
+		} catch {
+			return false;
+		}
+	}
+	if (connection.adapterPlatform !== undefined) return origin.platform === connection.adapterPlatform;
+	return false;
+}
+
+function imageGateKey(platform: string, messageId: string): string {
+	return `${platform}:${messageId}`;
+}
+
+/** Whether a crash left this image's pre-turn gate undecided; a gate still being awaited does not count. */
+function interruptedImageGate(
+	database: Store,
+	runtime: Runtime,
+	platform: string,
+	messageId: string,
+	originKey: string,
+): boolean {
+	return (
+		!runtime.liveImageGates.has(imageGateKey(platform, messageId)) &&
+		database.inbox.chatGatePending(platform, messageId, originKey)
+	);
+}
+
+/**
+ * Whether chat.send may write a declined receipt for `origin`. Every caller must be
+ * bound to that origin by a hosted conversation principal or a declared adapter
+ * platform; token-less and untyped connections have no authorized origin and
+ * fail closed.
+ */
+function declineReceiptOriginAuthorized(connection: Connection, origin: OriginRef): boolean {
+	return preflightDispositionOriginAuthorized(connection, origin);
+}
+
 function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
 	const principal = connection.sessionPrincipal;
 	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
@@ -2286,7 +2353,8 @@ async function handleRequest(
 ): Promise<void> {
 	const gatewayStartedAt = options.startedAt ?? new Date().toISOString();
 	switch (request.verb) {
-		case "gateway.status":
+		case "gateway.status": {
+			const dbIdentity = await databaseIdentity(options.config.dbPath);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -2297,6 +2365,7 @@ async function handleRequest(
 					pid: process.pid,
 					startedAt: gatewayStartedAt,
 					schemaVersion: options.database.schemaVersion,
+					...(dbIdentity === undefined ? {} : { database: { identity: dbIdentity } }),
 					restartHistory: readGatewayRestartHistory(options.config.home),
 					readiness: (() => {
 						const drainId = runtime.personaSessions.restartDrainId;
@@ -2330,6 +2399,7 @@ async function handleRequest(
 				},
 			});
 			return;
+		}
 		case "gateway.adapterOwners": {
 			// An authenticated adapter's live replacement for its hello-announced
 			// owner set (#862 finding 3). Same authority rules as hello.adapter:
@@ -2374,6 +2444,11 @@ async function handleRequest(
 			return;
 		}
 		case "gateway.adapterRecovery": {
+			if (connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true)
+				throw new ProtocolError(
+					"unauthorized",
+					"gateway.adapterRecovery is not available to hosted persona session connections",
+				);
 			const params = request.params as AdapterRecoveryParams | undefined;
 			if (
 				typeof params?.platform !== "string" ||
@@ -2386,6 +2461,29 @@ async function handleRequest(
 					throw new ProtocolError("invalid_params", "gateway.adapterRecovery cursor must be a pending root message id");
 				if (params.complete)
 					throw new ProtocolError("invalid_params", "gateway.adapterRecovery cursor requires complete false");
+			}
+			if (params.messageIds !== undefined) {
+				if (
+					!Array.isArray(params.messageIds) ||
+					params.messageIds.length === 0 ||
+					params.messageIds.length > ADAPTER_RECOVERY_EVIDENCE_MAX_IDS ||
+					params.messageIds.some((id) => typeof id !== "string" || !isPlatformMessageId(id)) ||
+					new Set(params.messageIds).size !== params.messageIds.length
+				)
+					throw new ProtocolError(
+						"invalid_params",
+						`gateway.adapterRecovery messageIds must contain 1..${ADAPTER_RECOVERY_EVIDENCE_MAX_IDS} distinct platform message ids`,
+					);
+				if (params.complete)
+					throw new ProtocolError(
+						"invalid_params",
+						"gateway.adapterRecovery messageIds is a read-only query and requires complete false",
+					);
+				if (params.cursor !== undefined)
+					throw new ProtocolError(
+						"invalid_params",
+						"gateway.adapterRecovery messageIds cannot be combined with cursor",
+					);
 			}
 			if (connection.adapterPlatform !== params.platform)
 				throw new ProtocolError(
@@ -2405,7 +2503,15 @@ async function handleRequest(
 					);
 			let pendingThreadRoots: readonly PendingLegacyThreadRoot[] = [];
 			let nextCursor: string | undefined;
-			if (params.platform === "discord" && connection.adapterThreadRootReconciliation && !params.complete) {
+			let acceptedMessageIds: readonly string[] | undefined;
+			let declinedMessageIds: readonly string[] | undefined;
+			let legacyContextMessageIds: readonly string[] | undefined;
+			if (params.messageIds !== undefined) {
+				const evidence = options.database.inbox.inboundEvidence(params.platform, params.messageIds);
+				acceptedMessageIds = evidence.acceptedMessageIds;
+				declinedMessageIds = evidence.declinedMessageIds;
+				legacyContextMessageIds = evidence.legacyContextMessageIds;
+			} else if (params.platform === "discord" && connection.adapterThreadRootReconciliation && !params.complete) {
 				const remaining = runtime.personaSessions.pendingLegacyDiscordRoots(params.cursor);
 				const page: PendingLegacyThreadRoot[] = [];
 				const envelope: AdapterRecoveryResult = { recorded: true, pendingThreadRoots: [], nextCursor: "" };
@@ -2428,6 +2534,9 @@ async function handleRequest(
 				recorded: true,
 				...(pendingThreadRoots.length > 0 ? { pendingThreadRoots } : {}),
 				...(nextCursor !== undefined ? { nextCursor } : {}),
+				...(acceptedMessageIds !== undefined ? { acceptedMessageIds } : {}),
+				...(declinedMessageIds !== undefined ? { declinedMessageIds } : {}),
+				...(legacyContextMessageIds !== undefined ? { legacyContextMessageIds } : {}),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
@@ -3866,7 +3975,11 @@ async function handleRequest(
 		}
 		case "chat.preflight": {
 			const params = request.params as
-				| { origin?: unknown; engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown } }
+				| {
+						origin?: unknown;
+						engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown };
+						messageId?: unknown;
+				  }
 				| undefined;
 			let origin: OriginRef;
 			try {
@@ -3884,12 +3997,54 @@ async function handleRequest(
 					typeof params.engagement.authorId !== "string")
 			)
 				throw new ProtocolError("invalid_params", "non-loopback chat.preflight requires engagement");
+			if (params?.messageId !== undefined && (typeof params.messageId !== "string" || params.messageId === ""))
+				throw new ProtocolError("invalid_params", "chat.preflight messageId must be a non-empty string");
+			const messageId = typeof params?.messageId === "string" ? params.messageId : undefined;
+			if (origin.platform !== "loopback" && messageId !== undefined) {
+				if (!preflightDispositionOriginAuthorized(connection, origin))
+					throw new ProtocolError(
+						"unauthorized",
+						"chat.preflight disposition requires an origin authorized for this connection",
+					);
+				// Accepted identity outranks a policy decline: this id already opened its turn
+				// (or finished before being swept), so a later policy cannot reclassify it as
+				// declined and the adapter must not persist a declined outbox fence. The lookup
+				// is scoped to the supplied origin so it cannot disclose another conversation's
+				// message disposition.
+				const key = originKey(origin);
+				const disposition = options.database.inbox.inboundDisposition(origin.platform, messageId, key);
+				if (disposition === "accepted") {
+					connection.write({
+						v: PROFILE_VERSION,
+						type: "response",
+						id: request.id,
+						result: { engaged: true, duplicate: true },
+					});
+					return;
+				}
+				if (disposition === "declined") {
+					connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
+					return;
+				}
+				if (
+					interruptedImageGate(options.database, runtime, origin.platform, messageId, key) ||
+					options.database.inbox.legacyContextMessage(origin.platform, messageId, key)
+				) {
+					connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged: false } });
+					return;
+				}
+			}
 			const key = originKey(origin);
 			const { engagementDecision } = chatEngagement(origin, params?.engagement, connection, options, runtime);
 			const engaged =
 				engagementDecision.engaged &&
 				(!engagementDecision.botAudienceAdmission ||
 					runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config)).admit);
+			// A negative preflight is an authoritative decline decision for this image id.
+			// Persist its receipt before responding so an adapter that crashes before writing
+			// its local declined marker cannot replay the image under a later policy change.
+			if (origin.platform !== "loopback" && messageId !== undefined && !engaged)
+				options.database.inbox.recordChatDeclinedReceipt(origin.platform, messageId, key);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged } });
 			return;
 		}
@@ -3999,17 +4154,10 @@ async function sendChat(
 	const userText: string =
 		params.text ||
 		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
-	if (
-		promptImages.length > 0 &&
-		(userText === "/new" ||
-			userText === "/reset" ||
-			userText === "/restart" ||
-			userText === "/model" ||
-			userText.startsWith("/model ") ||
-			userText === "/monitor" ||
-			userText.startsWith("/monitor "))
-	)
-		throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
+	// Adapters render native attachments as trailing descriptor lines (`\n[image …]`).
+	// A control caption with prompt images must still classify as that command so the
+	// image combination is rejected instead of falling through as ordinary chat.
+	const commandText = promptImages.length > 0 ? (userText.split(/\r?\n/, 1)[0] ?? userText) : userText;
 	let origin: ReturnType<typeof validateOriginRef>;
 	try {
 		origin = validateOriginRef(params.origin as typeof LOOPBACK_ORIGIN);
@@ -4017,6 +4165,76 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
+	const contextOnly =
+		origin.platform !== "loopback" &&
+		(params.engagement as { contextOnly?: unknown } | undefined)?.contextOnly === true;
+	// Context-only messages always leave a receipt that permanently keeps the message
+	// id from starting a turn, so check the caller before any ledger write.
+	if (origin.platform !== "loopback" && contextOnly && !declineReceiptOriginAuthorized(connection, origin))
+		throw new ProtocolError(
+			"unauthorized",
+			"chat.send context-only messages require an origin authorized for this connection",
+		);
+	// Context-only ingestion is a durable ledger append, never a command or turn.
+	// Handle it before command dispatch so a restored message whose text resembles
+	// a control command cannot mutate state while rebuilding context.
+	if (contextOnly) {
+		const contextEngagement = params.engagement as {
+			mentioned?: unknown;
+			group?: unknown;
+			authorId?: unknown;
+			authorName?: unknown;
+			authorIsBot?: unknown;
+		};
+		if (
+			typeof contextEngagement?.mentioned !== "boolean" ||
+			typeof contextEngagement?.group !== "boolean" ||
+			typeof contextEngagement?.authorId !== "string"
+		)
+			throw new ProtocolError("invalid_params", "non-loopback chat.send requires engagement");
+		const contextMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+		if (contextMessageId) {
+			const contextReceivedAt = parseReceivedAt(params.receivedAt);
+			const accepted = ingestOrReportDrop(key, contextMessageId, false, () =>
+				options.database.transaction((tx) => {
+					// Context-only ingestion must not turn a previously accepted id into a
+					// declined one: report the accepted duplicate and leave its identity intact.
+					if (options.database.inbox.acceptedInboundEvidence(origin.platform, contextMessageId, key)) {
+						options.database.inbox.clearChatGatePending(origin.platform, contextMessageId, key);
+						return true;
+					}
+					options.database.inbox.contextRecord(tx, {
+						messageId: contextMessageId,
+						originKey: key,
+						authorId: contextEngagement.authorId as string,
+						authorName: typeof contextEngagement.authorName === "string" ? contextEngagement.authorName : undefined,
+						authorIsBot: contextEngagement.authorIsBot === true,
+						body: userText,
+						...(contextReceivedAt ? { receivedAt: contextReceivedAt } : {}),
+					});
+					// Context-only ingestion is a permanent never-turn disposition: persist its
+					// receipt atomically so a later policy change cannot promote the id.
+					options.database.inbox.recordChatDeclinedReceipt(origin.platform, contextMessageId, key);
+					options.database.inbox.clearChatGatePending(origin.platform, contextMessageId, key);
+					return false;
+				}),
+			);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: false, ...(accepted ? { duplicate: true } : {}) },
+			});
+			return;
+		}
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: false },
+		});
+		return;
+	}
 	const sweptDuplicate = (id: string): boolean => {
 		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
 		if (sweptOrigin === undefined) return false;
@@ -4049,7 +4267,7 @@ async function sendChat(
 	// of the owner's persona and `show` reveals private preset names. Ordinary
 	// engagement authorisation applies first, then the author must be the
 	// configured owner. Loopback is the local operator socket itself.
-	if (userText === "/model" || userText.startsWith("/model ")) {
+	if (commandText === "/model" || commandText.startsWith("/model ")) {
 		if (
 			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
 			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
@@ -4062,6 +4280,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		// Read, apply and record inside the origin's mailbox so two `/model`
 		// commands cannot interleave. Only a selection gjc accepted is stored: a
 		// stored selection gjc refuses would fail every later turn here. A
@@ -4070,7 +4290,7 @@ async function sendChat(
 		// message queued behind it.
 		const replyText = await runtime.personaSessions.runModelCommand(key, async (apply) => {
 			const outcome = applyModelCommand(
-				userText,
+				commandText,
 				key,
 				origin,
 				options.database,
@@ -4129,7 +4349,7 @@ async function sendChat(
 		}
 		return;
 	}
-	if (userText === "/monitor" || userText.startsWith("/monitor ")) {
+	if (commandText === "/monitor" || commandText.startsWith("/monitor ")) {
 		// `/monitor model` changes a scheduled monitor's model, the same authority
 		// as `/model`: engagement authorization first, then the owner gate.
 		if (
@@ -4144,6 +4364,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
 		const receiptKey =
 			origin.platform !== "loopback" && inboundMessageId
@@ -4215,7 +4437,7 @@ async function sendChat(
 		const turnId = crypto.randomUUID();
 		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
 		const profileContext = modelChoiceProfileContext(runtime.config, options.broker?.agentDir);
-		const outcome = await applyMonitorModelCommand(userText, {
+		const outcome = await applyMonitorModelCommand(commandText, {
 			registry: runtime.registry,
 			agentDir: profileContext.agentDir,
 			...(profileContext.includeProfile ? { includeProfile: profileContext.includeProfile } : {}),
@@ -4271,7 +4493,7 @@ async function sendChat(
 		}
 		return;
 	}
-	if (userText === "/restart") {
+	if (commandText === "/restart") {
 		// Owner-only: restarts the gateway process. The supervisor (launchd
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
@@ -4287,6 +4509,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		const payload = {
 			turnId: crypto.randomUUID(),
 			origin,
@@ -4387,7 +4611,7 @@ async function sendChat(
 			});
 		return;
 	}
-	if (userText === "/new" || userText === "/reset") {
+	if (commandText === "/new" || commandText === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
 		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {
@@ -4399,6 +4623,8 @@ async function sendChat(
 			});
 			return;
 		}
+		if (promptImages.length > 0)
+			throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 		await runtime.personaSessions.reset(key, JSON.stringify(origin));
 		const payload = {
 			turnId: crypto.randomUUID(),
@@ -4427,6 +4653,13 @@ async function sendChat(
 		}
 		return;
 	}
+	// Image sends can persist a durable decline receipt, so require an origin bound to
+	// this connection before any engagement evaluation or ledger write.
+	if (origin.platform !== "loopback" && promptImages.length > 0 && !declineReceiptOriginAuthorized(connection, origin))
+		throw new ProtocolError(
+			"unauthorized",
+			"chat.send image messages require an origin authorized for this connection",
+		);
 	if (origin.platform !== "loopback" && !isChatPlatform(origin.platform))
 		throw new ProtocolError("invalid_params", "unsupported origin platform");
 	const nonLoopback = origin.platform !== "loopback";
@@ -4438,6 +4671,40 @@ async function sendChat(
 			typeof params.engagement.authorId !== "string")
 	)
 		throw new ProtocolError("invalid_params", "non-loopback chat.send requires engagement");
+	const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+	// Accepted inbound or swept identity outranks any later decline classification.
+	const inboundDisposition =
+		nonLoopback && inboundMessageId !== undefined
+			? options.database.inbox.inboundDisposition(origin.platform, inboundMessageId, key)
+			: undefined;
+	const acceptedInbound = inboundDisposition === "accepted";
+	// A message already declined (or ingested as context-only) has a durable receipt: a
+	// later policy change must not promote it into the turn it was denied before.
+	const declinedByReceipt = inboundDisposition === "declined";
+	// An image request interrupted while the pre-turn gate was pending must stay
+	// fenced out of engagement instead of being re-evaluated and promoted after
+	// restart/replay.
+	const unresolvedGatePending =
+		nonLoopback &&
+		inboundMessageId !== undefined &&
+		!acceptedInbound &&
+		!declinedByReceipt &&
+		interruptedImageGate(options.database, runtime, origin.platform, inboundMessageId, key);
+	if (inboundMessageId !== undefined && unresolvedGatePending) {
+		if (declineReceiptOriginAuthorized(connection, origin)) {
+			options.database.transaction(() => {
+				options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
+				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
+			});
+		}
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: false },
+		});
+		return;
+	}
 	// A muted thread (#625) admits only a message that addresses the persona, which also unmutes it.
 	const { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision } = chatEngagement(
 		origin,
@@ -4447,7 +4714,7 @@ async function sendChat(
 		runtime,
 	);
 	const authorIsBot = (params.engagement as { authorIsBot?: unknown } | undefined)?.authorIsBot === true;
-	if (!authorIsBot) runtime.botAudienceTurns.recordHumanMessage(key);
+	if (!authorIsBot && !declinedByReceipt && !acceptedInbound) runtime.botAudienceTurns.recordHumanMessage(key);
 	const engagement = params.engagement as
 		| {
 				mentioned?: boolean;
@@ -4460,9 +4727,10 @@ async function sendChat(
 				replyTo?: { fromSelf?: boolean };
 		  }
 		| undefined;
-	const botAudienceAdmission = engagementDecision.botAudienceAdmission
-		? runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config))
-		: undefined;
+	const botAudienceAdmission =
+		!declinedByReceipt && !acceptedInbound && engagementDecision.botAudienceAdmission
+			? runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config))
+			: undefined;
 	const botAudienceGuardSpent = botAudienceAdmission !== undefined && !botAudienceAdmission.admit;
 	if (botAudienceAdmission !== undefined && !botAudienceAdmission.admit) {
 		const addressed = authorIsBot && (engagement?.mentioned === true || threadFollowUpForEngagement);
@@ -4472,8 +4740,20 @@ async function sendChat(
 				`gateway bot audience admission declined origin=${key} message=${typeof params.messageId === "string" ? params.messageId : "unidentified"} reason=${botAudienceAdmission.reason} consecutive=${runtime.botAudienceTurns.consecutiveTurns(key)} window=${runtime.botAudienceTurns.windowedTurns(key)} declines=${runtime.botAudienceTurns.botAudienceDeclines()} rateLimited=${runtime.botAudienceTurns.botAudienceRateLimited()}`,
 			);
 	}
-	const engaged = engagementDecision.engaged && !botAudienceGuardSpent;
-	const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+	const engaged = !declinedByReceipt && engagementDecision.engaged && !botAudienceGuardSpent;
+	if (acceptedInbound && !engaged) {
+		// The id was already accepted under an earlier policy; a later decline must not
+		// erase that accepted identity by writing a declined receipt over it.
+		if (nonLoopback && inboundMessageId !== undefined)
+			options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: true },
+		});
+		return;
+	}
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
@@ -4492,6 +4772,7 @@ async function sendChat(
 		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId, true));
 	if (origin.platform === "discord" && inboundMessageId) {
 		if (duplicate(inboundMessageId)) {
+			options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -4501,6 +4782,31 @@ async function sendChat(
 			return;
 		}
 	}
+	// An image recorded before decline receipts existed may have been declined with its
+	// ACK lost, so replay after an upgrade must not promote it. Text is never fenced:
+	// its row may belong to a request interrupted before admission.
+	const unresolvedLegacyContext =
+		nonLoopback &&
+		inboundMessageId !== undefined &&
+		!acceptedInbound &&
+		!declinedByReceipt &&
+		promptImages.length > 0 &&
+		options.database.inbox.legacyContextMessage(origin.platform, inboundMessageId, key);
+	if (inboundMessageId !== undefined && unresolvedLegacyContext) {
+		if (declineReceiptOriginAuthorized(connection, origin)) {
+			options.database.transaction(() => {
+				options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
+				options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
+			});
+		}
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: false },
+		});
+		return;
+	}
 	if (engaged && inboundMessageId) {
 		const existingImagesJson = options.database.inbox.messageImagesJson(inboundMessageId, key);
 		if (existingImagesJson !== undefined && existingImagesJson !== expectedImagesJson)
@@ -4509,10 +4815,29 @@ async function sendChat(
 	// Declined messages are still context, never commands (protocol contract): every
 	// platform message lands in the conversation-context ledger so the next engaged
 	// turn reads the full unread diff since the persona's last reply.
+	const speechGated = speechGateApplies({
+		originKind: origin.kind,
+		mentioned: engagement?.mentioned === true,
+		replyToSelf: engagement?.replyTo?.fromSelf === true,
+		threadFollowUp,
+		authorId: engagement?.authorId,
+		authorIsBot,
+		ownerId: configuredOwner(runtime.config)?.id,
+	});
+	const shadowEnabled = kevShadowEnabled();
+	const pendingImageGate =
+		nonLoopback &&
+		inboundMessageId !== undefined &&
+		engaged &&
+		promptImages.length > 0 &&
+		!acceptedInbound &&
+		speechGated &&
+		shadowEnabled;
 	if (nonLoopback && inboundMessageId) {
 		const engagement = params.engagement as { authorId?: string; authorName?: unknown } | undefined;
+		const recordDeclineReceipt = !engaged && promptImages.length > 0 && !acceptedInbound;
 		ingestOrReportDrop(key, inboundMessageId, engagementDecision.engaged, () =>
-			options.database.transaction((tx) =>
+			options.database.transaction((tx) => {
 				options.database.inbox.contextRecord(tx, {
 					messageId: inboundMessageId,
 					originKey: key,
@@ -4521,8 +4846,16 @@ async function sendChat(
 					authorIsBot: authorIsBot,
 					body: userText,
 					...(receivedAt ? { receivedAt } : {}),
-				}),
-			),
+				});
+				// A declined image must stay context-only across restarts and policy changes:
+				// persist the per-message receipt atomically with its context record.
+				if (recordDeclineReceipt)
+					options.database.inbox.recordChatDeclinedReceipt(origin.platform, inboundMessageId, key);
+				// An engaged image about to await the pre-turn gate must leave a fail-closed
+				// pending marker atomically with its context so a crash cannot erase the
+				// fact that the gate decision was never settled.
+				if (pendingImageGate) options.database.inbox.recordChatGatePending(origin.platform, inboundMessageId, key);
+			}),
 		);
 	}
 	if (!engaged) {
@@ -4539,19 +4872,10 @@ async function sendChat(
 	// Traffic nobody aimed at the persona may be silenced in code (#260): the
 	// prompt-level "[SILENT] only" rule does not hold. Owner, bots, DMs,
 	// mentions, replies to the persona and its own threads always bypass.
-	const speechGated = speechGateApplies({
-		originKind: origin.kind,
-		mentioned: engagement?.mentioned === true,
-		replyToSelf: engagement?.replyTo?.fromSelf === true,
-		threadFollowUp,
-		authorId: engagement?.authorId,
-		authorIsBot,
-		ownerId: configuredOwner(runtime.config)?.id,
-	});
 	// The value score on top of the authority decision. Measured in shadow on
 	// every engaged message; awaited, and able to skip the turn, only when the
 	// speech gate is enforced for this message. No-op unless KEV_SHADOW_URL is set.
-	if (kevShadowEnabled()) {
+	if (!acceptedInbound && shadowEnabled) {
 		// A DM, an @mention, or a reply to this bot is traffic aimed at it, and which of
 		// the three it is changes how a short message reads.
 		const addressedBy =
@@ -4590,9 +4914,51 @@ async function sendChat(
 			...(addressedBy ? { addressedBy } : {}),
 			authorIsBot,
 		};
+		const judgeTurnSkip = async (): Promise<boolean> => {
+			if (!pendingImageGate || inboundMessageId === undefined) return preTurnSkip(shadowInput);
+			const gate = imageGateKey(origin.platform, inboundMessageId);
+			let skip = false;
+			runtime.liveImageGates.add(gate);
+			try {
+				skip = await preTurnSkip(shadowInput);
+				return skip;
+			} finally {
+				runtime.liveImageGates.delete(gate);
+				// Only an undecided gate may fence replay: once it lets the image through, a
+				// failed admission must stay retryable. A skip clears it with its receipt.
+				if (!skip) options.database.inbox.clearChatGatePending(origin.platform, inboundMessageId, key);
+			}
+		};
 		if (!speechGated) void recordKevShadow(shadowInput);
-		else if (await preTurnSkip(shadowInput)) {
-			// Already recorded as context above; the next engaged turn reads it.
+		else if (await judgeTurnSkip()) {
+			const gateMessageId = nonLoopback ? inboundMessageId : undefined;
+			if (gateMessageId !== undefined) {
+				let acceptedDuringGate: boolean;
+				if (promptImages.length > 0) {
+					acceptedDuringGate = false;
+					options.database.transaction(() => {
+						acceptedDuringGate = options.database.inbox.acceptedInboundEvidence(origin.platform, gateMessageId, key);
+						if (!acceptedDuringGate)
+							options.database.inbox.recordChatDeclinedReceipt(origin.platform, gateMessageId, key);
+						// Settle the pending marker atomically with the receipt so a crash between
+						// the gate verdict and ledger settlement cannot later promote this id.
+						if (pendingImageGate) options.database.inbox.clearChatGatePending(origin.platform, gateMessageId, key);
+					});
+				} else {
+					acceptedDuringGate = options.database.inbox.acceptedInboundEvidence(origin.platform, gateMessageId, key);
+				}
+				if (acceptedDuringGate) {
+					// Another request accepted this id while the pre-turn gate awaited; do not
+					// report or persist a decline for an id whose accepted turn already owns it.
+					connection.write({
+						v: PROFILE_VERSION,
+						type: "response",
+						id: request.id,
+						result: { turnId: null, engaged: true },
+					});
+					return;
+				}
+			}
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -4609,6 +4975,23 @@ async function sendChat(
 	// transaction commits. Auto-wakes carry metadata, never the source message.
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
+			// Another request for this same id can persist a context-only decline receipt
+			// while the pre-turn gate is awaited. Re-read the origin-scoped durable
+			// disposition inside the serialized admission transaction so the cached
+			// pre-await snapshot cannot enqueue a turn the gateway already declined.
+			if (
+				nonLoopback &&
+				inboundMessageId !== undefined &&
+				options.database.inbox.inboundDisposition(origin.platform, inboundMessageId, key) === "declined"
+			)
+				return {
+					accepted: false,
+					declined: true,
+					imageConflict: false,
+					crossOriginInFlight: false,
+					watchWakeOrigins: [] as string[],
+					memoryIntentIds: [] as string[],
+				};
 			// A sweep can run while the speech gate is awaited.
 			if (origin.platform === "discord" && duplicate(messageId))
 				return {
@@ -4788,6 +5171,17 @@ async function sendChat(
 			"verb_failed",
 			"messageId is pending or processing in another origin; temporarily unavailable, retry later",
 		);
+	if ("declined" in admission && admission.declined === true) {
+		// A durable decline receipt appeared while the pre-turn gate awaited: this request
+		// is context-only, never an engaged turn.
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: null, engaged: false },
+		});
+		return;
+	}
 	if (!admission.accepted) {
 		// Duplicate message id: already accepted once, so acknowledge without dispatching.
 		connection.write({

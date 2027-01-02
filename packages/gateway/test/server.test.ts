@@ -199,6 +199,7 @@ async function startDeliveryServer(
 		send?: ReturnType<typeof sessionPortFromResponder>["send"];
 		serviceTier?: GatewayConfig["serviceTier"];
 		setServiceTier?: ReturnType<typeof sessionPortFromResponder>["setServiceTier"];
+		adapterPlatform?: string;
 	} = {},
 ) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-delivery-server-"));
@@ -233,7 +234,14 @@ async function startDeliveryServer(
 			: { deliverySweepIntervalMs: options.deliverySweepIntervalMs }),
 	});
 	const client = await connect(config.socketPath);
-	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	client.send({
+		v: "0.1",
+		type: "hello",
+		payload: {
+			supportedVersions: ["0.1"],
+			...(options.adapterPlatform ? { adapter: { platform: options.adapterPlatform } } : {}),
+		},
+	});
 	await waitFor(client.frames, 1);
 	return { client, config, database, sessionPort };
 }
@@ -311,6 +319,9 @@ test("requires negotiation then serves status, shutdown, and validates chat para
 			stopReason: null,
 		},
 	]);
+	// The shared GatewayStatusResult contract carries the database identity the
+	// Discord adapter uses to detect a restore; the wire result must match it.
+	expect(client.frames[2].result.database).toEqual({ identity: expect.stringMatching(/^\d+:\d+$/) });
 	expect(client.frames[2].result.readiness).toMatchObject({ ready: true, state: "ready", reason: null, failure: null });
 	expect(client.frames[2].result.contextDiff).toEqual({
 		unread: 0,
@@ -514,7 +525,7 @@ test("chat.send validates image inputs before acceptance and rejects images atta
 });
 
 test("Discord recovery cannot replay an answered mention after inbound retention (#962)", async () => {
-	const { client, database, sessionPort } = await startDeliveryServer();
+	const { client, database, sessionPort } = await startDeliveryServer({ adapterPlatform: "discord" });
 	const origin = { platform: "discord", kind: "dm", conversationId: "962", peerId: "owner" } as const;
 	const key = originKey(origin);
 	const engagement = { mentioned: true, group: false, authorId: "owner" };
@@ -710,7 +721,7 @@ test("Discord parent recovery after retention preserves legacy thread starter id
 });
 
 test("chat.send persists and rehydrates only trigger images, supports image-only turns, and guards duplicates and edits", async () => {
-	const { client, database, sessionPort } = await startDeliveryServer();
+	const { client, database, sessionPort } = await startDeliveryServer({ adapterPlatform: "discord" });
 	const image = await makePromptImage();
 	const otherImage = await makePromptImage(OTHER_PROMPT_PNG);
 	expect(otherImage.data).not.toBe(image.data);
@@ -812,6 +823,7 @@ test("chat.send persists and rehydrates only trigger images, supports image-only
 test("declined image messages remain text context without durable image payloads", async () => {
 	const { client, database, sessionPort } = await startDeliveryServer({
 		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+		adapterPlatform: "discord",
 	});
 	const image = await makePromptImage();
 	const origin = { platform: "discord", kind: "channel", conversationId: "declined-image" } as const;
@@ -1963,6 +1975,404 @@ test("chat.preflight checks allowed and denied Slack DMs without recording or di
 	}
 });
 
+test("session-scoped connections cannot read cross-origin inbound disposition metadata", async () => {
+	const f = await workSocketFixture({
+		autoRespond: true,
+		channels: {
+			"session-owned": { engagement: "open" },
+			"other-owned": { engagement: "open" },
+		},
+	});
+	const sessionOrigin = { platform: "discord", kind: "channel", conversationId: "session-owned" } as const;
+	const otherOrigin = { platform: "discord", kind: "channel", conversationId: "other-owned" } as const;
+	const sessionKey = originKey(sessionOrigin);
+	const otherKey = originKey(otherOrigin);
+	await f.port.bind({ originKey: sessionKey, epoch: 0, repo: directory });
+	const ownAccepted = "100000000000000011";
+	const otherAccepted = "100000000000000012";
+	const otherDeclined = "100000000000000013";
+	const otherSwept = "100000000000000014";
+	const controlMessage = "100000000000000015";
+	const otherPending = "100000000000000016";
+	const otherLegacy = "100000000000000017";
+	const crossAccepted = "100000000000000018";
+	f.database.transaction((tx) => {
+		f.database.inbox.enqueue(tx, {
+			messageId: ownAccepted,
+			originKey: sessionKey,
+			originRefJson: JSON.stringify(sessionOrigin),
+			body: "own accepted",
+		});
+		f.database.inbox.enqueue(tx, {
+			messageId: otherAccepted,
+			originKey: otherKey,
+			originRefJson: JSON.stringify(otherOrigin),
+			body: "other accepted",
+		});
+		f.database.inbox.enqueue(tx, {
+			messageId: crossAccepted,
+			originKey: sessionKey,
+			originRefJson: JSON.stringify(sessionOrigin),
+			body: "session accepted",
+		});
+		f.database.inbox.contextRecord(tx, {
+			messageId: otherLegacy,
+			originKey: otherKey,
+			body: "other legacy context",
+		});
+	});
+	f.database.inbox.recordChatDeclinedReceipt("discord", otherDeclined, otherKey);
+	f.database.inbox.recordChatDeclinedReceipt("discord", crossAccepted, otherKey);
+	f.database.inbox.recordChatGatePending("discord", otherPending, otherKey);
+	f.database.core.metaSet("discord-swept:" + otherSwept, otherKey);
+	f.database.core.metaSet("chat-legacy-context-floor", "1000");
+	expect(f.database.inbox.inboundDisposition("discord", otherAccepted, otherKey)).toBe("accepted");
+	expect(f.database.inbox.inboundDisposition("discord", otherAccepted, sessionKey)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", otherDeclined, otherKey)).toBe("declined");
+	expect(f.database.inbox.inboundDisposition("discord", otherDeclined, sessionKey)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", otherSwept, otherKey)).toBe("accepted");
+	expect(f.database.inbox.inboundDisposition("discord", otherSwept, sessionKey)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", crossAccepted, otherKey)).toBe("declined");
+	expect(f.database.inbox.inboundDisposition("discord", crossAccepted, sessionKey)).toBe("accepted");
+	expect(f.database.inbox.chatDeclinedReceipt("discord", crossAccepted)).toBe(otherKey);
+	expect(f.database.inbox.chatGatePending("discord", otherPending, otherKey)).toBe(true);
+	expect(f.database.inbox.chatGatePending("discord", otherPending, sessionKey)).toBe(false);
+	expect(f.database.inbox.legacyContextMessage("discord", otherLegacy, otherKey)).toBe(true);
+	expect(f.database.inbox.legacyContextMessage("discord", otherLegacy, sessionKey)).toBe(false);
+	// Discord thread starters belong to their parent channel and their own thread origin.
+	const rootChannelOrigin = { platform: "discord", kind: "channel", conversationId: "root-channel" } as const;
+	const rootMessageId = "100000000000000019";
+	const rootThreadOrigin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: rootMessageId,
+		parentId: "root-channel",
+	} as const;
+	const rootChannelKey = originKey(rootChannelOrigin);
+	const rootThreadKey = originKey(rootThreadOrigin);
+	const threadAcceptedId = "100000000000000020";
+	const threadAcceptedOrigin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: threadAcceptedId,
+		parentId: "root-channel",
+	} as const;
+	const threadAcceptedKey = originKey(threadAcceptedOrigin);
+	f.database.transaction((tx) => {
+		f.database.inbox.enqueue(tx, {
+			messageId: rootMessageId,
+			originKey: rootChannelKey,
+			originRefJson: JSON.stringify(rootChannelOrigin),
+			body: "root accepted",
+		});
+		f.database.inbox.enqueue(tx, {
+			messageId: threadAcceptedId,
+			originKey: threadAcceptedKey,
+			originRefJson: JSON.stringify(threadAcceptedOrigin),
+			body: "thread root accepted",
+		});
+	});
+	f.database.inbox.recordChatDeclinedReceipt("discord", threadAcceptedId, rootChannelKey);
+	expect(f.database.inbox.chatDeclinedReceipt("discord", threadAcceptedId)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", rootMessageId, rootThreadKey)).toBe("accepted");
+	expect(f.database.inbox.inboundDisposition("discord", rootMessageId, sessionKey)).toBeUndefined();
+	expect(f.database.inbox.inboundDisposition("discord", threadAcceptedId, rootChannelKey)).toBe("accepted");
+	expect(f.database.inbox.inboundDisposition("discord", threadAcceptedId, threadAcceptedKey)).toBe("accepted");
+	const rootDeclinedId = "100000000000000021";
+	const rootDeclinedThreadKey = originKey({
+		platform: "discord",
+		kind: "thread",
+		conversationId: rootDeclinedId,
+		parentId: "root-channel",
+	});
+	f.database.inbox.recordChatDeclinedReceipt("discord", rootDeclinedId, rootChannelKey);
+	expect(f.database.inbox.inboundDisposition("discord", rootDeclinedId, rootDeclinedThreadKey)).toBe("declined");
+	expect(f.database.inbox.inboundDisposition("discord", rootDeclinedId, sessionKey)).toBeUndefined();
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `disposition-scope-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectWithHello = async (payload: Record<string, unknown>) => {
+		const client = await connect(f.config.socketPath);
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], ...payload },
+		});
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const sessionClient = await connectWithHello({
+		sessionToken: sessionPrincipalToken(f.database, sessionKey, 0),
+		adapter: { platform: "discord", threadRootReconciliation: true },
+	});
+	const adapterClient = await connectWithHello({
+		adapter: { platform: "discord", threadRootReconciliation: true },
+	});
+	const engagement = { mentioned: true, group: true, authorId: "human" };
+	try {
+		const recovery = await request(sessionClient, "gateway.adapterRecovery", {
+			platform: "discord",
+			complete: false,
+			messageIds: [otherAccepted, otherDeclined],
+		});
+		expect(recovery).toMatchObject({ error: { code: "unauthorized" } });
+		const ownPreflight = await request(sessionClient, "chat.preflight", {
+			origin: sessionOrigin,
+			messageId: ownAccepted,
+			engagement,
+		});
+		expect(ownPreflight).toMatchObject({ result: { engaged: true, duplicate: true } });
+		const crossPreflight = await request(sessionClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherAccepted,
+			engagement,
+		});
+		expect(crossPreflight).toMatchObject({ error: { code: "unauthorized" } });
+		const adapterEvidence = await request(adapterClient, "gateway.adapterRecovery", {
+			platform: "discord",
+			complete: false,
+			messageIds: [otherAccepted, otherDeclined, otherLegacy],
+		});
+		expect(adapterEvidence).toMatchObject({
+			result: {
+				recorded: true,
+				acceptedMessageIds: [otherAccepted],
+				declinedMessageIds: [otherDeclined],
+				legacyContextMessageIds: [otherLegacy],
+			},
+		});
+		const adapterPreflight = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherAccepted,
+			engagement,
+		});
+		expect(adapterPreflight).toMatchObject({ result: { engaged: true, duplicate: true } });
+		const control = await request(sessionClient, "chat.preflight", {
+			origin: sessionOrigin,
+			messageId: controlMessage,
+			engagement,
+		});
+		expect(control?.result).toEqual({ engaged: true });
+		// A cross-origin messageId must not disclose accepted, declined, swept, pending-gate,
+		// or legacy-context evidence through the caller's own origin, for either a session
+		// principal or an adapter.
+		for (const messageId of [otherAccepted, otherDeclined, otherSwept, otherPending, otherLegacy]) {
+			const sessionCross = await request(sessionClient, "chat.preflight", {
+				origin: sessionOrigin,
+				messageId,
+				engagement,
+			});
+			expect(sessionCross?.result).toEqual({ engaged: true });
+			const adapterCross = await request(adapterClient, "chat.preflight", {
+				origin: sessionOrigin,
+				messageId,
+				engagement,
+			});
+			expect(adapterCross?.result).toEqual({ engaged: true });
+		}
+		const adapterCrossOrigin = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: ownAccepted,
+			engagement,
+		});
+		expect(adapterCrossOrigin?.result).toEqual({ engaged: true });
+		const adapterDeclined = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherDeclined,
+			engagement,
+		});
+		expect(adapterDeclined?.result).toEqual({ engaged: false });
+		const adapterSwept = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherSwept,
+			engagement,
+		});
+		expect(adapterSwept).toMatchObject({ result: { engaged: true, duplicate: true } });
+		const adapterPending = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherPending,
+			engagement,
+		});
+		expect(adapterPending?.result).toEqual({ engaged: false });
+		const adapterLegacy = await request(adapterClient, "chat.preflight", {
+			origin: otherOrigin,
+			messageId: otherLegacy,
+			engagement,
+		});
+		expect(adapterLegacy?.result).toEqual({ engaged: false });
+		expect(f.database.inbox.chatGatePending("discord", otherPending, otherKey)).toBe(true);
+		// chat.send must also ignore another origin's disposition evidence instead of
+		// returning its declined/gate/legacy outcome or clearing its pending marker.
+		const crossPendingSend = await request(sessionClient, "chat.send", {
+			origin: sessionOrigin,
+			messageId: otherPending,
+			text: "cross pending",
+			engagement,
+		});
+		expect(crossPendingSend?.result).toMatchObject({ engaged: true, turnId: expect.any(String) });
+		expect(f.database.inbox.chatGatePending("discord", otherPending, otherKey)).toBe(true);
+		const crossDeclinedSend = await request(sessionClient, "chat.send", {
+			origin: sessionOrigin,
+			messageId: otherDeclined,
+			text: "cross declined",
+			engagement,
+		});
+		expect(crossDeclinedSend?.result).toMatchObject({ engaged: true, turnId: expect.any(String) });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", otherDeclined)).toBe(otherKey);
+		const crossLegacyImage = await request(sessionClient, "chat.send", {
+			origin: sessionOrigin,
+			messageId: otherLegacy,
+			text: "cross legacy image",
+			images: [await makePromptImage()],
+			engagement,
+		});
+		expect(crossLegacyImage?.result).toMatchObject({ engaged: true, turnId: expect.any(String) });
+		expect(f.database.inbox.contextRowByMessage(otherKey, otherLegacy)).toBeDefined();
+		expect(f.database.inbox.chatDeclinedReceipt("discord", otherLegacy)).toBeUndefined();
+	} finally {
+		sessionClient.close();
+		adapterClient.close();
+	}
+});
+
+test("chat.send cannot persist a declined receipt for an origin outside the connection's binding", async () => {
+	const f = await workSocketFixture();
+	const sessionOrigin = { platform: "discord", kind: "channel", conversationId: "session-owned" } as const;
+	const otherOrigin = { platform: "discord", kind: "channel", conversationId: "other-owned" } as const;
+	const sessionKey = originKey(sessionOrigin);
+	const otherKey = originKey(otherOrigin);
+	await f.port.bind({ originKey: sessionKey, epoch: 0, repo: directory });
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `context-auth-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectWithHello = async (payload: Record<string, unknown>) => {
+		const client = await connect(f.config.socketPath);
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], ...payload },
+		});
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const sessionClient = await connectWithHello({ sessionToken: sessionPrincipalToken(f.database, sessionKey, 0) });
+	const adapterClient = await connectWithHello({ adapter: { platform: "discord" } });
+	const engagement = { mentioned: true, group: true, authorId: "human", contextOnly: true };
+	try {
+		const crossMessage = "100000000000000021";
+		const cross = await request(sessionClient, "chat.send", {
+			origin: otherOrigin,
+			messageId: crossMessage,
+			text: "for another origin",
+			engagement,
+		});
+		expect(cross).toMatchObject({ error: { code: "unauthorized" } });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", crossMessage)).toBeUndefined();
+		expect(f.database.inbox.contextRowByMessage(otherKey, crossMessage)).toBeUndefined();
+		expect(f.database.inbox.inboundEvidence("discord", [crossMessage])).toEqual({
+			acceptedMessageIds: [],
+			declinedMessageIds: [],
+			legacyContextMessageIds: [],
+		});
+		// A declined image writes the same receipt without contextOnly.
+		const crossImage = await request(sessionClient, "chat.send", {
+			origin: otherOrigin,
+			messageId: crossMessage,
+			text: "image for another origin",
+			images: [await makePromptImage()],
+			engagement: { mentioned: false, group: true, authorId: "human" },
+		});
+		expect(crossImage).toMatchObject({ error: { code: "unauthorized" } });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", crossMessage)).toBeUndefined();
+		expect(f.database.inbox.contextRowByMessage(otherKey, crossMessage)).toBeUndefined();
+		const ownMessage = "100000000000000022";
+		const own = await request(sessionClient, "chat.send", {
+			origin: sessionOrigin,
+			messageId: ownMessage,
+			text: "own origin context",
+			engagement,
+		});
+		expect(own).toMatchObject({ result: { turnId: null, engaged: false } });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", ownMessage)).toBe(sessionKey);
+		const crossPlatform = "100000000000000023";
+		const slackOrigin = { platform: "slack", kind: "channel", conversationId: "chan" } as const;
+		const adapterCross = await request(adapterClient, "chat.send", {
+			origin: slackOrigin,
+			messageId: crossPlatform,
+			text: "other platform",
+			engagement,
+		});
+		expect(adapterCross).toMatchObject({ error: { code: "unauthorized" } });
+		expect(f.database.inbox.chatDeclinedReceipt("slack", crossPlatform)).toBeUndefined();
+		expect(f.database.inbox.contextRowByMessage(originKey(slackOrigin), crossPlatform)).toBeUndefined();
+		const adapterOwnMessage = "100000000000000024";
+		const adapterOwn = await request(adapterClient, "chat.send", {
+			origin: otherOrigin,
+			messageId: adapterOwnMessage,
+			text: "declared platform context",
+			engagement,
+		});
+		expect(adapterOwn).toMatchObject({ result: { turnId: null, engaged: false } });
+		expect(f.database.inbox.chatDeclinedReceipt("discord", adapterOwnMessage)).toBe(otherKey);
+	} finally {
+		sessionClient.close();
+		adapterClient.close();
+	}
+});
+
+test("tokenless untyped callers cannot persist non-loopback decline receipts", async () => {
+	const f = await workSocketFixture();
+	const origin = { platform: "discord", kind: "channel", conversationId: "untyped-receipt" } as const;
+	const key = originKey(origin);
+	let sequence = 0;
+	const request = async (verb: string, params: unknown) => {
+		const id = `untyped-receipt-${sequence++}`;
+		f.client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(f.client.frames, id);
+		return f.client.frames.find((frame) => frame.id === id);
+	};
+	const contextOnlyMessage = "100000000000000031";
+	const contextOnly = await request("chat.send", {
+		origin,
+		messageId: contextOnlyMessage,
+		text: "untyped context",
+		engagement: { mentioned: true, group: true, authorId: "human", contextOnly: true },
+	});
+	expect(contextOnly).toMatchObject({ error: { code: "unauthorized" } });
+	expect(f.database.inbox.chatDeclinedReceipt("discord", contextOnlyMessage)).toBeUndefined();
+	expect(f.database.inbox.contextRowByMessage(key, contextOnlyMessage)).toBeUndefined();
+	expect(f.database.inbox.inboundEvidence("discord", [contextOnlyMessage])).toEqual({
+		acceptedMessageIds: [],
+		declinedMessageIds: [],
+		legacyContextMessageIds: [],
+	});
+	const imageMessage = "100000000000000032";
+	const image = await makePromptImage();
+	const imageReplay = await request("chat.send", {
+		origin,
+		messageId: imageMessage,
+		text: "untyped image",
+		images: [image],
+		engagement: { mentioned: false, group: true, authorId: "human" },
+	});
+	expect(imageReplay).toMatchObject({ error: { code: "unauthorized" } });
+	expect(f.database.inbox.chatDeclinedReceipt("discord", imageMessage)).toBeUndefined();
+	expect(f.database.inbox.contextRowByMessage(key, imageMessage)).toBeUndefined();
+	expect(f.database.inbox.inboundEvidence("discord", [imageMessage])).toEqual({
+		acceptedMessageIds: [],
+		declinedMessageIds: [],
+		legacyContextMessageIds: [],
+	});
+});
+
 test("unauthorized direct messages cannot invoke /new or /model", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-command-auth-"));
 	const config: GatewayConfig = {
@@ -2000,12 +2410,80 @@ test("unauthorized direct messages cannot invoke /new or /model", async () => {
 		verb: "chat.send",
 		params: { origin, text: "/new", engagement },
 	});
-	await waitFor(client.frames, 3);
-	expect(client.frames.filter((frame) => frame.type === "response" && frame.result?.engaged === false)).toHaveLength(2);
+	const image = await makePromptImage();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "model-image",
+		verb: "chat.send",
+		params: {
+			origin,
+			text: "/model set forbidden\n[image · photo.png]",
+			images: [image],
+			engagement,
+		},
+	});
+	await waitFor(client.frames, 4);
+	expect(client.frames.filter((frame) => frame.type === "response" && frame.result?.engaged === false)).toHaveLength(3);
 	expect(sessionPort.binds).toEqual([]);
 	expect(database.bindings.getSessionRecord("discord/dm/private/peer=intruder")).toBeUndefined();
 	expect(database.bindings.modelGet("discord/dm/private/peer=intruder")).toBeUndefined();
 	client.close();
+});
+
+test("an authorized control command with prompt images is rejected as invalid params", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-command-image-auth-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		const origin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" };
+		const engagement = { mentioned: false, group: false, authorId: "owner" };
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		for (const [index, text] of [
+			"/model set forbidden\n[image · photo.png]",
+			"/new\n[image · photo.png]",
+			"/reset\n[image · photo.png]",
+			"/restart\n[image · photo.png]",
+		].entries()) {
+			const id = `owner-command-image-${index}`;
+			client.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "chat.send",
+				params: {
+					origin,
+					text,
+					images: [await makePromptImage()],
+					engagement,
+				},
+			});
+			await waitFrame(client.frames, id);
+			expect(client.frames.find((frame) => frame.id === id)).toMatchObject({
+				type: "error",
+				error: { code: "invalid_params" },
+			});
+		}
+		expect(sessionPort.sends).toHaveLength(0);
+		client.close();
+	} finally {
+		client.close();
+	}
 });
 
 test("a mention-less /new inside an engaged thread is authorised", async () => {
@@ -6410,7 +6888,9 @@ test("control tokens never leak: a silence token inside a preamble silences, and
 	expect(messages.map((m: any) => m.text)).toEqual(["This is a real bug report. 알겠고 인정"]);
 	expect(messages[0].replyToMessageId).toBe("1544704223634260038");
 });
-async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
+async function workSocketFixture(
+	options: { secretGuard?: SecretGuard; channels?: GatewayConfig["channels"]; autoRespond?: boolean } = {},
+) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-async-socket-"));
 	const target = { platform: "discord" as const, kind: "channel" as const, conversationId: "results" };
 	const config: GatewayConfig = {
@@ -6423,9 +6903,13 @@ async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
 		logVerbosity: "info",
 		work: { maxLanes: 2 },
 		ownerTarget: { origin: target },
+		...(options.channels ? { channels: options.channels } : {}),
 	};
 	const database = await Store.open(config.dbPath);
-	const port = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	const port = new ScriptedSessionPort({
+		onBind: (input) => bindWorkFixture(input.originKey, input.epoch),
+		...(options.autoRespond ? { onSend: (input, port) => port.complete(input.opRef, "ok") } : {}),
+	});
 	attachTestBrokerOwnership(database, port, join(directory, "agent"));
 	let openAtShutdown = -1;
 	server = await startUnixServer({

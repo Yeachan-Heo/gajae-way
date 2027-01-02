@@ -71,6 +71,13 @@ export interface AdapterOwnersResult {
  * without releasing the hold and returns one frame-bounded page of pending
  * roots; pass the previous result's `nextCursor` back as `cursor` until
  * `nextCursor` is absent. A failed or replaced query page is not completion.
+ *
+ * An adapter may also query durable legacy-acknowledgement evidence for a bounded
+ * batch of platform message ids (`messageIds`) when reconciling a cursor written
+ * before accepted/context-only dispositions were recorded. Ids with an accepted
+ * inbound row or completion identity marker are returned in `acceptedMessageIds`;
+ * pre-receipt context-only rows are reported in `legacyContextMessageIds` after
+ * accepted and declined evidence.
  */
 export interface AdapterRecoveryParams {
 	readonly platform: string;
@@ -80,7 +87,18 @@ export interface AdapterRecoveryParams {
 	 * Only valid with `complete: false` on a coordinating Discord connection.
 	 */
 	readonly cursor?: string;
+	/**
+	 * Candidate legacy acknowledgement ids to classify against durable accepted,
+	 * declined, and pre-receipt context evidence in precedence order. At most
+	 * ADAPTER_RECOVERY_EVIDENCE_MAX_IDS; read-only query mode, so it requires
+	 * `complete: false` and cannot be combined with `cursor`. No pending-root page
+	 * or completion hold is returned/released for this mode.
+	 */
+	readonly messageIds?: readonly string[];
 }
+
+/** Maximum ids one gateway.adapterRecovery evidence query accepts. */
+export const ADAPTER_RECOVERY_EVIDENCE_MAX_IDS = 500;
 
 /** A startup-held legacy Discord parent-channel root still awaiting thread reconciliation. */
 export interface PendingLegacyThreadRoot {
@@ -99,6 +117,25 @@ export interface AdapterRecoveryResult {
 	readonly pendingThreadRoots?: readonly PendingLegacyThreadRoot[];
 	/** Last message id in this page when more pending roots remain; `cursor` for the next query. */
 	readonly nextCursor?: string;
+	/**
+	 * Subset of `messageIds` with durable accepted-inbound evidence in this
+	 * gateway database. Present only when `messageIds` was queried.
+	 */
+	readonly acceptedMessageIds?: readonly string[];
+	/**
+	 * Subset of `messageIds` with a durable declined receipt and no durable accepted
+	 * inbound/swept evidence in this gateway database (accepted identity outranks a
+	 * conflicting decline receipt, so an id is never listed in both). Present only
+	 * when `messageIds` was queried.
+	 */
+	readonly declinedMessageIds?: readonly string[];
+	/**
+	 * Subset of `messageIds` with a pre-decline-receipt context row in this gateway
+	 * database and no durable accepted/swept or declined evidence (accepted identity
+	 * outranks legacy context, and an explicit decline receipt is reported instead,
+	 * so the evidence sets stay disjoint). Present only when `messageIds` was queried.
+	 */
+	readonly legacyContextMessageIds?: readonly string[];
 }
 
 /**
@@ -144,6 +181,14 @@ export interface GatewayStatusResult {
 	readonly restartHistory?: readonly GatewayRestartRecord[];
 	/** Functional health when reported; older gateways may omit this additive field. */
 	readonly readiness?: GatewayReadinessResult;
+	/**
+	 * Identity of the gateway database file this process opened (`dev:ino`). A change
+	 * between status polls means an operator replaced the file (the supported restore
+	 * path swaps it), so durable client cursors written against the previous database
+	 * may now skip messages. Absent on older gateways and when the file cannot be
+	 * stat'ed.
+	 */
+	readonly database?: { readonly identity: string };
 	/** Session census (grows in later phases). */
 	readonly sessions: { readonly active: number };
 	/** Delivery ledger health (P1+). */
@@ -290,14 +335,22 @@ export interface PromptImage {
 	readonly mimeType: "image/jpeg";
 }
 
-/** Read-only engagement check before preparing inbound media; does not reserve admission. */
+/**
+ * Engagement check before preparing inbound media; does not reserve admission. A negative
+ * non-loopback result with a messageId persists a durable decline receipt before responding.
+ */
 export interface ChatPreflightParams {
 	readonly origin: OriginRef;
 	readonly engagement?: EngagementContext;
+	/** Platform message id, when known, so accepted inbound/swept evidence outranks decline receipts. */
+	readonly messageId?: string;
 }
 
 export interface ChatPreflightResult {
+	/** True when this id may proceed as an engaged turn, including an already-accepted duplicate. */
 	readonly engaged: boolean;
+	/** The id already has durable accepted inbound or swept evidence; never classify it as declined. */
+	readonly duplicate?: boolean;
 }
 
 /** One earlier message attached to a trigger as read-only reference history. */
@@ -399,6 +452,13 @@ export interface ChatSendResult {
 	 */
 	readonly turnId: string | null;
 	readonly engaged: boolean;
+	/**
+	 * True when the id already had durable accepted inbound or swept evidence and
+	 * this response only acknowledged that duplicate. Context-only ingestion
+	 * reports `engaged:false` with `duplicate:true` so it is not mistaken for a
+	 * fresh turn; normal duplicate sends retain `engaged:true` without this field.
+	 */
+	readonly duplicate?: boolean;
 }
 
 export interface ChatMessagePayload {

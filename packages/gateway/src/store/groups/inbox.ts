@@ -117,6 +117,55 @@ export const CONVERSATION_DIFF_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 export const CONVERSATION_CONTEXT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const RETENTION_BATCH_ROWS = 500;
+const CHAT_DECLINED_RECEIPT_PREFIX = "chat-declined:";
+const CHAT_GATE_PENDING_PREFIX = "chat-gate-pending:";
+const LEGACY_CONTEXT_FLOOR_KEY = "chat-legacy-context-floor";
+
+function parseChatDeclinedReceipt(
+	raw: string | undefined,
+): { readonly originKey: string; readonly recordedAt: number } | undefined {
+	if (raw === undefined) return undefined;
+	try {
+		const parsed = JSON.parse(raw) as { originKey?: unknown; recordedAt?: unknown };
+		if (typeof parsed.originKey !== "string" || typeof parsed.recordedAt !== "number") return undefined;
+		return { originKey: parsed.originKey, recordedAt: parsed.recordedAt };
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Origin keys whose evidence describes the same platform message as `originKey`.
+ * Discord thread starters are visible as their parent-channel root and as the
+ * thread origin whose conversation id is the starter's message id.
+ */
+function dispositionOriginKeys(originKey: string, messageId: string): readonly string[] {
+	const keys = [originKey];
+	let origin: ReturnType<typeof parseOriginKey>;
+	try {
+		origin = parseOriginKey(originKey);
+	} catch {
+		return keys;
+	}
+	if (origin.platform !== "discord") return keys;
+	if (origin.kind === "thread" && origin.parentId && origin.conversationId === messageId) {
+		try {
+			keys.push(formatOriginKey({ platform: "discord", kind: "channel", conversationId: origin.parentId }));
+		} catch {}
+	} else if (origin.kind === "channel") {
+		try {
+			keys.push(
+				formatOriginKey({
+					platform: "discord",
+					kind: "thread",
+					conversationId: messageId,
+					parentId: origin.conversationId,
+				}),
+			);
+		} catch {}
+	}
+	return keys;
+}
 
 export interface ConversationContextRow {
 	readonly message_id: string;
@@ -181,6 +230,170 @@ export class InboxGroup {
 		return this.#core.metaGet(`discord-swept:${messageId}`);
 	}
 
+	/**
+	 * Durable per-message decline receipt. Once a message was declined (or explicitly
+	 * ingested as context-only), replay under a later policy must stay declined instead
+	 * of opening the turn it was denied before. Kept alongside the swept-record identity
+	 * evidence, independent of message bodies and inbox retention.
+	 */
+	chatDeclinedReceipt(platform: string, messageId: string, now = Date.now()): string | undefined {
+		const key = `${CHAT_DECLINED_RECEIPT_PREFIX}${platform}:${messageId}`;
+		const receipt = parseChatDeclinedReceipt(this.#core.metaGet(key));
+		if (receipt === undefined) return undefined;
+		if (now - receipt.recordedAt > HISTORY_RETENTION_MS) {
+			this.#core.metaDelete(key);
+			return undefined;
+		}
+		return receipt.originKey;
+	}
+
+	/**
+	 * True when the id already has durable accepted inbound or swept identity evidence
+	 * for this origin (including a Discord thread-root alias). A later context-only
+	 * decline receipt must never supersede it.
+	 */
+	acceptedInboundEvidence(platform: string, messageId: string, originKey: string): boolean {
+		const keys = dispositionOriginKeys(originKey, messageId).filter((key) => key.startsWith(`${platform}/`));
+		if (keys.length === 0) return false;
+		const placeholders = keys.map(() => "?").join(", ");
+		const row = this.#db
+			.prepare(
+				`SELECT 1 FROM inbound_messages WHERE message_id = ? AND source = 'platform' AND origin_key IN (${placeholders}) LIMIT 1`,
+			)
+			.get(messageId, ...keys);
+		if (row !== null) return true;
+		if (platform === "discord") {
+			const swept = this.discordSweptOrigin(messageId);
+			return swept !== undefined && keys.includes(swept);
+		}
+		if (platform === "slack") return this.slackSweptOrigin(messageId) === originKey;
+		return false;
+	}
+
+	/**
+	 * Single-id classification authority scoped to one origin (including Discord
+	 * thread-root aliases): accepted identity outranks a decline receipt, and evidence
+	 * belonging to another origin is never disclosed.
+	 */
+	inboundDisposition(platform: string, messageId: string, originKey: string): "accepted" | "declined" | undefined {
+		if (this.acceptedInboundEvidence(platform, messageId, originKey)) return "accepted";
+		const receipt = this.chatDeclinedReceipt(platform, messageId);
+		if (
+			receipt !== undefined &&
+			dispositionOriginKeys(originKey, messageId)
+				.filter((key) => key.startsWith(`${platform}/`))
+				.includes(receipt)
+		)
+			return "declined";
+		return undefined;
+	}
+
+	recordChatDeclinedReceipt(platform: string, messageId: string, originKey: string, now = Date.now()): void {
+		if (this.acceptedInboundEvidence(platform, messageId, originKey)) return;
+		// Declined receipts are per-message evidence. Never let a caller from an unrelated
+		// origin overwrite an existing receipt (or refresh its provenance); an equivalent
+		// Discord thread-starter alias is already covered by dispositionOriginKeys.
+		if (this.chatDeclinedReceipt(platform, messageId, now) !== undefined) return;
+		this.#core.metaSet(
+			`${CHAT_DECLINED_RECEIPT_PREFIX}${platform}:${messageId}`,
+			JSON.stringify({ originKey, recordedAt: now }),
+		);
+	}
+
+	/**
+	 * Fail-closed per-message marker held while the pre-turn gate judges an engaged
+	 * image. One left behind by a crash keeps replay from promoting the id.
+	 */
+	chatGatePending(platform: string, messageId: string, originKey: string): boolean {
+		const raw = this.#core.metaGet(`${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`);
+		if (raw === undefined) return false;
+		const parsed = parseChatDeclinedReceipt(raw);
+		if (parsed === undefined) return true;
+		return dispositionOriginKeys(originKey, messageId).includes(parsed.originKey);
+	}
+
+	recordChatGatePending(platform: string, messageId: string, originKey: string, now = Date.now()): void {
+		this.#core.metaSet(
+			`${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`,
+			JSON.stringify({ originKey, recordedAt: now }),
+		);
+	}
+
+	clearChatGatePending(platform: string, messageId: string, originKey: string): void {
+		const key = `${CHAT_GATE_PENDING_PREFIX}${platform}:${messageId}`;
+		const parsed = parseChatDeclinedReceipt(this.#core.metaGet(key));
+		if (parsed === undefined) return;
+		if (!dispositionOriginKeys(originKey, messageId).includes(parsed.originKey)) return;
+		this.#core.metaDelete(key);
+	}
+
+	/**
+	 * Remember, once per database, which context rows predate durable decline receipts.
+	 * Later rows need no guess: this version writes a receipt with every declined image.
+	 */
+	markLegacyContextFloor(): void {
+		const { floor } = this.#db
+			.prepare("SELECT COALESCE(MAX(context_row_id), 0) AS floor FROM conversation_context")
+			.get() as { floor: number };
+		this.#core.metaInsert(LEGACY_CONTEXT_FLOOR_KEY, String(floor));
+	}
+
+	/**
+	 * Whether the id has a context row from before durable decline receipts. Such a row
+	 * may be a declined image whose acknowledgement was lost, so an image replay must not
+	 * promote it. Check accepted and declined evidence first.
+	 */
+	legacyContextMessage(platform: string, messageId: string, originKey: string): boolean {
+		const floor = Number(this.#core.metaGet(LEGACY_CONTEXT_FLOOR_KEY) ?? 0);
+		const keys = dispositionOriginKeys(originKey, messageId).filter((key) => key.startsWith(`${platform}/`));
+		if (keys.length === 0) return false;
+		const placeholders = keys.map(() => "?").join(", ");
+		return (
+			this.#db
+				.prepare(
+					`SELECT 1 FROM conversation_context WHERE message_id = ? AND origin_key IN (${placeholders}) AND context_row_id <= ? LIMIT 1`,
+				)
+				.get(messageId, ...keys, floor) !== null
+		);
+	}
+
+	sweepChatDeclinedReceipts(cutoffIso: string, batch: number): { readonly removed: number; readonly more: boolean } {
+		const cutoff = Date.parse(cutoffIso);
+		if (!Number.isFinite(cutoff) || batch <= 0) return { removed: 0, more: false };
+		// The JSON predicate runs in SQL so key discovery is bounded by the batch instead
+		// of materializing the whole key range every sweep, for both decline receipts and
+		// unresolved pending-gate markers.
+		const sweepRange = (start: string, end: string, limit: number) => {
+			const rows = this.#db
+				.prepare(
+					`SELECT key FROM meta
+					WHERE key >= ? AND key < ?
+						AND CASE WHEN json_valid(value) THEN
+							CASE WHEN json_type(value, '$.originKey') = 'text'
+								AND json_type(value, '$.recordedAt') IN ('integer', 'real')
+							THEN json_extract(value, '$.recordedAt') END
+						END < ?
+					ORDER BY key LIMIT ?`,
+				)
+				.all(start, end, cutoff, limit + 1) as Array<{ key: string }>;
+			let removed = 0;
+			for (const { key } of rows) {
+				if (removed >= limit) break;
+				const parsed = parseChatDeclinedReceipt(this.#core.metaGet(key));
+				if (parsed === undefined || parsed.recordedAt >= cutoff) continue;
+				this.#core.metaDelete(key);
+				removed++;
+			}
+			return { removed, more: rows.length > limit };
+		};
+		const declined = sweepRange(CHAT_DECLINED_RECEIPT_PREFIX, "chat-declined;", batch);
+		const pending =
+			declined.removed < batch
+				? sweepRange(CHAT_GATE_PENDING_PREFIX, "chat-gate-pending;", batch - declined.removed)
+				: { removed: 0, more: false };
+		return { removed: declined.removed + pending.removed, more: declined.more || pending.more };
+	}
+
 	slackSweptOrigin(messageId: string): string | undefined {
 		return this.#core.metaGet(`slack-swept:${messageId}`);
 	}
@@ -213,6 +426,65 @@ export class InboxGroup {
 				)
 				.get(messageId, originKey) !== null
 		);
+	}
+
+	/**
+	 * Durable legacy-acknowledgement evidence for candidate ids in this database:
+	 * accepted inbound rows or completion identity markers left when a completed
+	 * platform row was swept are accepted evidence; declined receipts are reported
+	 * separately. Pre-receipt context rows are positive context-only evidence too,
+	 * but accepted identity outranks them and an explicit decline receipt is reported
+	 * instead so the three sets stay disjoint. Ids with no evidence belong to none.
+	 */
+	inboundEvidence(
+		platform: string,
+		messageIds: readonly string[],
+	): {
+		readonly acceptedMessageIds: string[];
+		readonly declinedMessageIds: string[];
+		readonly legacyContextMessageIds: string[];
+	} {
+		if (messageIds.length === 0) return { acceptedMessageIds: [], declinedMessageIds: [], legacyContextMessageIds: [] };
+		const placeholders = messageIds.map(() => "?").join(", ");
+		const rows = this.#db
+			.prepare(
+				`SELECT DISTINCT message_id FROM inbound_messages WHERE message_id IN (${placeholders}) AND source = 'platform' AND origin_key LIKE ?`,
+			)
+			.all(...messageIds, `${platform}/%`) as Array<{ message_id: string }>;
+		const accepted = new Set(rows.map((row) => row.message_id));
+		const legacyFloor = Number(this.#core.metaGet(LEGACY_CONTEXT_FLOOR_KEY) ?? 0);
+		const legacyContext = new Set<string>();
+		if (Number.isFinite(legacyFloor) && legacyFloor > 0) {
+			const contextRows = this.#db
+				.prepare(
+					`SELECT DISTINCT message_id FROM conversation_context WHERE message_id IN (${placeholders}) AND origin_key LIKE ? AND context_row_id <= ?`,
+				)
+				.all(...messageIds, `${platform}/%`, legacyFloor) as Array<{ message_id: string }>;
+			for (const row of contextRows) legacyContext.add(row.message_id);
+		}
+		const acceptedMessageIds: string[] = [];
+		const declinedMessageIds: string[] = [];
+		const legacyContextMessageIds: string[] = [];
+		for (const messageId of messageIds) {
+			const swept =
+				platform === "discord"
+					? this.discordSweptOrigin(messageId)
+					: platform === "slack"
+						? this.slackSweptOrigin(messageId)
+						: undefined;
+			// Accepted identity outranks a decline receipt: a context-only receipt
+			// written against an already-accepted id must not erase the accepted turn.
+			if (accepted.has(messageId) || swept !== undefined) {
+				acceptedMessageIds.push(messageId);
+				continue;
+			}
+			if (this.chatDeclinedReceipt(platform, messageId) !== undefined) {
+				declinedMessageIds.push(messageId);
+				continue;
+			}
+			if (legacyContext.has(messageId)) legacyContextMessageIds.push(messageId);
+		}
+		return { acceptedMessageIds, declinedMessageIds, legacyContextMessageIds };
 	}
 
 	/** One inbound row by global message id, including the claim fences a retry must respect. */
@@ -2070,7 +2342,11 @@ export class InboxGroup {
 		);
 	}
 
-	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
+	sweep(
+		tx: WriteTx,
+		cutoffs: { historyCutoff: string; batch: number },
+	): { readonly deleted: number; readonly receipts: number; readonly more: boolean } {
+		const receipts = this.sweepChatDeclinedReceipts(cutoffs.historyCutoff, cutoffs.batch);
 		const deleted = this.#db
 			.prepare(
 				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.request_id = inbound_messages.message_id AND a.state = 'open') AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
@@ -2104,7 +2380,11 @@ export class InboxGroup {
 				}
 			}
 		}
-		return deleted.length;
+		return {
+			deleted: deleted.length,
+			receipts: receipts.removed,
+			more: deleted.length >= cutoffs.batch || receipts.removed >= cutoffs.batch || receipts.more,
+		};
 	}
 
 	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string, dedupeKey?: string): void {

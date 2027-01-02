@@ -599,7 +599,7 @@ test("a pruned base-version Slack /monitor row is still not replayed as a monito
 				}),
 			).toBe(true);
 			database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
-			expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+			expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 }).deleted).toBe(1);
 		});
 		expect(database.inbox.messageExists(messageId)).toBe(false);
 		const response = await request("legacy-pruned", "chat.send", {
@@ -637,7 +637,7 @@ test("a base-swept Slack message with no durable marker is not replayed as a mon
 				}),
 			).toBe(true);
 			database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
-			expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+			expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 }).deleted).toBe(1);
 		});
 		// The base-version sweep deleted completed Slack rows without writing a marker.
 		database.core.metaDelete(`slack-swept:${messageId}`);
@@ -690,7 +690,7 @@ test("a pruned base-version Discord /monitor row is not replayed as a monitor mu
 					}),
 				).toBe(true);
 				database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
-				expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+				expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 }).deleted).toBe(1);
 			});
 			expect(database.inbox.messageExists(messageId)).toBe(false);
 			expect(database.inbox.discordSweptOrigin(messageId)).toBe(legacyKey);
@@ -733,7 +733,7 @@ test("a pruned Discord thread-starter /monitor row is not replayed in its parent
 					}),
 				).toBe(true);
 				database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
-				expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+				expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 }).deleted).toBe(1);
 			});
 			expect(database.inbox.messageExists(messageId)).toBe(false);
 			expect(database.inbox.discordSweptOrigin(messageId)).toBe(legacyKey);
@@ -775,7 +775,7 @@ test("a pruned Discord /monitor identity from another origin is rejected", async
 					}),
 				).toBe(true);
 				database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
-				expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+				expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 }).deleted).toBe(1);
 			});
 			const response = await request("discord-other-origin", "chat.send", {
 				origin: DISCORD_CHANNEL,

@@ -1314,6 +1314,24 @@ function parseSqliteConfig(value: unknown): { readonly journalMode?: SqliteJourn
 }
 
 /**
+ * A database path becomes the store's restore identity, so a changed path is a
+ * new identity, and adapters rewind recovery and invalidate image completion
+ * evidence. An in-memory database has no file and therefore no identity, so
+ * every gateway restart would silently discard the inbound dedupe ledger while
+ * adapters could not tell the generation changed; a retried image could post a
+ * duplicate turn. Refuse the mode where configuration is admitted.
+ */
+export function parseDbPath(value: unknown, field: string): string | undefined {
+	const path = optionalString(value, field);
+	if (path === ":memory:")
+		throw new ConfigError(
+			"config_invalid",
+			`${field} must be a durable database file; an in-memory database has no identity, so a restart would lose replay protection and adapters could not reconcile recovery`,
+		);
+	return path;
+}
+
+/**
  * Schema-v1 configs accepted a relative socketPath and the daemon bound it from
  * its own working directory. Resolve that legacy form with the same semantics
  * before enforcing the absolute-path invariant.
@@ -1367,7 +1385,7 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		schemaVersion: CONFIG_SCHEMA_VERSION,
 		...(logVerbosity ? { logVerbosity: logVerbosity as GatewayConfigFile["logVerbosity"] } : {}),
 		...(socketPath ? { socketPath } : {}),
-		...(optionalString(input.dbPath, "dbPath") ? { dbPath: optionalString(input.dbPath, "dbPath") } : {}),
+		...(parseDbPath(input.dbPath, "dbPath") ? { dbPath: parseDbPath(input.dbPath, "dbPath") } : {}),
 		...(parseCredentials(input.credentials) ? { credentials: parseCredentials(input.credentials) } : {}),
 		...(parseChannels(input.channels) ? { channels: parseChannels(input.channels) } : {}),
 		...(input.webhook === undefined ? {} : { webhook: parseWebhook(input.webhook) }),

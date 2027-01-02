@@ -10,6 +10,7 @@ import {
 	gatewayHome,
 	isCliEngine,
 	parseConfigFile,
+	parseDbPath,
 	type ReloadResult,
 } from "@gajae-gateway/protocol";
 import { validateCliModelSelection } from "./orchestrator/cli-profiles";
@@ -76,6 +77,7 @@ export async function loadConfig(
 	const overrideSocketPath = overrides.socketPath === undefined ? undefined : migrateSocketPath(overrides.socketPath);
 	const socketPath = overrideSocketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock");
 	if (!isAbsolute(socketPath)) throw new ConfigError("config_invalid", "socketPath must be an absolute path");
+	const overrideDbPath = parseDbPath(overrides.dbPath, "dbPath");
 	const config: GatewayConfig = {
 		...fileConfig,
 		engine: fileConfig.engine ?? "gjc",
@@ -86,7 +88,7 @@ export async function loadConfig(
 		home,
 		configPath,
 		socketPath,
-		dbPath: overrides.dbPath ?? fileConfig.dbPath ?? join(home, "gateway.db"),
+		dbPath: overrideDbPath ?? fileConfig.dbPath ?? join(home, "gateway.db"),
 		logVerbosity: overrides.logVerbosity ?? fileConfig.logVerbosity ?? "info",
 		stallTimeoutMs: fileConfig.stallTimeoutMs ?? 120_000,
 	};

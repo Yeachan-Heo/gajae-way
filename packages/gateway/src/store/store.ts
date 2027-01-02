@@ -494,7 +494,10 @@ export class Store {
 					deleted[table] = count;
 					if (count >= batch) more = true;
 				};
-				note("inbound_messages", this.inbox.sweep(tx, cutoffs));
+				const inbox = this.inbox.sweep(tx, cutoffs);
+				note("inbound_messages", inbox.deleted);
+				note("chat_declined_receipts", inbox.receipts);
+				if (inbox.more) more = true;
 				const watches = this.inbox.sweepWatches(tx, cutoffs);
 				note("cross_session_watches", watches.deleted);
 				if (watches.more) more = true;

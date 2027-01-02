@@ -29,6 +29,7 @@ import { formatVoiceDuration } from "@gajae-gateway/voice";
 const MAX_RENDERED_ATTACHMENTS = 10;
 
 export type AttachmentLike = {
+	readonly id?: string | null;
 	readonly name?: string | null;
 	readonly contentType?: string | null;
 	readonly size?: number | null;
@@ -68,6 +69,7 @@ export class DiscordImagePreparationError extends Error {
 	constructor(
 		readonly disposition: "retryable" | "terminal",
 		message = disposition === "terminal" ? "Discord image input rejected." : "Discord image download failed.",
+		readonly refreshSource = false,
 	) {
 		super(message);
 		this.name = "DiscordImagePreparationError";
@@ -82,6 +84,26 @@ const DEFAULT_IMAGE_PREPARATION_PORTS: DiscordImagePreparationPorts = {
 /** All image attachments, including formats that are not accepted as native prompt inputs. */
 export function selectImageAttachments(message: AttachmentCarrier): AttachmentLike[] {
 	return collectAttachments(message).filter(isImageAttachment);
+}
+
+/** Discord re-signs companion files too. Keep the path and non-signature
+ * parameters in the edit check, but render the original URL in the body. */
+function identityDescriptor(attachment: AttachmentLike): string {
+	const url = attachment.url && URL.parse(attachment.url);
+	if (!url || (url.origin !== "https://cdn.discordapp.com" && url.origin !== "https://media.discordapp.net"))
+		return describeAttachment(attachment);
+	for (const key of ["ex", "is", "hm"]) url.searchParams.delete(key);
+	return describeAttachment({ ...attachment, url: url.href });
+}
+
+/** Bind replay to attachment order, identity and stable descriptors. */
+export function imageSourceIdentity(message: AttachmentCarrier): string {
+	return JSON.stringify(
+		collectAttachments(message).map((attachment) => [
+			attachment.id ?? [attachment.name, attachment.size, attachment.contentType],
+			identityDescriptor(attachment),
+		]),
+	);
 }
 
 /** PNG/JPEG attachments accepted as native prompt inputs, never fetching other formats. */
@@ -135,6 +157,8 @@ async function downloadDiscordImage(url: string, ports: DiscordImagePreparationP
 	} catch (error) {
 		throw new DiscordImagePreparationError(
 			error instanceof PromptImageDownloadError && !error.retryable ? "terminal" : "retryable",
+			undefined,
+			true,
 		);
 	}
 }

@@ -1,9 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { acquireLease, exitOnLeaseHeld, type Lease, LeaseHeldError } from "@gajae-gateway/home";
-import { ImagePreparationBudget } from "@gajae-gateway/images";
+import { ImagePreparationBudget, ImagePreparationBudgetError } from "@gajae-gateway/images";
 import { installStructuredLogging } from "@gajae-gateway/log";
 import {
+	ADAPTER_RECOVERY_EVIDENCE_MAX_IDS,
 	type ChannelEngagementPolicy,
 	type ChatHistoryEntry,
 	type ChatMessagePayload,
@@ -11,6 +13,8 @@ import {
 	type ChatSendParams,
 	type EngagementContext,
 	encodeFrame,
+	type GatewayStatusResult,
+	isPlatformMessageId,
 	MAX_FRAME_BYTES,
 	type OriginRef,
 	originKey,
@@ -25,6 +29,7 @@ import {
 	presenceTransition,
 	type ReactionAction,
 	type SessionModelChoicesResult,
+	validateOriginRef,
 } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { type TranscriptResult, withTranscript } from "@gajae-gateway/voice";
@@ -45,6 +50,7 @@ import {
 	DiscordImagePreparationError,
 	describeInboundBody,
 	firstVoiceMessage,
+	imageSourceIdentity,
 	prepareDiscordImages,
 	selectNativeImageAttachments,
 } from "./attachments";
@@ -59,6 +65,14 @@ import {
 	type StatusReactionsMode,
 } from "./config";
 import { GatewayDownAlarm, lastLogLine } from "./down-alert";
+import {
+	IMAGE_REPLAY_RETENTION_MS,
+	ImageOutbox,
+	ImageOutboxCapacityError,
+	ImageOutboxClosedError,
+	imageReplayEvidence,
+	type PendingImage,
+} from "./image-outbox";
 import { type DiscordMessageOriginShape, discordMessageOrigin } from "./origin";
 import { loadDiscordMedia, parseDiscordMedia } from "./outgoing-attachments";
 import {
@@ -73,26 +87,33 @@ import {
 	classifyRecoveryFailure,
 	clearAttempt,
 	recoveryCursorPath as defaultRecoveryCursorPath,
+	expireUnresolvedLegacyAcknowledgements,
+	isDefinitiveDiscordNotFound,
 	isPermanentDiscordUnreadable,
 	loadRecoveryCursors,
 	pruneKnownDms,
 	RECOVERY_ATTEMPT_BACKOFF_MS,
 	RECOVERY_BOOTSTRAP_LOOKBACK_MS,
+	RECOVERY_KNOWN_DM_TTL_MS,
 	RECOVERY_MAX_ATTEMPTS,
 	RECOVERY_MAX_PAGES,
 	RECOVERY_PAGE_LIMIT,
 	RECOVERY_RETRY_BASE_MS,
 	RECOVERY_RETRY_MAX_MS,
 	type RecoverableChannel,
+	type RecoveryAcknowledgedEntry,
 	type RecoveryCursorState,
 	type RecoveryDeadLetter,
 	type RecoveryDeadLetterDigest,
 	type RecoveryDelivery,
 	type RecoveryFailureClass,
 	RecoveryGate,
+	recordAcceptedAcknowledged,
 	recordAcknowledged,
 	recordAttempt,
 	recordDeadLetter,
+	recordDeclinedAcknowledged,
+	recordPayloadUnknownAcknowledged,
 	recoverConversation,
 	rememberKnownDm,
 	retainRecoveryCursors,
@@ -124,6 +145,8 @@ export function createReactionPorts(): DiscordReactionPorts {
 const MONITOR_INTERVAL_MS = 30_000;
 /** Gateway capability required before a Discord thread-root retry may replace an accepted parent-origin ACK. */
 const THREAD_ROOT_RECONCILE_CAPABILITY = "chat.thread-root-reconcile" as const;
+/** Gateway capability proving legacy acknowledgement ids can be classified against durable inbound evidence. */
+const LEGACY_ACK_EVIDENCE_CAPABILITY = "gateway.adapterRecovery.inboundEvidence" as const;
 const MONITOR_RETRY_MS = 5_000;
 const MONITOR_STRIKES = 3;
 /** Working-status without a progress tick for this long is stale (gateway ticks every 15s). */
@@ -503,6 +526,8 @@ export function describeMessageEdit(
  * without its own setting follows the adapter-wide default (true when unset).
  * The thread is named after the message; a bare mention leaves the fallback
  * name, and the thread is renamed from the first message that says something.
+ * An ambiguous failure can adopt the thread Discord may have created through
+ * `recoverAmbiguous`; a caller that cannot adopt falls back to the parent channel.
  */
 export async function maybeCreateThreadOnMention(
 	message: DiscordInboundMessage,
@@ -511,11 +536,15 @@ export async function maybeCreateThreadOnMention(
 	policy: DiscordChannelPolicy | undefined,
 	unnamed: UnnamedThreads,
 	defaultThreadOnMention = true,
-	onJoinedThread?: (threadOrigin: OriginRef) => Promise<void> | void,
+	options: {
+		readonly recoverAmbiguous?: (messageId: string) => Promise<OriginRef | undefined>;
+		readonly onJoinedThread?: (threadOrigin: OriginRef) => Promise<void> | void;
+	} = {},
 ): Promise<OriginRef> {
 	// Only thread channel mentions: not DMs, not already in a thread, and bot must be mentioned.
 	if (origin.kind !== "channel" || !engagement.mentioned) return origin;
 	if (!(policy?.threadOnMention ?? defaultThreadOnMention)) return origin;
+	// Partial or synthetic messages need not expose the thread API.
 	const carrier = message as unknown as {
 		startThread?: (options: { name: string; autoArchiveDuration: number }) => Promise<{ id: string }>;
 	};
@@ -548,9 +577,9 @@ export async function maybeCreateThreadOnMention(
 				parentId: origin.conversationId,
 				threadVisibility: "public",
 			};
-			if (onJoinedThread) {
+			if (options.onJoinedThread) {
 				try {
-					await onJoinedThread(threadOrigin);
+					await options.onJoinedThread(threadOrigin);
 				} catch (error) {
 					console.error(
 						`Discord joined thread ${threadOrigin.conversationId} history capture failed: ${error instanceof Error ? error.message : String(error)}; sending trigger without thread history.`,
@@ -558,6 +587,18 @@ export async function maybeCreateThreadOnMention(
 				}
 			}
 			return threadOrigin;
+		}
+		// A timeout may mean Discord created the thread. Recovered image intents must
+		// adopt that thread instead of creating a second one.
+		if (deliveryFailureIsAmbiguous(error) && options.recoverAmbiguous) {
+			const recovered = await options.recoverAmbiguous(message.id);
+			if (recovered) return recovered;
+			// The thread may exist but be unreadable; the parent channel still delivers,
+			// and the gateway's message-id dedupe absorbs any retry.
+			console.error(
+				`Discord thread adoption failed for message ${message.id} in channel ${origin.conversationId}; using channel.`,
+			);
+			return origin;
 		}
 		// Thread creation failed (permissions, rate limits, etc.); continue with channel origin.
 		console.error(
@@ -1700,6 +1741,7 @@ export function createDiscordMessageCreateHandler(
 		const rendered = describeInboundBody(message);
 		if (rendered === "") return;
 		const initialOrigin = discordMessageOrigin(message);
+		let origin = initialOrigin;
 		const messageChannelId = initialOrigin.conversationId;
 		const messageId = message.id as string;
 		// A channel mention can open or join a thread whose id is this message id.
@@ -1709,6 +1751,27 @@ export function createDiscordMessageCreateHandler(
 		if (threadRoot) gateway.registerThreadRoot(messageId, initialOrigin.conversationId);
 		const receivedAt =
 			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
+		if (selectNativeImageAttachments(message).length > 0) {
+			// Discord can redeliver the same message while its first delivery is
+			// still settling. Reserving another ordered turn would queue that turn
+			// behind the waiter it is supposed to release.
+			if (gateway.imageInFlight(messageId)) return;
+			let start!: () => void;
+			const turn = new Promise<void>((resolve) => {
+				start = resolve;
+			});
+			const image = gateway.processImage(message, engagement, gateway.unnamedThreads, turn);
+			ingress.run(initialOrigin.conversationId, async () => {
+				// A restored image replays outside this live chain. Open this image's turn —
+				// and only then release every later message in the conversation — after older
+				// durable predecessors in the destination conversation settle, so a live image
+				// cannot overtake one that survived a restart.
+				await gateway.awaitImagePredecessors(messageId, messageChannelId, origin.conversationId, origin);
+				start();
+				await gateway.waitForImage(message, image);
+			});
+			return;
+		}
 		ingress.run(initialOrigin.conversationId, async () => {
 			try {
 				await gateway.requestPrepared(
@@ -1717,7 +1780,7 @@ export function createDiscordMessageCreateHandler(
 						const preparedImages = await options.prepareImages(message);
 						// Do not create a thread for an image that cannot be sent.
 						// Auto-create thread on mention in channel (Hermes-like contract).
-						const origin = await gateway.prepareThreadOrigin(message, engagement, initialOrigin);
+						origin = await gateway.prepareThreadOrigin(message, engagement, origin);
 						// A voice message carries no text at all, so without a transcript the
 						// history shows a url and nothing about what was said. Doing this in the
 						// runtime rather than the persona is a standing owner instruction.
@@ -1726,6 +1789,10 @@ export function createDiscordMessageCreateHandler(
 						// spoken message is answered in voice and text both, without the
 						// persona having to ask for it.
 						const spoken = firstVoiceMessage(message) !== undefined;
+						// Durable images replay outside this live chain, so a restored image that is
+						// still retrying after a restart has no ingress slot of its own. Hold this text
+						// behind it instead of letting a newer message reach the gateway first.
+						await gateway.awaitImagePredecessors(messageId, messageChannelId, origin.conversationId, origin);
 						return gateway.requestInboundResult(
 							messageId,
 							origin,
@@ -1734,7 +1801,7 @@ export function createDiscordMessageCreateHandler(
 							receivedAt,
 							spoken,
 							messageChannelId,
-							preparedImages.images,
+							preparedImages.images.length ? preparedImages.images : undefined,
 						);
 					},
 					true,
@@ -1751,13 +1818,48 @@ export function createDiscordMessageCreateHandler(
 					);
 				// The shared helper sanitizes its failure; omit its details here as a
 				// final guard against a signed CDN URL reaching logs. No text fallback.
-				console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
+				console.error(`Discord message preparation failed message=${message.id}; no chat.send was issued.`);
 			}
 		});
 	};
 }
 
-export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): Promise<void> {
+async function acquireDiscordAdapterLease(home: string): Promise<Lease> {
+	try {
+		const lease = await acquireLease(home, "adapter-discord");
+		console.info(`lease_acquired name=adapter-discord pid=${process.pid}`);
+		return lease;
+	} catch (error) {
+		if (!(error instanceof LeaseHeldError))
+			console.error(
+				`lease_failed name=adapter-discord detail=${error instanceof Error ? error.message : String(error)}`,
+			);
+		throw error;
+	}
+}
+
+export async function startDiscordAdapter(
+	config: LoadedDiscordAdapterConfig,
+	options: { readonly lease?: Lease } = {},
+): Promise<ReconnectingGateway> {
+	const ownedLease = options.lease === undefined ? await acquireDiscordAdapterLease(adapterHome()) : undefined;
+	try {
+		return await startDiscordAdapterSession(config, ownedLease);
+	} catch (error) {
+		if (ownedLease !== undefined)
+			await ownedLease.release().catch((releaseError: unknown) => {
+				console.error(
+					`Discord adapter lease release failed: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
+				);
+			});
+		throw error;
+	}
+}
+
+async function startDiscordAdapterSession(
+	config: LoadedDiscordAdapterConfig,
+	ownedLease: Lease | undefined,
+): Promise<ReconnectingGateway> {
 	const prepareImages = createDiscordImagePreparer(new ImagePreparationBudget());
 	const discord = new Client({
 		intents: [...new Set([...REQUIRED_INTENTS, ...(config.intents ?? [])])],
@@ -1809,6 +1911,9 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 	// new message: it goes out as chat.edit and reaches the session as a
 	// [MESSAGE POINTER] update. Partial (uncached) messages carry no author or
 	// content until fetched; fetching is what makes the edit describable.
+	discord.on("messageDelete", (message) => {
+		if (message?.id) void gateway.invalidateImageSource(message.id, DELETED_IMAGE_SOURCE_SUMMARY);
+	});
 	discord.on("messageUpdate", (before, after) => {
 		void (async () => {
 			const message = after.partial ? await after.fetch().catch(() => undefined) : after;
@@ -1816,10 +1921,16 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 			const imageEdit =
 				selectNativeImageAttachments(message).length > 0 || selectNativeImageAttachments(before).length > 0;
 			if (imageEdit) {
-				if (typeof message.editedTimestamp === "number" && decideInbound(message, discord.user, config.channels))
+				if (typeof message.editedTimestamp === "number" && decideInbound(message, discord.user, config.channels)) {
 					console.error(`Discord image edit rejected message=${message.id}; native image edits are unsupported.`);
+					void gateway.invalidateImageSource(message.id, "image source message was edited");
+				}
 				return;
 			}
+			// Discord's bounded cache can hand the update a partial `before` with no
+			// attachments, so an image removal leaves both snapshots image-free even
+			// though a durable intent still carries the admitted image source.
+			if (await gateway.reconcileImageSourceUpdate(message)) return;
 			const edit = describeMessageEdit(message, discord.user, config.channels, before);
 			if (!edit) return;
 			ingress.run(edit.origin.conversationId, async () => {
@@ -1884,6 +1995,8 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 		void gateway.refreshAppOwnerIds();
 	}, refreshInterval);
 	refreshTimer.unref?.();
+	if (ownedLease !== undefined) gateway.adoptOwnedLease(ownedLease);
+	return gateway;
 }
 
 /** Discord application-command option types used by the registration below. */
@@ -2118,7 +2231,12 @@ export async function handleSlashCommand(
 
 /** Outcome of one recovery send; every failure carries its classification. */
 export type RecoveredSendResult =
-	| { readonly verdict: "acked"; readonly engaged?: boolean; readonly turnId?: string | null }
+	| {
+			readonly verdict: "acked";
+			readonly engaged?: boolean;
+			readonly turnId?: string | null;
+			readonly duplicate?: boolean;
+	  }
 	| { readonly verdict: "duplicate" }
 	| {
 			readonly verdict: "unavailable";
@@ -2127,6 +2245,158 @@ export type RecoveredSendResult =
 			/** True when the gateway link was down before this send was attempted. */
 			readonly notSent?: boolean;
 	  };
+
+/** Outcome of one image delivery attempt. `unavailable` leaves the intent for retry. */
+export type ImageOutcome = "acked" | "skip" | "unavailable";
+
+/**
+ * An image intent that has never been acknowledged for this long is dead-lettered.
+ * This covers a signed CDN source past its lifetime, but also a deterministic
+ * rejection that the classifier cannot prove is per-payload: the alternative is
+ * an ingress chain and a recovery watermark wedged forever.
+ */
+const IMAGE_INTENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** Bounded pre-intent admission attempts before releasing ordered ingress. */
+const MAX_IMAGE_ADMISSION_FAILURES = 3;
+const DELETED_IMAGE_SOURCE_SUMMARY = "image source message was deleted";
+const RESOLVED_TURN: Promise<void> = Promise.resolve();
+
+function isValidChatHistorySnapshot(value: unknown): value is readonly ChatHistoryEntry[] {
+	if (!Array.isArray(value) || value.length > RECOVERY_PAGE_LIMIT) return false;
+	return value.every((entry) => {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return false;
+		const record = entry as Record<string, unknown>;
+		if (typeof record.messageId !== "string" || record.messageId.trim() === "") return false;
+		if (typeof record.body !== "string") return false;
+		if (typeof record.receivedAt !== "string" || !Number.isFinite(Date.parse(record.receivedAt))) return false;
+		if (record.authorId !== undefined && typeof record.authorId !== "string") return false;
+		if (record.authorName !== undefined && typeof record.authorName !== "string") return false;
+		if (record.authorIsBot !== undefined && typeof record.authorIsBot !== "boolean") return false;
+		return true;
+	});
+}
+
+/**
+ * Validates the minimum request shape before replay. A request that cannot be
+ * dereferenced after the gateway accepted it would retry forever without ever
+ * writing its completion tombstone.
+ */
+function isReplayableImageRequest(request: Readonly<Record<string, unknown>>, messageId: string): boolean {
+	try {
+		if (request.messageId !== messageId || typeof request.text !== "string") return false;
+		const origin = validateOriginRef(request.origin as OriginRef);
+		if (origin.platform !== "discord") return false;
+		const engagement = request.engagement as Record<string, unknown> | null;
+		if (
+			engagement === null ||
+			typeof engagement !== "object" ||
+			typeof engagement.mentioned !== "boolean" ||
+			typeof engagement.group !== "boolean" ||
+			typeof engagement.authorId !== "string"
+		)
+			return false;
+		if (request.history !== undefined && !isValidChatHistorySnapshot(request.history)) return false;
+		const images = request.images;
+		return (
+			Array.isArray(images) &&
+			images.length > 0 &&
+			images.every((image) => {
+				if (image === null || typeof image !== "object" || Array.isArray(image)) return false;
+				const record = image as Record<string, unknown>;
+				return (
+					record.mimeType === "image/jpeg" &&
+					typeof record.data === "string" &&
+					record.data.length > 0 &&
+					record.data.length <= (96 * 1024 * 4) / 3 &&
+					/^[A-Za-z0-9+/]+={0,2}$/.test(record.data)
+				);
+			})
+		);
+	} catch {
+		return false;
+	}
+}
+
+function isImageIntentExpired(entry: PendingImage, now = Date.now()): boolean {
+	return entry.failureAt !== undefined && now - entry.failureAt >= IMAGE_INTENT_MAX_AGE_MS;
+}
+
+/** Order durable intents by the Discord message snowflake, not by journal admission. */
+function compareSnowflakeIds(a: string, b: string): number {
+	return snowflakeIsAfter(a, b) ? 1 : a === b ? 0 : -1;
+}
+
+/** Discord snowflake creation time in epoch milliseconds; 0 for a malformed id. */
+function snowflakeTimestamp(messageId: string): number {
+	try {
+		return Number((BigInt(messageId) >> 22n) + 1_420_070_400_000n);
+	} catch {
+		return 0;
+	}
+}
+
+function isImageReplayBeyondDedupe(entry: PendingImage, now = Date.now()): boolean {
+	const sourceTime = snowflakeTimestamp(entry.messageId);
+	const createdAt = sourceTime > 0 ? sourceTime : entry.createdAt;
+	if (createdAt === undefined) return true;
+	return now - createdAt >= IMAGE_REPLAY_RETENTION_MS;
+}
+
+/** A declined image fence whose context-only continuation has not finalized yet. */
+function isDeclinedPendingImage(entry: PendingImage): boolean {
+	return (
+		entry.completed === true &&
+		entry.declined === true &&
+		entry.declinedPending === true &&
+		entry.adapterDeclined !== true
+	);
+}
+
+/** A restored declined fence whose queued context repair has not finalized yet. */
+function isRestoredDeclinedContextPendingImage(entry: PendingImage): boolean {
+	return (
+		entry.completed === true &&
+		entry.declined === true &&
+		entry.restoredContextPending === true &&
+		entry.adapterDeclined !== true
+	);
+}
+
+/** A completed declined fence whose context-only continuation still blocks ingress. */
+function isDeclinedContextPendingImage(entry: PendingImage): boolean {
+	return isDeclinedPendingImage(entry) || isRestoredDeclinedContextPendingImage(entry);
+}
+
+/** Gateway rejects prompt images combined with these control commands as invalid params. */
+function isImageControlCommandBody(text: string): boolean {
+	return (
+		text === "/new" ||
+		text === "/reset" ||
+		text === "/restart" ||
+		text === "/model" ||
+		text.startsWith("/model ") ||
+		text === "/monitor" ||
+		text.startsWith("/monitor ")
+	);
+}
+
+/**
+ * Rendered Discord bodies append attachment descriptor lines after the caption.
+ * Control captions must still match when the caption is the first line of such a body.
+ */
+function isRenderedImageControlCommandBody(text: string): boolean {
+	if (isImageControlCommandBody(text)) return true;
+	const caption = text.split(/\r?\n/, 1)[0] ?? text;
+	return caption !== text && isImageControlCommandBody(caption);
+}
+
+/** Internal signal that the active recovery pass must yield before a client-epoch rewind. */
+class RecoveryPassUnwind extends Error {
+	constructor() {
+		super("recovery pass yielded for client reconciliation");
+		this.name = "RecoveryPassUnwind";
+	}
+}
 
 interface ThreadRootBarrier {
 	readonly ownerMessageId: string;
@@ -2151,14 +2421,48 @@ interface ThreadDiscoveryHold {
 export class ReconnectingGateway {
 	#client: GajaewayClient | undefined;
 	#reconnecting = false;
+	#reconnectCount = 0;
 	#attempt = 0;
 	#deliveryOff: (() => void) | undefined;
 	#progressOff: (() => void) | undefined;
 	readonly #inbound = new RecoveryGate();
+	readonly #imageOutbox: ImageOutbox;
+	readonly #imageOwners = new Map<string, { promise: Promise<ImageOutcome>; generation: number }>();
+	readonly #imageRetries = new Map<string, ReturnType<typeof setTimeout>>();
+	readonly #imageRetryAttempts = new Map<string, number>();
+	readonly #imageSettled = new Map<string, Set<() => void>>();
+	readonly #imageDone = new Set<string>();
+	#imageGeneration = 0;
+	/** Incremented whenever a newly connected gateway client is installed. */
+	#clientEpoch = 0;
+	/** Highest client epoch whose database identity reconciliation has settled. */
+	#reconciledClientEpoch = 0;
+	readonly #clientReconcileWaiters: Array<() => void> = [];
+	readonly #imageUnsent = new Set<string>();
+	readonly #imageAdmissionFailures = new Map<string, number>();
+	readonly #preflightDeclinedIds = new Set<string>();
+	readonly #imageTurnOpen = new Set<string>();
+	/**
+	 * Message ids this process admitted as live image ingress and has not settled yet.
+	 * Presence eligibility is process-local: the persisted `live:true` marker survives a
+	 * restart and proves only where an intent began, so it cannot grant typing/status to a
+	 * replay. A recovery pass that takes over an in-process live intent consults this set.
+	 */
+	readonly #liveImageIds = new Set<string>();
+	/**
+	 * Synchronous delete/edit fence for an owner that is still admitting its first
+	 * intent or awaiting a declined-context repair. The journal cannot hold the
+	 * fence (the row may not exist yet or is already a completed pending row), so it
+	 * lives in memory until the terminal or finalized row is durable; it never creates
+	 * state for an unrelated non-image message because only an active image owner is fenced.
+	 */
+	readonly #imageSourceFences = new Map<string, string>();
+	readonly #blockedRecoveryChannels = new Set<string>();
 	/** Includes image preparation, which must not be repeated for the same inbound id. */
 	readonly #pendingPrepared = new Map<string, Promise<RecoveredSendResult>>();
 	/** Exactly-once thread create/rename result per inbound id across live and recovery. */
 	readonly #threadOrigins = new Map<string, Promise<OriginRef>>();
+	readonly unnamedThreads = new UnnamedThreads();
 	/** Read-only joined-thread history snapshot attached to the trigger's own chat.send. */
 	readonly #joinedThreadHistory: JoinedThreadHistoryCache;
 	/** Shared barriers keyed by root message id (and joined thread id); child sends wait for durable root acceptance. */
@@ -2174,24 +2478,49 @@ export class ReconnectingGateway {
 	#threadDiscoveryHold: ThreadDiscoveryHold | undefined;
 	/** Barrier waiters woken when the gateway link drops so live children never hang. */
 	readonly #linkLossWaiters = new Set<() => void>();
-	readonly #unnamedThreads = new UnnamedThreads();
 	#cursors: RecoveryCursorState | undefined;
 	#cursorLoads: Promise<void> | undefined;
+	#loadedKnownDms = false;
+	#loadedAcknowledged = false;
+	/** Unresolved legacy acknowledgements already reported to the operator in this process. */
+	readonly #loggedUnresolvedLegacyAcks = new Set<string>();
+	/** Persisted declined fences already checked against gateway evidence in this epoch. */
+	readonly #checkedDeclinedEvidence = new Set<string>();
 	#cursorFault: string | undefined;
 	#cursorSaves: Promise<void> = Promise.resolve();
+	#cursorSaveFault = false;
 	#recovering = false;
+	#activeRecoveryPass: object | undefined;
+	#recoveryDone: Promise<void> | undefined;
+	#recoveryDoneRelease: (() => void) | undefined;
+	readonly #recoveryContext = new AsyncLocalStorage<object>();
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
+	#reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+	#monitorTimer: ReturnType<typeof setTimeout> | undefined;
+	#disposed = false;
+	#ownedLease: Lease | undefined;
+	#closing: Promise<void> | undefined;
+	#outboxDrain: Promise<void> | undefined;
 	#retryDelayMs: number | undefined;
 	#retryAttempt = 0;
 	#retryRequestedDuringPass = false;
 	readonly #unreadableRecoveryTargets = new Map<string, number>();
+	/** Consecutive passes where a configured parent's thread enumeration was partial. */
+	readonly #partialDiscovery = new Map<string, number>();
 	/**
 	 * Targets that exhausted their unreadable retry budget. They are only probed
 	 * again on reconnect, so no scheduled recovery pass will resolve their root
 	 * barriers; a readable probe lifts this before any retryable send can fail.
 	 */
 	readonly #quarantinedRecoveryTargets = new Set<string>();
+	/**
+	 * Progress of page-bounded recovery past a held message, per conversation. In memory only:
+	 * a restart rewalks from the durable cursor, and the gateway dedupes what it already has.
+	 */
+	readonly #heldRecoveryScans = new Map<string, { readonly cursor: string; readonly resumeFrom: string }>();
 	#recoverableIds = new Set<string>();
+	/** Channels whose recovery walk completed end to end in the active pass. */
+	readonly #recoveryScannedChannels = new Set<string>();
 	#appOwnerIds: readonly string[] | undefined;
 	/** Set once a gateway connection has been established at least once. */
 	#everConnected = false;
@@ -2210,12 +2539,20 @@ export class ReconnectingGateway {
 		readonly speech?: DiscordSpeechPorts,
 		readonly downAlarm?: GatewayDownAlarm,
 		readonly prepareImages: typeof prepareDiscordImages = prepareDiscordImages,
-		joinedThreadHistoryMaxBytes: number = JOINED_THREAD_HISTORY_CACHE_MAX_BYTES,
+		/** Injectable only so tests can interpose a deterministic barrier in the journal, or a byte budget for joined-thread history. */
+		historyBytesOrOutbox?: number | ImageOutbox,
 		/** Injectable only so tests can hold a cursor write open across a connection replacement. */
 		readonly saveCursors: (path: string, state: RecoveryCursorState) => Promise<void> = saveRecoveryCursors,
 	) {
 		this.#client = initialClient;
-		this.#joinedThreadHistory = new JoinedThreadHistoryCache(THREAD_ORIGIN_CACHE_LIMIT, joinedThreadHistoryMaxBytes);
+		this.#imageOutbox =
+			historyBytesOrOutbox instanceof ImageOutbox
+				? historyBytesOrOutbox
+				: new ImageOutbox(join(dirname(recoveryCursorPath), "image-outbox.json"));
+		this.#joinedThreadHistory = new JoinedThreadHistoryCache(
+			THREAD_ORIGIN_CACHE_LIMIT,
+			typeof historyBytesOrOutbox === "number" ? historyBytesOrOutbox : JOINED_THREAD_HISTORY_CACHE_MAX_BYTES,
+		);
 		void this.ensureCursors();
 	}
 
@@ -2392,6 +2729,70 @@ export class ReconnectingGateway {
 		return await this.#awaitGate(hold.promise, this.#client);
 	}
 
+	/** True when the active recovery pass scans this channel as a queue target. */
+	#recoveryWillScanParent(conversationId: string): boolean {
+		if (this.#quarantinedRecoveryTargets.has(conversationId)) return false;
+		if (Object.hasOwn(this.config.channels ?? {}, conversationId)) return true;
+		const cursors = this.#cursors;
+		if (cursors) {
+			if (Object.hasOwn(cursors.knownDms, conversationId)) return true;
+			if (cursors.restoredContextDms?.includes(conversationId)) return true;
+			if (cursors.restoredContextGuildChannels?.includes(conversationId)) return true;
+		}
+		for (const record of this.#gatewayPendingLegacyRoots.values()) {
+			if (record.channelId === conversationId) return true;
+		}
+		return this.#recoverableIds.has(conversationId);
+	}
+
+	/**
+	 * Waits for a thread reply's root barrier (and pending-root discovery) before
+	 * engagement is evaluated or a decline is committed. A mention-opened thread's
+	 * root may still be awaiting durable chat.send acceptance; judging engagement
+	 * first would permanently decline a valid image reply that the accepted root
+	 * can no longer promote. Recovery passes never block on a barrier or hold they
+	 * must themselves advance: they defer so the root can settle first.
+	 */
+	private async awaitThreadRootAdmission(
+		origin: OriginRef,
+		messageId: string,
+		requireRecoveredRoot = false,
+	): Promise<"settled" | "link-lost" | "deferred"> {
+		if (origin.kind !== "thread") return "settled";
+		if (this.#ownsThreadRootBarrier(messageId)) return "settled";
+		const recovering = this.inActiveRecoveryPass();
+		const hold = this.#threadDiscoveryHold;
+		if (hold && this.#awaitsThreadDiscovery(origin, messageId)) {
+			if (recovering) return "deferred";
+			const admission = await this.#awaitGate(hold.promise, this.#client);
+			if (admission === "link-lost") return "link-lost";
+		}
+		const rootBarrier = this.#rootBarrierFor(origin, messageId);
+		if (rootBarrier) {
+			if (this.#cursors?.acknowledged[rootBarrier.ownerMessageId]?.legacyUnresolved === true) {
+				// The unresolved root is skipped, not accepted; never let it hold a child.
+				this.skipUnresolvedLegacyAck(rootBarrier.ownerMessageId);
+				return "settled";
+			}
+			if (rootBarrier.settled) return "settled";
+			if (recovering) return "deferred";
+			return await this.#awaitGate(rootBarrier.promise, this.#client);
+		}
+		if (requireRecoveredRoot && this.#recovering) {
+			// No in-memory barrier does not prove the root was accepted: the active
+			// pass may still be about to recover it from the parent channel. Defer
+			// until that channel's recovery walk has finished.
+			const parentId = origin.parentId;
+			if (
+				parentId !== undefined &&
+				this.#recoveryWillScanParent(parentId) &&
+				!this.#recoveryScannedChannels.has(parentId)
+			)
+				return "deferred";
+		}
+		return "settled";
+	}
+
 	/**
 	 * Records a failed root trigger. Retryable failures stay held while a later
 	 * recovery pass can still retry them; terminal outcomes and unrecoverable
@@ -2533,6 +2934,47 @@ export class ReconnectingGateway {
 		}
 	}
 
+	/** An accepted legacy root ACK without a confirmed thread origin still needs reconciliation. */
+	#imageRootRequiresReconciliation(messageId: string, savedAck: RecoveryAcknowledgedEntry | undefined): boolean {
+		if (savedAck === undefined || savedAck.declined === true || savedAck.legacyUnresolved === true) return false;
+		if (!this.#ownsThreadRootBarrier(messageId)) return false;
+		return savedAck.originKey === undefined || !this.#isThreadOriginKey(savedAck.originKey);
+	}
+
+	/**
+	 * True when an active parent-root barrier still has to submit this image under a
+	 * resolved thread origin instead of completing it at the parent channel. Resolves
+	 * the destination through the shared thread lifecycle so a root with no thread
+	 * (for example an unengaged or thread-disabled channel) keeps its ACK origin.
+	 */
+	private async imageRootReconciliationRequired(
+		message: DiscordInboundMessage,
+		engagement: EngagementContext,
+		sourceOrigin: OriginRef,
+		unnamed: UnnamedThreads,
+		savedAck: RecoveryAcknowledgedEntry | undefined,
+	): Promise<boolean> {
+		if (!this.#ownsThreadRootBarrier(message.id)) return false;
+		if (savedAck !== undefined && !this.#imageRootRequiresReconciliation(message.id, savedAck)) return false;
+		let destination: OriginRef;
+		try {
+			// The result is cached for the send, so it must also adopt a thread whose
+			// creation timed out; otherwise the parent channel would be cached instead.
+			destination = await this.prepareImageOrigin(
+				message,
+				engagement,
+				sourceOrigin,
+				unnamed,
+				sourceOrigin.conversationId,
+			);
+		} catch {
+			// Resolution failure leaves reconciliation pending; the normal send path retries it.
+			return true;
+		}
+		if (destination.kind !== "thread") return false;
+		return savedAck?.originKey === undefined || savedAck.originKey !== originKey(destination);
+	}
+
 	/**
 	 * Older gateways dedupe a thread-origin retry globally against a pending parent
 	 * row and ACK it without moving the row. A root-barrier send may only rely on
@@ -2623,9 +3065,2609 @@ export class ReconnectingGateway {
 		if (this.#client !== undefined && this.#client !== client) this.#notifyLinkLoss();
 		else if (this.#client !== client) this.#resetGatewayPendingLegacyRoots();
 		this.#client = client;
+		this.#clientEpoch++;
 		this.#attempt = 0;
 		void this.downAlarm?.up();
 		void this.#flushEdits();
+		this.scheduleClientReconciliation();
+	}
+
+	/** True while a live/recovered image event already owns or awaits this message. */
+	imageInFlight(messageId: string): boolean {
+		return (
+			this.#imageOwners.has(messageId) ||
+			this.#imageDone.has(messageId) ||
+			this.#imageTurnOpen.has(messageId) ||
+			this.#imageSettled.has(messageId)
+		);
+	}
+
+	/** Owns an image from durable intent through acknowledgement, across live and history. */
+	processImage(
+		message: DiscordInboundMessage,
+		engagement: EngagementContext,
+		unnamed: UnnamedThreads = this.unnamedThreads,
+		turn: Promise<void> = RESOLVED_TURN,
+		recovered = false,
+		ordered = false,
+		retry = false,
+		livePresence = !recovered && !ordered,
+	): Promise<ImageOutcome> {
+		if (this.#disposed) return Promise.resolve("unavailable");
+		const existing = this.#imageOwners.get(message.id)?.promise;
+		if (existing) {
+			if (!recovered && !ordered) return existing;
+			return existing.then((outcome) =>
+				outcome === "skip" && this.#imageUnsent.has(message.id) ? "unavailable" : outcome,
+			);
+		}
+		if (this.#imageUnsent.has(message.id) && !recovered && !ordered) return Promise.resolve("skip");
+		if (!this.#imageUnsent.has(message.id) && this.#imageDone.has(message.id)) return Promise.resolve("skip");
+		if (turn !== RESOLVED_TURN) {
+			// A live image may prepare while an earlier message in its conversation
+			// still holds the ingress slot; only delivery waits for the turn.
+			this.#imageTurnOpen.add(message.id);
+			void turn.then(() => this.#imageTurnOpen.delete(message.id));
+		}
+		// The timer is independent of the batch pass, so it drops `ordered`; it must not
+		// rewrite provenance. A history-discovered intent stays recovered (and silent),
+		// while only a live owner's retry runs as a live retry.
+		const liveRetry = !recovered && !ordered && livePresence;
+		return this.ownImage(
+			message.id,
+			discordMessageOrigin(message).conversationId,
+			() => this.processOwnedImage(message, engagement, unnamed, turn, recovered, ordered, retry, livePresence),
+			async () => {
+				try {
+					const pending = await this.#imageOutbox.get(message.id);
+					// A scheduled retry inherits the owner's live/recovery context; a recovered
+					// intent must not gain presence just because the retry runs in-process.
+					if (pending) {
+						if (isDeclinedContextPendingImage(pending))
+							return this.processImage(message, engagement, unnamed, turn, recovered, false, liveRetry, livePresence);
+						return this.retryPendingImage(pending, undefined, false, liveRetry, livePresence);
+					}
+				} catch {
+					// Retry the original intent when the outbox itself is unavailable.
+				}
+				return this.processImage(message, engagement, unnamed, turn, recovered, false, liveRetry, livePresence);
+			},
+		);
+	}
+
+	/**
+	 * Keep later live messages behind an unresolved image while retries run independently.
+	 * The owner releases this waiter on acknowledgement, duplicate, terminal rejection or a
+	 * dead-lettered retry budget, so a permanently unsendable intent cannot wedge the chain.
+	 */
+	async waitForImage(message: DiscordInboundMessage, initial: Promise<ImageOutcome>): Promise<void> {
+		const wait = this.imageSettlement(message.id);
+		try {
+			if ((await initial) === "unavailable" && !this.#imageDone.has(message.id)) {
+				const current = await this.#imageOutbox.get(message.id).catch(() => undefined);
+				// A durably parked intent holds no bytes and has no authorization to wait for,
+				// so it must not hold the conversation chain. The outbox row is the authority:
+				// it survives a restart, unlike a process-local marker.
+				const parked = current?.deferred === true;
+				// A pending declined disposition already owns a completed row, but its
+				// context repair has not settled yet, so keep the waiter held until the
+				// fence is finalized or the retry budget dead-letters it.
+				const resolved =
+					current?.completed === true && current.declinedPending !== true && current.restoredContextPending !== true;
+				if (!parked && !resolved && !(current?.terminal && current.audited)) await wait.promise;
+			}
+		} finally {
+			wait.cancel();
+		}
+	}
+
+	/**
+	 * Hold a live message behind older durable image intents in the same conversation.
+	 *
+	 * Durable images are replayed by their own consumer, outside the live `OrderedIngress`
+	 * chain, so after a restart an older image can still be retrying while a newer text
+	 * arrives and reach the gateway first. Wait for every older unresolved image to settle:
+	 * acknowledged, parked on its own budget quota, terminally rejected, or past the existing
+	 * 24h intent deadline — the same releases a live image's ingress slot observes. A
+	 * restored image whose reply destination (`request.origin`) is the conversation this
+	 * message belongs to counts even when the image itself landed in a parent channel.
+	 * Only older message ids are considered, so a newer image never holds this message, and
+	 * the match is scoped to one source channel/conversation, so unrelated conversations
+	 * keep flowing.
+	 *
+	 * This resolves only when the journal proves no older unresolved image remains. An
+	 * unreadable journal is NOT proof: the live message is held (never dispatched) and the
+	 * read is retried with backoff while recovery is nudged, so a restored image cannot be
+	 * overtaken just because the outbox is temporarily unreadable.
+	 */
+	async awaitImagePredecessors(
+		messageId: string,
+		channelId: string,
+		conversationId: string = channelId,
+		origin?: OriginRef,
+	): Promise<void> {
+		let readAttempt = 0;
+		let registered = false;
+		for (;;) {
+			await this.awaitRestoreReconciliation();
+			const generation = this.#imageGeneration;
+			const blockers = await this.unresolvedImagePredecessors(messageId, channelId, conversationId);
+			// A rewind detected while the journal was read makes that read stale:
+			// completed rows it treated as resolved may still become replay intents.
+			if (
+				this.#restorePending ||
+				this.#restoreCheck ||
+				generation !== this.#imageGeneration ||
+				this.clientReconciliationPending()
+			)
+				continue;
+			if (blockers === undefined) {
+				if (!registered && origin) {
+					registered = true;
+					// If the process dies while the journal is unreadable, recovery must still
+					// be able to find this live message. A first-seen DM exists only once the
+					// adapter registers it; a configured channel is discovered from config.
+					await this.rememberInboundDm(origin);
+					await this.cursorsFlushed;
+				}
+				this.scheduleRecoveryRetry();
+				const backoff = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** Math.min(readAttempt++, 6));
+				console.error(
+					`Discord ordering could not read the image outbox for channel=${channelId}; holding live message=${messageId} for ${backoff}ms before retrying the read.`,
+				);
+				await this.sleep(backoff);
+				continue;
+			}
+			if (blockers.length === 0) return;
+			// Register before advancing anything: a settlement can land during the retry
+			// below, and only a listener installed first observes it.
+			const waits = blockers.map((blocker) => this.imageSettlement(blocker.messageId));
+			for (const blocker of blockers) {
+				if (this.#imageOwners.has(blocker.messageId) || this.#imageRetries.has(blocker.messageId)) continue;
+				if (isDeclinedContextPendingImage(blocker)) {
+					// A declined fence whose context-only repair did not finalize before a
+					// restart, or was queued by a gateway restore, still owns the conversation's
+					// ordering: join or start that repair before letting newer ingress open a turn.
+					void this.replayDeclinedPendingImage(blocker)
+						.then((repaired) => {
+							if (!repaired) this.scheduleRecoveryRetry();
+						})
+						.catch((error: unknown) => {
+							console.error(
+								`Discord declined image repair failed message=${blocker.messageId}: ${error instanceof Error ? error.message : String(error)}`,
+							);
+							this.scheduleRecoveryRetry();
+						});
+					continue;
+				}
+				// A restored row above the recovery horizon can have no owner and no armed
+				// retry. Advancing it here gives the barrier the same retry and 24h clock a
+				// live image would already have, instead of waiting on nothing.
+				void this.retryPendingImage(blocker).catch((error: unknown) => {
+					console.error(
+						`Discord image predecessor retry failed message=${blocker.messageId}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+			}
+			// Re-read after registering: a predecessor that settled between the snapshot and
+			// this registration is resolved evidence, not a reason to wait.
+			const remainingGeneration = this.#imageGeneration;
+			const remaining = await this.unresolvedImagePredecessors(messageId, channelId, conversationId);
+			if (
+				this.#restorePending ||
+				this.#restoreCheck ||
+				remainingGeneration !== this.#imageGeneration ||
+				this.clientReconciliationPending()
+			) {
+				for (const wait of waits) wait.cancel();
+				continue;
+			}
+			if (remaining === undefined) {
+				for (const wait of waits) wait.cancel();
+				const backoff = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** Math.min(readAttempt++, 6));
+				console.error(
+					`Discord ordering could not re-read the image outbox for channel=${channelId}; holding live message=${messageId} for ${backoff}ms before retrying the read.`,
+				);
+				await this.sleep(backoff);
+				continue;
+			}
+			const stillBlocking = new Set(remaining.map((entry) => entry.messageId));
+			const outstanding = waits.filter((wait) => stillBlocking.has(wait.messageId));
+			for (const wait of waits) if (!stillBlocking.has(wait.messageId)) wait.cancel();
+			if (outstanding.length === 0) continue;
+			await Promise.all(outstanding.map((wait) => wait.promise));
+		}
+	}
+
+	/** Register a one-shot settlement listener for one image intent. */
+	private imageSettlement(messageId: string): {
+		readonly messageId: string;
+		readonly promise: Promise<void>;
+		cancel(): void;
+	} {
+		let release!: () => void;
+		const promise = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const listeners = this.#imageSettled.get(messageId) ?? new Set<() => void>();
+		listeners.add(release);
+		this.#imageSettled.set(messageId, listeners);
+		const cancel = () => {
+			listeners.delete(release);
+			if (listeners.size === 0 && this.#imageSettled.get(messageId) === listeners) this.#imageSettled.delete(messageId);
+		};
+		return { messageId, promise, cancel };
+	}
+
+	/**
+	 * Engagement authorization before admitting an image or preparing bytes. A
+	 * malformed or unavailable probe never authorizes work; `chat.send` remains the
+	 * authoritative final check when an intent is dispatched. A negative probe with
+	 * a message id leaves a durable gateway decline receipt before its response.
+	 */
+	private async preflightImageEngagement(
+		origin: OriginRef,
+		engagement: EngagementContext,
+		messageId?: string,
+	): Promise<"engaged" | "declined" | "duplicate" | "unavailable"> {
+		const client = this.#client;
+		if (!client) return "unavailable";
+		try {
+			const result = await client.request<{ readonly engaged?: unknown; readonly duplicate?: unknown }>(
+				"chat.preflight",
+				{
+					origin,
+					engagement,
+					...(messageId ? { messageId } : {}),
+				},
+			);
+			// Accepted inbound or swept evidence outranks the current policy: this id
+			// already opened its turn, so it must never be fenced as a declined image.
+			if (result?.duplicate === true) return "duplicate";
+			if (result?.engaged === true) return "engaged";
+			if (result?.engaged === false) return "declined";
+			return "unavailable";
+		} catch {
+			return "unavailable";
+		}
+	}
+
+	/**
+	 * Records a preflight-declined image message in the gateway conversation-context
+	 * ledger without preparing or uploading any image bytes. Declined messages are
+	 * still context for the next engaged turn, and the context-only chat.send path
+	 * can never open a turn, so a policy change during the race cannot produce an
+	 * image-less turn. Returns false when the record must be retried.
+	 */
+	private async recordDeclinedImageContext(
+		message: DiscordInboundMessage,
+		origin: OriginRef,
+		engagement: EngagementContext,
+	): Promise<"recorded" | "accepted" | "unavailable"> {
+		if (this.#disposed) return "unavailable";
+		const body = describeInboundBody(message);
+		if (body === "") return "recorded";
+		const client = this.#client;
+		if (!client) {
+			this.scheduleReconnect();
+			console.error(
+				`Discord image context chat.send deferred message=${message.id} channel=${origin.conversationId}: gateway link unavailable.`,
+			);
+			return "unavailable";
+		}
+		const receivedAt =
+			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
+		try {
+			const response = await client.request<{ engaged?: boolean; turnId?: string | null; duplicate?: boolean }>(
+				"chat.send",
+				{
+					origin,
+					text: body,
+					engagement: { ...engagement, contextOnly: true },
+					messageId: message.id,
+					...(receivedAt ? { receivedAt } : {}),
+				},
+			);
+			return response?.duplicate === true ? "accepted" : "recorded";
+		} catch (error) {
+			const failure = classifyRecoveryFailure(error);
+			const summary = summarizeRecoveryFailure(error);
+			console.error(
+				`Discord image context chat.send failed message=${message.id} channel=${origin.conversationId}: ${summary}; left for recovery.`,
+			);
+			this.noteAttempt(message.id, origin.conversationId, failure, summary);
+			this.flushCursors();
+			// Same link-vs-application distinction as a live text chat.send: a gateway
+			// refusal proves the link is up, while transport failures reconnect.
+			if (failure !== "terminal-message" && !isGatewayApplicationRejection(error)) this.scheduleReconnect();
+			return "unavailable";
+		}
+	}
+
+	/** Build the durable replay fence for a declined image, optionally before context finalization. */
+	private declinedImageFence(
+		entry: PendingImage | undefined,
+		message: DiscordInboundMessage,
+		fallbackOrigin: OriginRef,
+		fallbackChannelId: string,
+		pending: boolean,
+	): PendingImage {
+		const declinedOrigin = entry?.origin ?? fallbackOrigin;
+		const channelId = entry?.channelId ?? fallbackChannelId;
+		const dm = entry?.dm === true || fallbackOrigin.kind === "dm";
+		const evidence = entry ?? {
+			messageId: message.id,
+			channelId,
+			sourceIdentity: imageSourceIdentity(message),
+			sourceText: typeof message.content === "string" ? message.content : "",
+		};
+		return {
+			messageId: message.id,
+			channelId,
+			completed: true,
+			// Keep an existing fence's completion time: a restored fence repaired
+			// after a gateway restore must retain its original replay-horizon age.
+			completedAt: entry?.completedAt ?? Date.now(),
+			declined: true,
+			...(pending ? { declinedPending: true } : {}),
+			...(entry?.contextOnly === true ? { contextOnly: true } : {}),
+			...(dm ? { ...imageReplayEvidence({ ...evidence, origin: undefined }), dm: true } : { origin: declinedOrigin }),
+		};
+	}
+
+	#rememberPreflightDeclined(messageId: string): void {
+		this.#preflightDeclinedIds.add(messageId);
+		if (this.#preflightDeclinedIds.size > 10_000)
+			this.#preflightDeclinedIds.delete(this.#preflightDeclinedIds.values().next().value as string);
+	}
+
+	/**
+	 * Persist the preflight-declined disposition on an admitted unresolved intent
+	 * before awaiting or deferring it. Without this, recovery could re-run preflight
+	 * after a policy change and promote a previously declined image. If the outbox
+	 * write itself fails, the gateway's durable context-only decline receipt is the
+	 * equivalent fence and recovery re-evaluates chat.preflight as declined.
+	 */
+	private async persistDeclinedIntent(
+		entry: PendingImage,
+		message: DiscordInboundMessage,
+		origin: OriginRef,
+		engagement: EngagementContext,
+	): Promise<PendingImage | "accepted" | undefined> {
+		if (entry.completed === true || entry.terminal === true) return undefined;
+		if (entry.preflight === "declined") return entry;
+		const marked: PendingImage = { ...entry, preflight: "declined" };
+		try {
+			await this.#imageOutbox.put(marked);
+			this.#imageAdmissionFailures.delete(entry.messageId);
+			return marked;
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return undefined;
+			// Load the cursor store before recording the context failure so its firstAt
+			// attempt clock is durable even while outbox marker writes keep failing.
+			await this.ensureCursors();
+			const source = await this.resolveDeclinedContextSource(message, entry.channelId ?? origin.conversationId);
+			// The marker is not durable, so a deleted source still goes through the caller's
+			// bounded retry: only that path starts the 24h clock while writes keep failing.
+			if (source.status !== "current") return undefined;
+			const recorded = await this.recordDeclinedImageContext(source.message, origin, engagement);
+			if (recorded === "accepted") return "accepted";
+			if (recorded === "recorded") {
+				await this.ensureCursors();
+				this.markDeclined(message.id, origin);
+				await this.cursorsFlushed;
+			}
+			return undefined;
+		}
+	}
+
+	/**
+	 * Persist an authoritative declined disposition before publishing context-only
+	 * ingestion, then finalize the fence only after the context record succeeds.
+	 * Retries and recovery observing the disposition stay context-repair-only, so a
+	 * policy change cannot promote a previously context-only image into a turn.
+	 */
+	private async finishDeclinedImage(
+		entry: PendingImage | undefined,
+		message: DiscordInboundMessage,
+		sourceOrigin: OriginRef,
+		engagement: EngagementContext,
+		turn: Promise<void>,
+		dispositionPersisted: boolean,
+	): Promise<ImageOutcome> {
+		if (this.#disposed) return "unavailable";
+		const channelId = entry?.channelId ?? sourceOrigin.conversationId;
+		const admission = await this.awaitThreadRootAdmission(sourceOrigin, message.id, true);
+		if (admission === "link-lost") return "unavailable";
+		if (admission === "deferred") {
+			if (entry && entry.completed !== true && entry.terminal !== true) return await this.deferImageFailure(entry);
+			return "unavailable";
+		}
+		let disposition = entry;
+		let persisted = dispositionPersisted && entry?.completed === true;
+		try {
+			// Persist the minimal declined fence before waiting on ordering turns or
+			// cursor flushes. A crash after preflight must still leave a durable
+			// context-only recovery target, including for first-seen DMs that Discord
+			// cannot enumerate at startup.
+			if (!persisted) {
+				const pendingFence = this.declinedImageFence(entry, message, sourceOrigin, channelId, true);
+				try {
+					await this.#imageOutbox.put(pendingFence);
+					disposition = pendingFence;
+					persisted = true;
+				} catch (error) {
+					if (!(error instanceof ImageOutboxCapacityError)) throw error;
+					// The declined-fence budget is full and existing live fences must not be
+					// evicted. Persist the same disposition in the separate completion-evidence
+					// budget so recovery still keeps this message context-only across policy changes.
+					try {
+						const fallback = { ...pendingFence, contextOnly: true };
+						await this.#imageOutbox.put(fallback);
+						disposition = fallback;
+						persisted = true;
+						console.warn(
+							`Discord declined image fence budget full message=${message.id} channel=${channelId}; persisted context-only disposition instead.`,
+						);
+					} catch (fallbackError) {
+						if (!(fallbackError instanceof ImageOutboxCapacityError)) throw fallbackError;
+						// Both local budgets are full. Context-only ingestion still records the
+						// gateway's durable decline receipt; if that fails, hold the message retryable.
+						console.warn(
+							`Discord declined image disposition storage full message=${message.id} channel=${channelId}; retrying context-only ingestion.`,
+						);
+					}
+				}
+			}
+			await turn;
+			if (
+				await this.hasUnresolvedImagePredecessor(
+					{
+						messageId: message.id,
+						channelId,
+						origin: disposition?.origin ?? sourceOrigin,
+					},
+					false,
+				)
+			)
+				return "unavailable";
+			await this.ensureCursors();
+			await this.rememberInboundDm(sourceOrigin);
+			await this.cursorsFlushed;
+			if (!persisted) {
+				const fallbackOrigin = disposition?.origin ?? sourceOrigin;
+				const marked = this.markDeclined(message.id, sourceOrigin);
+				const durableDecline =
+					marked === "expired" || (marked === "recorded" && (await this.hasDurableDeclinedAcknowledgement(message.id)));
+				if (!durableDecline) {
+					// Both outbox pools are full and the cursor could not durably confirm the
+					// declined fence. Keep the retryable intent in storage and backpressure
+					// context-only ingestion instead of acknowledging without a durable fence.
+					console.warn(
+						marked === "bounded"
+							? `Discord declined image overflow bound reached message=${message.id} channel=${channelId}; keeping retryable intent for later ingestion.`
+							: `Discord declined image durable fence unavailable message=${message.id} channel=${channelId} (${marked}); keeping retryable intent for later ingestion.`,
+					);
+					const retryEntry = entry ?? disposition;
+					if (retryEntry && retryEntry.completed !== true && retryEntry.terminal !== true) {
+						const persistedDecline = await this.persistDeclinedIntent(retryEntry, message, sourceOrigin, engagement);
+						if (persistedDecline === "accepted")
+							return await this.completeAcceptedImage(retryEntry, message, sourceOrigin, channelId);
+						return await this.deferImageFailure(persistedDecline ?? retryEntry);
+					}
+					return "unavailable";
+				}
+				if (marked === "expired") await this.cursorsFlushed;
+				const source = await this.resolveDeclinedContextSource(message, channelId);
+				if (source.status === "unavailable" && !(await this.declinedRevalidationExpired(message.id, channelId)))
+					return "unavailable";
+				if (source.status !== "current") {
+					// The source was deleted or could not be revalidated before its deadline;
+					// never persist the captured snapshot. Settle local evidence so ingress can move on.
+					if (disposition?.completed === true) {
+						await this.#imageOutbox.put(this.declinedImageFence(disposition, message, sourceOrigin, channelId, false));
+					}
+					this.forgetAttempts(message.id);
+					this.#preflightDeclinedIds.delete(message.id);
+					this.#imageSourceFences.delete(message.id);
+					this.#acceptThreadRoot(message.id);
+					this.#joinedThreadHistory.delete(message.id);
+					this.releaseImageWaiters(message.id);
+					if (
+						entry !== undefined &&
+						entry.completed !== true &&
+						entry.terminal !== true &&
+						entry.preflight !== undefined
+					) {
+						try {
+							await this.#imageOutbox.remove(message.id);
+						} catch {
+							console.error(
+								`Discord declined image placeholder cleanup failed message=${message.id}; keeping it for retry.`,
+							);
+						}
+					}
+					return "skip";
+				}
+				const recorded = await this.recordDeclinedImageContext(source.message, fallbackOrigin, engagement);
+				if (recorded === "accepted") {
+					return await this.completeAcceptedImage(entry ?? disposition, source.message, sourceOrigin, channelId);
+				}
+				if (recorded === "unavailable") {
+					const ledger = this.#cursors?.attempts[message.id];
+					const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+					if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+						const summary = `declined image context refused: ${ledger?.summary ?? "terminal rejection"}`;
+						await this.rejectImageAdmission(message.id, channelId, summary);
+						return "skip";
+					}
+					return "unavailable";
+				}
+				this.forgetAttempts(message.id);
+				this.#preflightDeclinedIds.delete(message.id);
+				this.#imageSourceFences.delete(message.id);
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				// The gateway context-only receipt is the durable fence when both local
+				// budgets are full. Drop the preflight-only placeholder row so it does not
+				// outlive its acknowledged message as an unresolved intent.
+				if (
+					entry !== undefined &&
+					entry.completed !== true &&
+					entry.terminal !== true &&
+					entry.preflight !== undefined
+				) {
+					try {
+						await this.#imageOutbox.remove(message.id);
+					} catch {
+						console.error(
+							`Discord declined image placeholder cleanup failed message=${message.id}; keeping it for retry.`,
+						);
+					}
+				}
+				return "acked";
+			}
+			if (!disposition) return "unavailable";
+			const declinedOrigin = disposition.origin ?? sourceOrigin;
+			const source = await this.resolveDeclinedContextSource(message, channelId);
+			if (source.status === "unavailable" && !(await this.declinedRevalidationExpired(message.id, channelId)))
+				return "unavailable";
+			if (source.status !== "current") {
+				// Keep the completed declined fence so recovery still dedupes the id, but drop
+				// the pending marker without persisting context for the deleted or unrevalidated source.
+				await this.#imageOutbox.put(this.declinedImageFence(disposition, message, sourceOrigin, channelId, false));
+				this.forgetAttempts(message.id);
+				this.#preflightDeclinedIds.delete(message.id);
+				this.#imageSourceFences.delete(message.id);
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				this.releaseImageWaiters(message.id);
+				return "skip";
+			}
+			const recorded = await this.recordDeclinedImageContext(source.message, declinedOrigin, engagement);
+			if (recorded === "accepted") {
+				return await this.completeAcceptedImage(disposition, source.message, sourceOrigin, channelId);
+			}
+			if (recorded === "unavailable") {
+				// Bounded like any other image send (definitive refusals, then 24 hours);
+				// otherwise it would hold later messages and the recovery cursor forever.
+				const ledger = this.#cursors?.attempts[message.id];
+				const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+				if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+					const summary = `declined image context refused: ${ledger?.summary ?? "terminal rejection"}`;
+					if (!(await this.abandonDeclinedImageContext(disposition, source.message, sourceOrigin, channelId, summary)))
+						return "unavailable";
+					return "skip";
+				}
+				return "unavailable";
+			}
+			await this.#imageOutbox.put(this.declinedImageFence(disposition, source.message, sourceOrigin, channelId, false));
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return "unavailable";
+			console.error(
+				`Discord image preflight-declined handling failed message=${message.id}: ${error instanceof Error ? error.message : String(error)}; retrying without preparing.`,
+			);
+			if (disposition && !disposition.completed && !disposition.terminal) {
+				const marked = await this.persistDeclinedIntent(disposition, message, sourceOrigin, engagement);
+				if (marked === "accepted")
+					return await this.completeAcceptedImage(disposition, message, sourceOrigin, channelId);
+				return this.deferImageFailure(marked ?? disposition);
+			}
+			return "unavailable";
+		}
+		this.forgetAttempts(message.id);
+		this.#preflightDeclinedIds.delete(message.id);
+		this.#imageSourceFences.delete(message.id);
+		this.#acceptThreadRoot(message.id);
+		this.#joinedThreadHistory.delete(message.id);
+		return "acked";
+	}
+
+	/**
+	 * Revalidate a pending declined-context source immediately before persisting its
+	 * body. A delete/edit delivered while ordering or cursor work waited is preserved
+	 * in the source fence: a deleted source must not persist the captured snapshot, and
+	 * an edited source contributes its current body rather than the stale capture.
+	 */
+	private async resolveDeclinedContextSource(
+		message: DiscordInboundMessage,
+		channelId: string,
+	): Promise<
+		| { readonly status: "current"; readonly message: DiscordInboundMessage }
+		| { readonly status: "deleted" }
+		| { readonly status: "unavailable" }
+	> {
+		if (this.#imageSourceFences.get(message.id) === DELETED_IMAGE_SOURCE_SUMMARY) return { status: "deleted" };
+		const fetched = await this.fetchImageSource(channelId, message.id, true);
+		if (!("message" in fetched)) return fetched.outcome === "gone" ? { status: "deleted" } : { status: "unavailable" };
+		if (this.#imageSourceFences.get(message.id) === DELETED_IMAGE_SOURCE_SUMMARY) return { status: "deleted" };
+		return { status: "current", message: fetched.message };
+	}
+
+	/** Bound repeated source-revalidation failures on a pending declined-context repair. */
+	private async declinedRevalidationExpired(messageId: string, channelId: string): Promise<boolean> {
+		this.noteAttempt(messageId, channelId, "retryable", "declined image source revalidation unavailable");
+		this.flushCursors();
+		const ledger = this.#cursors?.attempts[messageId];
+		const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+		return (ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS;
+	}
+
+	/**
+	 * Rebuild a declined context row for a non-image message through context-only
+	 * ingestion. The gateway receipt written atomically with that row is its durable
+	 * never-turn fence, so no bounded image-outbox fence is needed.
+	 */
+	private async repairDeclinedMessageContext(
+		message: DiscordInboundMessage,
+		origin: OriginRef,
+		engagement: EngagementContext,
+	): Promise<RecoveryDelivery> {
+		const recorded = await this.recordDeclinedImageContext(message, origin, engagement);
+		if (recorded === "recorded") {
+			this.forgetAttempts(message.id);
+			this.#acceptThreadRoot(message.id);
+			this.#joinedThreadHistory.delete(message.id);
+			return "acked";
+		}
+		if (recorded === "accepted") {
+			this.markAccepted(message.id, origin);
+			await this.cursorsFlushed;
+			this.forgetAttempts(message.id);
+			this.#acceptThreadRoot(message.id);
+			this.#joinedThreadHistory.delete(message.id);
+			return "skip";
+		}
+		const ledger = this.#cursors?.attempts[message.id];
+		const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+		if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+			const current = this.#cursors;
+			const acknowledged = current?.acknowledged[message.id];
+			if (current && acknowledged?.declined === true && acknowledged.contextRepair === true) {
+				const { contextRepair: _repair, ...declined } = acknowledged;
+				console.error(
+					`Discord declined context repair refused message=${message.id} channel=${origin.conversationId}: ${ledger?.summary ?? "terminal rejection"}; keeping the declined fence without retrying.`,
+				);
+				this.persist({ ...current, acknowledged: { ...current.acknowledged, [message.id]: declined } });
+			}
+			this.forgetAttempts(message.id);
+			this.#acceptThreadRoot(message.id);
+			this.#joinedThreadHistory.delete(message.id);
+			return "skip";
+		}
+		return "unavailable";
+	}
+
+	/**
+	 * A context-only send discovered the id was already accepted in the gateway.
+	 * Replace any pending declined fence with accepted restore evidence so a later
+	 * database restore replays this image instead of keeping it context-only forever.
+	 */
+	private async completeAcceptedImage(
+		entry: PendingImage | undefined,
+		message: DiscordInboundMessage,
+		sourceOrigin: OriginRef,
+		channelId: string,
+	): Promise<ImageOutcome> {
+		const sourceIdentity = imageSourceIdentity(message);
+		const sourceText = typeof message.content === "string" ? message.content : "";
+		const base: PendingImage = entry ?? {
+			messageId: message.id,
+			channelId,
+			sourceIdentity,
+			sourceText,
+		};
+		const dm = base.dm === true || sourceOrigin.kind === "dm";
+		await this.ensureCursors();
+		const durableMatch = await this.hasDurableAcceptedImageSource(message.id, sourceIdentity, sourceText);
+		const { sourceIdentity: _baseSourceIdentity, sourceText: _baseSourceText, ...baseWithoutSource } = base;
+		const acceptedEntry: PendingImage = {
+			...(durableMatch ? { ...base, sourceIdentity, sourceText } : baseWithoutSource),
+			origin: base.origin ?? sourceOrigin,
+			...(dm ? { dm: true } : {}),
+		};
+		this.markAccepted(message.id, sourceOrigin, durableMatch ? { sourceIdentity, sourceText } : undefined);
+		await this.cursorsFlushed;
+		// Accepted evidence wins over any delete/edit fence that raced the preflight;
+		// clear owner-scoped admission state so a restored replay starts clean.
+		this.#imageSourceFences.delete(message.id);
+		this.#preflightDeclinedIds.delete(message.id);
+		this.#imageAdmissionFailures.delete(message.id);
+		this.#imageUnsent.delete(message.id);
+		return await this.completeAcknowledgedImage(acceptedEntry);
+	}
+
+	/** Finalize a recovery-repaired declined fence whose context-only repair is now durable. */
+	private async finalizeDeclinedImageFence(
+		entry: PendingImage,
+		message: DiscordInboundMessage,
+		fallbackOrigin: OriginRef,
+		fallbackChannelId: string,
+	): Promise<boolean> {
+		if (entry.declinedPending !== true && entry.restoredContextPending !== true) return true;
+		try {
+			await this.#imageOutbox.put(this.declinedImageFence(entry, message, fallbackOrigin, fallbackChannelId, false));
+			this.#imageSourceFences.delete(entry.messageId);
+			this.releaseImageWaiters(entry.messageId);
+			return true;
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return false;
+			console.error(
+				`Discord declined image fence finalization failed message=${entry.messageId}: ${error instanceof Error ? error.message : String(error)}; retrying context repair.`,
+			);
+			return false;
+		}
+	}
+
+	/**
+	 * Give up context-only repair after its bounded attempts are exhausted, making the
+	 * terminal refusal durable so recovery skips the id instead of wedging its cursor.
+	 */
+	private async abandonDeclinedImageContext(
+		entry: PendingImage,
+		message: DiscordInboundMessage,
+		fallbackOrigin: OriginRef,
+		fallbackChannelId: string,
+		summary: string,
+	): Promise<boolean> {
+		try {
+			await this.#imageOutbox.put({
+				...this.declinedImageFence(entry, message, fallbackOrigin, fallbackChannelId, false),
+				adapterDeclined: true,
+			});
+		} catch (error) {
+			console.error(
+				`Discord declined image refusal persistence failed message=${entry.messageId}: ${error instanceof Error ? error.message : String(error)}; keeping recovery retryable.`,
+			);
+			return false;
+		}
+		await this.rejectImageAdmission(entry.messageId, entry.channelId, summary, true);
+		return true;
+	}
+
+	private async prepareImageOrigin(
+		message: DiscordInboundMessage,
+		engagement: EngagementContext,
+		origin: OriginRef,
+		unnamed: UnnamedThreads,
+		channelId: string,
+	): Promise<OriginRef> {
+		return await this.prepareThreadOrigin(message, engagement, origin, {
+			unnamed,
+			recoverAmbiguous: async (messageId) => {
+				const attached = (message as { thread?: unknown }).thread;
+				const existing = isRecoveryThread(attached, channelId)
+					? attached
+					: await this.discord.channels.fetch(messageId).catch(() => undefined);
+				if (!isRecoveryThread(existing, channelId) || existing.id !== messageId) return undefined;
+				return {
+					platform: "discord",
+					kind: "thread",
+					conversationId: existing.id,
+					parentId: channelId,
+					threadVisibility: "public",
+				};
+			},
+		});
+	}
+
+	private async processOwnedImage(
+		message: DiscordInboundMessage,
+		engagement: EngagementContext,
+		unnamed: UnnamedThreads,
+		turn: Promise<void> = RESOLVED_TURN,
+		recovered = false,
+		ordered = false,
+		retry = false,
+		livePresence = !recovered && !ordered,
+	): Promise<ImageOutcome> {
+		const sourceOrigin = discordMessageOrigin(message);
+		const channelId = sourceOrigin.conversationId;
+		let entry: PendingImage | undefined;
+		let preflight: "engaged" | "declined" | "duplicate" | "unavailable" | undefined;
+		let createdEntry = false;
+		try {
+			entry = await this.#imageOutbox.get(message.id);
+			if (!entry) {
+				await this.ensureCursors();
+				const savedAck = this.#cursors?.acknowledged[message.id];
+				if (savedAck?.declined === true) {
+					if (savedAck.contextRepair === true)
+						return await this.finishDeclinedImage(undefined, message, sourceOrigin, engagement, turn, false);
+					this.#acceptThreadRoot(message.id);
+					this.#joinedThreadHistory.delete(message.id);
+					return "acked";
+				}
+				// An unresolved legacy ACK is neither accepted nor declined: never
+				// promote or complete it as context-only before the disposition resolves.
+				if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(message.id);
+				if (savedAck !== undefined) {
+					const sourceIdentity = imageSourceIdentity(message);
+					const sourceText = typeof message.content === "string" ? message.content : "";
+					const durableMatch = await this.hasDurableAcceptedImageSource(message.id, sourceIdentity, sourceText);
+					const rootRequiresReconciliation = await this.imageRootReconciliationRequired(
+						message,
+						engagement,
+						sourceOrigin,
+						unnamed,
+						savedAck,
+					);
+					if (!durableMatch) {
+						// A source-less legacy ACK cannot complete a parent-origin root before its
+						// thread move is reconciled: send under the resolved thread origin so the
+						// gateway's atomic move and image-equality checks decide the outcome. Outside
+						// an active root barrier an ID-only or mismatched ACK cannot prove the currently
+						// observed image was accepted, so fence an unknown-payload tombstone instead.
+						if (!rootRequiresReconciliation)
+							return await this.completeAcceptedImage(undefined, message, sourceOrigin, channelId);
+					} else if (savedAck.restoredUnverified !== true && !rootRequiresReconciliation) {
+						// A verified accepted ACK with no durable intent is already covered by the
+						// gateway's inbound ledger; replaying it would only duplicate the turn.
+						this.#acceptThreadRoot(message.id);
+						this.#joinedThreadHistory.delete(message.id);
+						return "skip";
+					}
+					// The restored database lost the accepted row, or the root still needs its
+					// thread reconciliation; fall through while the ACK remains durable so a
+					// matching source sends once and a failure keeps evidence.
+				}
+				// Register first-seen DMs before awaiting preflight: Discord cannot
+				// enumerate an unknown DM on restart, so an interrupted probe must
+				// still leave a recovery target.
+				await this.rememberInboundDm(sourceOrigin);
+				await this.cursorsFlushed;
+				entry = {
+					messageId: message.id,
+					channelId,
+					createdAt: Date.now(),
+					sourceIdentity: imageSourceIdentity(message),
+					sourceText: typeof message.content === "string" ? message.content : "",
+					preflight: "pending",
+					...(livePresence ? { live: true } : {}),
+					...(sourceOrigin.kind === "dm" ? { dm: true } : {}),
+				};
+				// Persist the minimal retryable intent before awaiting preflight. The
+				// durable row keeps the image and its context recoverable if the
+				// adapter stops while the engagement probe is pending.
+				await this.#imageOutbox.put(entry);
+				createdEntry = true;
+				// Presence eligibility is captured live-ingress provenance, not whichever
+				// `recovered` value a retry path chose to re-enter with.
+				if (livePresence) this.rememberLiveImage(entry.messageId);
+				this.#imageAdmissionFailures.delete(message.id);
+				this.#imageUnsent.delete(message.id);
+			}
+			if (
+				!entry.request &&
+				entry.completed !== true &&
+				entry.terminal !== true &&
+				entry.preflight !== "authorized" &&
+				entry.preflight !== "declined"
+			) {
+				if (this.#preflightDeclinedIds.has(message.id)) {
+					preflight = "declined";
+				} else {
+					// A fresh-thread image reply may arrive while its mention-open root is
+					// still awaiting durable acceptance. Preflight before that barrier settles
+					// observes no durable root engagement and would permanently decline the
+					// image, so wait for the root and re-evaluate against durable engagement.
+					const admission = await this.awaitThreadRootAdmission(sourceOrigin, message.id, true);
+					if (admission === "link-lost") return "unavailable";
+					if (admission === "deferred") return await this.deferImageFailure(entry);
+					preflight = await this.preflightImageEngagement(sourceOrigin, engagement, message.id);
+				}
+				if (preflight === "engaged") {
+					entry = { ...entry, preflight: "authorized" };
+					await this.#imageOutbox.put(entry, { authorized: true });
+				} else if (preflight === "declined") {
+					this.#rememberPreflightDeclined(message.id);
+					// Persist the authoritative declined marker immediately after preflight
+					// returns declined, before any further await or exit, so interruption or
+					// restart recovery can never re-evaluate preflight and promote the image.
+					const marked = await this.persistDeclinedIntent(entry, message, sourceOrigin, engagement);
+					if (marked === "accepted") return await this.completeAcceptedImage(entry, message, sourceOrigin, channelId);
+					if (!marked) return await this.deferPreflightDeclineFailure(entry);
+					entry = marked;
+				} else if (preflight === "unavailable" && entry.preflight !== "retryable") {
+					entry = { ...entry, preflight: "retryable" };
+					await this.#imageOutbox.put(entry);
+				}
+			} else if (entry.preflight === "declined" && preflight === undefined) {
+				await this.ensureCursors();
+				// A durable declined acknowledgement already fences this intent; keep the
+				// existing completion path for it instead of publishing context again.
+				if (!(await this.hasDurableDeclinedAcknowledgement(entry.messageId))) preflight = "declined";
+			}
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return "unavailable";
+			// The outbox is the authoritative intent once admitted, but a first-seen DM
+			// must stay discoverable even when admission never succeeds. Register the
+			// recovery target independently before the bounded admission refusal.
+			if (sourceOrigin.kind === "dm") {
+				await this.rememberInboundDm(sourceOrigin);
+				await this.cursorsFlushed;
+			}
+			// Capacity is retried like I/O: scheduleImageRetry runs a recovery pass
+			// before the next attempt, giving watermark-safe compaction a chance to
+			// reclaim completed evidence. Only a real live waiter is eventually
+			// released by the bounded dead letter.
+			const attempts = (this.#imageAdmissionFailures.get(message.id) ?? 0) + 1;
+			const refusal =
+				error instanceof ImageOutboxCapacityError || /admission bound/i.test(String(error))
+					? "image outbox admission bound reached"
+					: "image outbox unavailable";
+			this.#imageAdmissionFailures.set(message.id, attempts);
+			if (this.#imageAdmissionFailures.size > 10_000)
+				this.#imageAdmissionFailures.delete(this.#imageAdmissionFailures.keys().next().value as string);
+			if (attempts < MAX_IMAGE_ADMISSION_FAILURES || recovered || ordered || !this.#imageSettled.has(message.id)) {
+				console.error(
+					`Discord image outbox admission failed message=${message.id} attempt=${attempts} (${refusal}); retrying without sending.`,
+				);
+				throw error;
+			}
+			this.#imageAdmissionFailures.delete(message.id);
+			await this.rejectImageAdmission(
+				message.id,
+				channelId,
+				`image outbox unavailable after ${attempts} admission attempts`,
+			);
+			return "skip";
+		}
+		if (this.#disposed) return "unavailable";
+		if (preflight === "duplicate") {
+			// Durable accepted inbound/swept evidence outranks the current decline policy,
+			// but ID-only evidence never proves this observed image payload was accepted.
+			// completeAcceptedImage keeps replay evidence only when a durable source match exists.
+			if (!entry) return "unavailable";
+			const ack = this.#cursors?.acknowledged[entry.messageId];
+			// An accepted duplicate must not settle an active parent-root barrier before
+			// its thread-origin reconciliation reaches the gateway.
+			const rootRequiresReconciliation = await this.imageRootReconciliationRequired(
+				message,
+				engagement,
+				sourceOrigin,
+				unnamed,
+				ack,
+			);
+			if (!rootRequiresReconciliation) return await this.completeAcceptedImage(entry, message, sourceOrigin, channelId);
+		}
+		if (preflight === "declined") {
+			// Unengaged images are still conversation context, never downloaded bytes or a turn.
+			// Persist the authoritative declined disposition before publishing context-only
+			// ingestion, and finalize its fence only after the context record succeeds.
+			return await this.finishDeclinedImage(entry, message, sourceOrigin, engagement, turn, false);
+		}
+		if (!entry) return "unavailable";
+		this.#imageAdmissionFailures.delete(message.id);
+		this.#imageUnsent.delete(message.id);
+		// The delete/edit handler may have fenced this owner while its first journal
+		// read was still in flight. Apply the fence now that the intent is durable: the
+		// terminal row stops every later replay and no bytes have been downloaded yet.
+		const admissionFence = this.#imageSourceFences.get(message.id);
+		if (admissionFence) {
+			// A pending declined fence is already completed evidence whose context repair
+			// still owes revalidation; keep its invalidation through to that repair.
+			if (!isDeclinedContextPendingImage(entry)) {
+				// Final evidence already means no send is possible; never rewrite it into a
+				// terminal row merely because the fence's own lookup failed transiently.
+				if (entry.completed || entry.terminal) this.#imageSourceFences.delete(message.id);
+				else return this.terminateImage(entry, admissionFence);
+			}
+		}
+		// A pending declined disposition is authoritative even if policy now engages or
+		// the source was edited: finish its context repair before any image work.
+		if (isDeclinedContextPendingImage(entry)) {
+			return await this.finishDeclinedImage(entry, message, sourceOrigin, engagement, turn, true);
+		}
+		const admittedIdentity = entry.sourceIdentity ?? imageSourceIdentity(message);
+		const admittedText = entry.sourceText ?? (typeof message.content === "string" ? message.content : "");
+		if (
+			entry.sourceIdentity !== undefined &&
+			(admittedIdentity !== imageSourceIdentity(message) ||
+				admittedText !== (typeof message.content === "string" ? message.content : ""))
+		)
+			return this.terminateImage(entry, "image source changed after the message was edited");
+		// Best-effort: the durable outbox already makes this channel discoverable.
+		// A failing cursor store must not silence the DM's image while text flows.
+		//
+		// A restored intent is already a durable replay target and may belong to a DM
+		// beyond the bounded known-DM set; registering it here would give it the newest
+		// retention slot and evict a genuinely live DM. The row itself keeps the channel
+		// discoverable until the replay completes.
+		if (!entry?.restored && !createdEntry) {
+			await this.rememberInboundDm(sourceOrigin);
+			// Give the registration its write before the first send, so an unknown DM is
+			// in knownDms when a later restart has to find it. A broken store resolves
+			// this chain without throwing; the outbox remains the authoritative intent.
+			await this.cursorsFlushed;
+		}
+		if (entry.completed) {
+			this.#acceptThreadRoot(entry.messageId);
+			this.#joinedThreadHistory.delete(entry.messageId);
+			return "skip";
+		}
+		if (entry.terminal) {
+			if (!entry.audited) await this.recordTerminalImage(entry, "image intent was previously rejected");
+			this.#releaseUnrecoverableThreadRoot(entry.messageId, "terminal-message");
+			return "skip";
+		}
+		await this.ensureCursors();
+		// The outbox-only deadline here lets an acknowledged-declined completion below send its
+		// declined tombstone before expiring via the cursor attempt ledger it owns.
+		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
+		const savedAck = this.#cursors?.acknowledged[entry.messageId];
+		const rootRequiresReconciliation =
+			savedAck !== undefined && this.#imageRootRequiresReconciliation(entry.messageId, savedAck);
+		if (savedAck !== undefined) {
+			if (savedAck.declined === true && savedAck.contextRepair === true)
+				return await this.finishDeclinedImage(entry, message, sourceOrigin, engagement, turn, false);
+			// An unresolved legacy ACK has no proven disposition: never create an
+			// engaged turn or complete its outbox until evidence resolves it.
+			if (savedAck.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
+			if (savedAck.restoredUnverified !== true && !rootRequiresReconciliation)
+				return this.completeAcknowledgedImage(entry);
+		}
+		if (isImageControlCommandBody(admittedText))
+			return this.terminateImage(entry, "image input cannot be combined with a control command", true);
+		// Live ingress and every independent recovery dispatch are separate owners: none of
+		// them carries the batch pass's per-channel cursor, so each asks the journal before
+		// preparing bytes or sending. The batch loops keep their own hold to avoid this work.
+		if (await this.hasUnresolvedImagePredecessor(entry)) return this.deferImageFailure(entry);
+		await turn;
+		if (entry.request) {
+			if (rootRequiresReconciliation) {
+				const requestOrigin =
+					(entry.request.origin as OriginRef | undefined) ?? entry.origin ?? discordMessageOrigin(message);
+				if (requestOrigin.kind !== "thread") {
+					const origin = await this.prepareImageOrigin(message, engagement, requestOrigin, unnamed, channelId);
+					if (origin !== entry.origin || origin !== requestOrigin) {
+						entry = { ...entry, origin, request: { ...entry.request, origin } };
+						await this.#imageOutbox.put(entry);
+					}
+				}
+			}
+			return this.sendPendingImage(entry, livePresence);
+		}
+		if (preflight === "unavailable") return this.deferImageFailure(entry);
+		let prepared: { readonly images: PromptImage[] } | undefined;
+		let imageSource = message;
+		let refreshed = false;
+		const sourceIdentity = admittedIdentity;
+		for (let attempt = 1; attempt <= RECOVERY_MAX_ATTEMPTS; attempt++) {
+			try {
+				prepared = await this.prepareImages(imageSource);
+				break;
+			} catch (error) {
+				if (error instanceof DiscordImagePreparationError && error.refreshSource && !refreshed) {
+					try {
+						const channel = await this.discord.channels.fetch(channelId);
+						if (!isRecoverableChannel(channel)) return this.deferImageFailure(entry);
+						// The refresh exists to replace expired signed urls; a cache hit would
+						// return the same expired urls, so the fetch is forced.
+						const fresh: unknown = await (
+							channel.messages as unknown as { fetch(options: { message: string; force: boolean }): Promise<unknown> }
+						).fetch({ message: message.id, force: true });
+						if (!fresh || typeof fresh !== "object" || !("author" in fresh)) return this.deferImageFailure(entry);
+						const refreshedMessage = fresh as DiscordInboundMessage;
+						// The message was refetched because its signed urls expired. If the author
+						// edited it in the meantime, the new attachment is different bytes than the
+						// intent was recorded for; replaying it would answer an image the user
+						// replaced, and re-preparing forever would wedge the conversation.
+						if (imageSourceIdentity(refreshedMessage) !== sourceIdentity || refreshedMessage.content !== admittedText)
+							return this.terminateImage(entry, "image source changed after the message was edited");
+						imageSource = refreshedMessage;
+						refreshed = true;
+						attempt--;
+						continue;
+					} catch {
+						return this.deferImageFailure(entry);
+					}
+				}
+				if (error instanceof ImagePreparationBudgetError) {
+					// Move backpressure off the work quota when a parked slot is available.
+					const parked = { ...entry, deferred: true };
+					try {
+						await this.#imageOutbox.put(parked);
+					} catch (error) {
+						// Keep the original admitted slot and ordering until budget recovers.
+						if (!(error instanceof ImageOutboxCapacityError)) throw error;
+						return this.deferImageFailure(entry);
+					}
+					// A parked row is a durable retry target, not pending delivery, so the ordered
+					// ingress must not stay behind it. Release the waiters here as well: a first
+					// park that failed on the journal only becomes visible a retry later.
+					this.releaseImageWaiters(entry.messageId);
+					return this.deferImageFailure(parked);
+				}
+				if (error instanceof DiscordImagePreparationError && error.disposition === "terminal") {
+					return this.terminateImage(entry, "image input rejected");
+				}
+				if (attempt < RECOVERY_MAX_ATTEMPTS) await this.sleep(RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** (attempt - 1));
+			}
+		}
+		if (!prepared) return this.deferImageFailure(entry);
+		// A refetched message can have been edited since the intent was recorded.
+		// Never downgrade a pending image to a text-only message; a source that can
+		// never carry the image again is a terminal intent, not a silent wedge.
+		if (prepared.images.length === 0) return this.terminateImage(entry, "image attachment no longer present");
+		// A delete or edit can invalidate the row while images were preparing. Re-read
+		// the authoritative row before persisting a request or creating a destination;
+		// the stale local entry must not resurrect a terminally invalidated intent.
+		// An unreadable store is never evidence that the intent is still live, so a
+		// failed read defers instead of preparing and sending blind.
+		let latest: PendingImage | undefined;
+		try {
+			latest = await this.#imageOutbox.get(message.id);
+		} catch {
+			return this.deferImageFailure(entry);
+		}
+		if (latest?.completed) {
+			this.#imageSourceFences.delete(message.id);
+			return "skip";
+		}
+		if (latest?.terminal) {
+			if (!latest.audited) await this.recordTerminalImage(latest, "image intent was previously rejected");
+			else this.#imageSourceFences.delete(message.id);
+			return "skip";
+		}
+		// The invalidation fence must survive a transient terminal-write failure: the
+		// row can still be non-terminal here after that failed attempt, and sending it
+		// would answer the deleted or edited source.
+		const preparedFence = this.#imageSourceFences.get(message.id);
+		if (preparedFence) return this.terminateImage(latest ?? entry, preparedFence);
+		// Identity from the Discord message id is stable across a restart; every live
+		// intent's destination (channel or thread) is persisted with it, so a retry
+		// answers where the first attempt already did. The thread lifecycle is shared
+		// with live/recovery preparation so one message id creates at most one thread.
+		let origin = entry.origin ?? discordMessageOrigin(message);
+		if (entry.origin === undefined || (rootRequiresReconciliation && origin.kind !== "thread")) {
+			origin = await this.prepareImageOrigin(message, engagement, origin, unnamed, channelId);
+			if (origin !== entry.origin) {
+				entry = { ...entry, origin };
+				await this.#imageOutbox.put(entry);
+			}
+		}
+		const body = withTranscript(
+			describeInboundBody(imageSource),
+			await transcribeIfVoice(imageSource, this.config.voice),
+		);
+		const receivedAt =
+			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
+		const baseRequest = {
+			origin,
+			text: body,
+			engagement,
+			messageId: message.id,
+			...(receivedAt ? { receivedAt } : {}),
+			...(firstVoiceMessage(message) ? { voice: true } : {}),
+			images: prepared.images,
+		};
+		// Persist the bounded joined-thread snapshot with the durable request so a
+		// restart replay sends the same contextual history the first send carried.
+		const joinedHistory = this.#joinedThreadHistory.get(message.id);
+		const fittedHistory = boundedJoinedThreadHistory(
+			baseRequest as unknown as Omit<ChatSendParams, "history">,
+			joinedHistory,
+			`Discord chat.send message=${message.id} channel=${origin.conversationId}`,
+		);
+		const request = fittedHistory?.length ? { ...baseRequest, history: fittedHistory } : baseRequest;
+		// Prepared bytes mean the intent left the parked pool: drop the marker so it is
+		// charged against the work quota from here on.
+		const { deferred: _parked, ...progressed } = entry;
+		entry = {
+			...progressed,
+			request,
+			sourceIdentity: admittedIdentity,
+			sourceText: admittedText,
+			...(origin.kind === "dm" ? { dm: true } : {}),
+		};
+		await this.#imageOutbox.put(entry);
+		// Source diagnosis and preparation may proceed, but an independently
+		// recovered intent must not cross the history horizon at send time.
+		if ((recovered || retry) && !ordered && this.aheadOfImageHorizon(entry)) {
+			// A live retry may proceed only when no blocked history pass is known;
+			// recovered/offline intents always wait for the sorted history pass.
+			if (!retry || this.#blockedRecoveryChannels.has(entry.channelId)) return this.deferImageFailure(entry);
+		}
+		const result = await this.sendPendingImage(entry, livePresence);
+		return result;
+	}
+
+	/** The recovery horizon an independently retried image must not cross. */
+	private aheadOfImageHorizon(entry: PendingImage): boolean {
+		const cursors = this.#cursors;
+		if (!cursors) return false;
+		const watermark = cursors.recoveredThrough[entry.channelId] ?? cursors.quarantined[entry.channelId]?.watermark;
+		const horizon = watermark ?? snowflakeFromTimestamp(Date.now() - RECOVERY_BOOTSTRAP_LOOKBACK_MS);
+		return snowflakeIsAfter(entry.messageId, horizon);
+	}
+
+	/** Record that this process admitted the intent from live ingress. */
+	private rememberLiveImage(messageId: string): void {
+		this.#liveImageIds.add(messageId);
+		if (this.#liveImageIds.size > 10_000) this.#liveImageIds.delete(this.#liveImageIds.values().next().value as string);
+	}
+
+	/**
+	 * True when an older, still deliverable intent in the same conversation has not settled.
+	 * The batch pass holds its rows with a per-channel cursor, but a live dispatch, a
+	 * scheduled retry, and a direct journal replay are independent owners with no such
+	 * cursor, so each asks this before preparing or sending. "Conversation" is the intent's
+	 * own resolved destination when it has one: a live image can land in a parent channel
+	 * while its turn targets a thread, and a cross-source predecessor targeting that same
+	 * thread must still hold every retry and deferral. Parked (budget-backoff) rows are not
+	 * deliverable work and keep the documented exception; completed and terminal rows are
+	 * resolved evidence and never block unless their context-only continuation is pending.
+	 * An unreadable journal cannot prove ordering, so it holds the intent retryable instead
+	 * of sending out of order. Recovery-driven context repair passes
+	 * `includeRestoredContextRepair = false` so it does not wait on other restored fences.
+	 */
+	private async hasUnresolvedImagePredecessor(
+		entry: PendingImage,
+		includeRestoredContextRepair = true,
+	): Promise<boolean> {
+		for (;;) {
+			// A pending restore can still turn an older completed row into a replay
+			// intent. Do not let this owner prepare or send past it.
+			await this.awaitRestoreReconciliation();
+			const generation = this.#imageGeneration;
+			const predecessors = await this.unresolvedImagePredecessors(
+				entry.messageId,
+				entry.channelId,
+				this.imageDestinationConversation(entry) ?? entry.channelId,
+				includeRestoredContextRepair,
+			);
+			// A rewind detected while the journal was read makes that read stale:
+			// completed rows it treated as resolved may still become replay intents.
+			if (
+				this.#restorePending ||
+				this.#restoreCheck ||
+				generation !== this.#imageGeneration ||
+				this.clientReconciliationPending()
+			)
+				continue;
+			// An unreadable journal cannot prove ordering, so it holds the intent retryable.
+			return predecessors === undefined || predecessors.length > 0;
+		}
+	}
+
+	/**
+	 * Older durable intents in one conversation that still owe delivery, or undefined when
+	 * the journal cannot be read. Terminal rows are resolved evidence and a parked row is not
+	 * deliverable work: both keep the documented release exceptions. A completed declined
+	 * fence whose context-only continuation is still pending (`declinedPending`) or whose
+	 * restored context repair is queued (`restoredContextPending`) remains a blocker across
+	 * restart until its repair finalizes or reaches a terminal refusal. Any unresolved row
+	 * past the 24h intent deadline is expired evidence and stops blocking even if its terminal
+	 * fence could not be persisted, so failures cannot hold later ingress indefinitely.
+	 *
+	 * `conversationId` widens the match to a restored image whose reply destination is that
+	 * conversation: a live image can live in a parent channel while its gateway turn targets
+	 * a thread, and text posted in that thread must still be held behind it. Every current
+	 * caller passes the intent's own resolved destination (falling back to its source
+	 * channel), so deferrals and retries cannot bypass a cross-source predecessor.
+	 */
+	private async unresolvedImagePredecessors(
+		messageId: string,
+		channelId: string,
+		conversationId?: string,
+		includeRestoredContextRepair = true,
+	): Promise<PendingImage[] | undefined> {
+		await this.ensureCursors();
+		let pending: readonly PendingImage[];
+		try {
+			pending = await this.#imageOutbox.load();
+		} catch {
+			return undefined;
+		}
+		return pending.filter(
+			(candidate) =>
+				candidate.messageId !== messageId &&
+				candidate.terminal !== true &&
+				!this.imageIntentExpired(candidate) &&
+				(!candidate.completed ||
+					isDeclinedPendingImage(candidate) ||
+					(includeRestoredContextRepair && isRestoredDeclinedContextPendingImage(candidate))) &&
+				// An unresolved legacy ACK is not deliverable work: it must never hold newer
+				// messages in the conversation behind it while its disposition is unknown.
+				this.#cursors?.acknowledged[candidate.messageId]?.legacyUnresolved !== true &&
+				candidate.deferred !== true &&
+				// A live owner whose ingress turn is still held has its turn-opening
+				// callback queued in OrderedIngress. Waiting on it from another ingress
+				// task can cycle (H waits for L while L's callback is queued behind H);
+				// live messages are serialized by ingress arrival order instead.
+				!this.#imageTurnOpen.has(candidate.messageId) &&
+				(candidate.channelId === channelId ||
+					(conversationId !== undefined && this.imageMayTarget(candidate, conversationId))) &&
+				snowflakeIsAfter(messageId, candidate.messageId),
+		);
+	}
+
+	private imageMayTarget(entry: PendingImage, conversationId: string): boolean {
+		const destination = this.imageDestinationConversation(entry);
+		if (destination !== undefined) return destination === conversationId;
+		// Discord threads created from a message share its snowflake. A crash
+		// between creation and persisting the origin leaves that thread a possible
+		// destination until adoption or a durable fallback to the parent. History-owned
+		// intents carry no `live` flag, so the requestless message id is the durable
+		// possible-destination evidence for both live and recovered starters.
+		return !entry.dm && !entry.request && entry.messageId === conversationId;
+	}
+
+	/** The conversation a durable image intent's acknowledged turn belongs to. */
+	private imageDestinationConversation(entry: PendingImage): string | undefined {
+		const origin = entry.origin;
+		if (origin && typeof origin.conversationId === "string" && origin.conversationId !== "")
+			return origin.conversationId;
+		const requestOrigin = entry.request?.origin as { conversationId?: unknown } | undefined;
+		return typeof requestOrigin?.conversationId === "string" && requestOrigin.conversationId !== ""
+			? requestOrigin.conversationId
+			: undefined;
+	}
+
+	/**
+	 * True when an unresolved intent passed its 24h deadline. Either clock (outbox
+	 * failureAt or the durable cursor attempt firstAt) can expire it; the earliest
+	 * observed failure bounds how long retries can hold later ingress.
+	 */
+	private imageIntentExpired(entry: PendingImage, now = Date.now()): boolean {
+		if (isImageIntentExpired(entry, now)) return true;
+		const firstAt = this.#cursors?.attempts[entry.messageId]?.firstAt;
+		return firstAt !== undefined && now - firstAt >= IMAGE_INTENT_MAX_AGE_MS;
+	}
+
+	/** Record a transient failure and enforce the 24h intent deadline on every retry. */
+	private async deferImageFailure(entry: PendingImage): Promise<ImageOutcome> {
+		await this.ensureCursors();
+		const failed = await this.noteImageFailure(entry);
+		if (this.imageIntentExpired(failed)) return this.terminateImage(failed, "image intent unresolved for 24 hours");
+		return "unavailable";
+	}
+
+	/**
+	 * A preflight-declined intent whose marker write and context-only fallback both
+	 * failed still owes a bounded retry. Persist the failure deadline when the outbox
+	 * accepts it, but always consult the durable cursor attempt clock so retries cannot
+	 * hold later ingress past the 24h deadline while those writes keep failing.
+	 */
+	private async deferPreflightDeclineFailure(entry: PendingImage): Promise<ImageOutcome> {
+		await this.ensureCursors();
+		let failed = entry;
+		try {
+			failed = await this.noteImageFailure(entry);
+		} catch {
+			// Outbox writes keep failing; the durable cursor attempt clock still bounds retries.
+		}
+		if (failed.failureAt === undefined && this.#cursors?.attempts[entry.messageId]?.firstAt === undefined) {
+			this.noteAttempt(entry.messageId, entry.channelId, "write-path-unknown", "declined image fallback failed");
+			this.flushCursors();
+			await this.cursorsFlushed;
+		}
+		if (!this.imageIntentExpired(failed)) return "unavailable";
+		try {
+			await this.terminateImage(failed, "image intent unresolved for 24 hours");
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return "unavailable";
+			console.error(
+				`Discord image intent expiry persistence failed message=${entry.messageId} channel=${entry.channelId}: ${error instanceof Error ? error.message : String(error)}; releasing ingress past the 24-hour deadline.`,
+			);
+			this.#imageDone.add(entry.messageId);
+			if (this.#imageDone.size > 10_000) this.#imageDone.delete(this.#imageDone.values().next().value as string);
+			this.#imageSourceFences.delete(entry.messageId);
+			this.cleanupImageState(entry.messageId);
+			this.#releaseUnrecoverableThreadRoot(entry.messageId, "terminal-message");
+		}
+		return "skip";
+	}
+
+	/** Persist the first unresolved failure so a restart cannot reset the 24h clock. */
+	private async noteImageFailure(entry: PendingImage): Promise<PendingImage> {
+		if (entry.failureAt !== undefined) return entry;
+		const next = { ...entry, failureAt: Date.now() };
+		await this.#imageOutbox.put(next);
+		return next;
+	}
+
+	private async terminateImage(entry: PendingImage, summary: string, beforeAuthorization = false): Promise<"skip"> {
+		await this.recordTerminalImage(entry, summary, beforeAuthorization);
+		this.#imageDone.add(entry.messageId);
+		if (this.#imageDone.size > 10_000) this.#imageDone.delete(this.#imageDone.values().next().value as string);
+		this.cleanupImageState(entry.messageId);
+		return "skip";
+	}
+
+	/**
+	 * Releases a message refused by admission before any intent existed. There is
+	 * no row to make terminal, so the dead letter is the durable diagnosis and the
+	 * waiter must be released here; otherwise the ordered ingress chain holds every
+	 * later message in the conversation forever.
+	 */
+	private async rejectImageAdmission(
+		messageId: string,
+		channelId: string,
+		summary: string,
+		fencePersisted = false,
+	): Promise<void> {
+		await this.ensureCursors();
+		if (this.#cursors) {
+			this.deadLetter({
+				messageId,
+				conversationId: channelId,
+				classification: "terminal-message",
+				attempts: this.#cursors.attempts[messageId]?.attempts ?? 1,
+				at: new Date().toISOString(),
+				summary: `${summary}; ${fencePersisted ? "declined fence persisted" : "no intent was persisted"}`,
+			});
+			this.forgetAttempts(messageId);
+			await this.cursorsFlushed;
+		}
+		this.#imageDone.add(messageId);
+		if (this.#imageDone.size > 10_000) this.#imageDone.delete(this.#imageDone.values().next().value as string);
+		this.#imageUnsent.add(messageId);
+		if (this.#imageUnsent.size > 10_000) this.#imageUnsent.delete(this.#imageUnsent.values().next().value as string);
+		this.cleanupImageState(messageId);
+		this.#releaseUnrecoverableThreadRoot(messageId, "terminal-message");
+		console.error(
+			`Discord image rejected message=${messageId} channel=${channelId}: ${summary}; dead-lettered ${fencePersisted ? "with a durable declined fence" : "without persistence"} so ingress is released.`,
+		);
+	}
+
+	/**
+	 * Durably records a rejected image intent, then releases its waiters. The
+	 * dead-letter write is best-effort: the terminal outbox state is what stops the
+	 * resend, so an unusable cursor store must not pin the conversation forever.
+	 *
+	 * A refusal decided before any chat.send is different evidence: the gateway
+	 * never authorized the message and never charged a turn, so it is kept as a
+	 * reclaimable declined fence instead of terminal quota. Otherwise a member who
+	 * can post but not engage the bot could exhaust a channel's terminal budget
+	 * with command captions and keep authorized images out.
+	 */
+	private async recordTerminalImage(entry: PendingImage, summary: string, beforeAuthorization = false): Promise<void> {
+		await this.ensureCursors();
+		const attempts = this.#cursors?.attempts[entry.messageId]?.attempts ?? 1;
+		if (this.#cursors) {
+			this.deadLetter({
+				messageId: entry.messageId,
+				conversationId: entry.channelId,
+				classification: "terminal-message",
+				attempts,
+				at: new Date().toISOString(),
+				summary,
+			});
+			await this.cursorsFlushed;
+			if (this.#cursorSaveFault)
+				console.error(
+					`Discord image dead-letter for message ${entry.messageId} could not be persisted; keeping the terminal outbox state.`,
+				);
+		}
+		await this.putImageCompletion(entry, {
+			messageId: entry.messageId,
+			channelId: entry.channelId,
+			...(beforeAuthorization
+				? { completed: true, completedAt: Date.now(), declined: true, adapterDeclined: true }
+				: { terminal: true, audited: this.#cursors !== undefined && !this.#cursorSaveFault }),
+			...(entry.dm ? { dm: true } : {}),
+		});
+		// Keep the cursor attempt clock until the terminal row is durable: a failed
+		// tombstone write must not reset the 24h deadline on the next retry.
+		if (this.#cursors) {
+			this.forgetAttempts(entry.messageId);
+			await this.cursorsFlushed;
+		}
+		// The durable row is now the fence, so the in-memory one has done its job.
+		// A failed write above leaves it set for the next owner/retry attempt.
+		this.#imageSourceFences.delete(entry.messageId);
+		this.#releaseUnrecoverableThreadRoot(entry.messageId, "terminal-message");
+		console.error(
+			beforeAuthorization
+				? `Discord image intent rejected before authorization message=${entry.messageId} channel=${entry.channelId} (${summary}); dead-lettered without chat.send or terminal quota.`
+				: `Discord image intent rejected message=${entry.messageId} channel=${entry.channelId} (${summary}); dead-lettered without chat.send.`,
+		);
+	}
+
+	/** Replay durable intents in per-conversation order before any history gate. */
+	private async replayDurableImages(pending: readonly PendingImage[] | undefined): Promise<void> {
+		const cursors = this.#cursors;
+		const conversations = new Map<string, PendingImage[]>();
+		for (const entry of pending ?? []) {
+			if (entry.completed) continue;
+			const rows = conversations.get(entry.channelId);
+			if (rows) rows.push(entry);
+			else conversations.set(entry.channelId, [entry]);
+		}
+		for (const rows of conversations.values()) {
+			// Journal insertion order records admission, not Discord order. Sort by the
+			// message snowflake so an older requestless intent is replayed before a newer
+			// request, matching the sorted history drain that follows.
+			rows.sort((a, b) => compareSnowflakeIds(a.messageId, b.messageId));
+			for (const entry of rows) {
+				if (entry.completed) continue;
+				if (entry.terminal) {
+					if (!entry.audited) await this.retryPendingImage(entry);
+					continue;
+				}
+				// With a known horizon, an intent above it belongs to the upcoming history
+				// window. Sending it here would place it before older missed text; the
+				// sorted history pass delivers both. Without a horizon there is nothing to
+				// merge against, so replay directly. Requestless rows take the same path:
+				// a restart between admission and request persistence must not be skipped
+				// while a newer intent overtakes it.
+				const watermark =
+					cursors?.recoveredThrough[entry.channelId] ?? cursors?.quarantined[entry.channelId]?.watermark;
+				const horizon = watermark ?? snowflakeFromTimestamp(Date.now() - RECOVERY_BOOTSTRAP_LOOKBACK_MS);
+				if (snowflakeIsAfter(entry.messageId, horizon)) continue;
+				const outcome = await this.retryPendingImage(entry);
+				if (outcome !== "unavailable") continue;
+				// The first unavailable predecessor holds newer sends in THIS conversation;
+				// other conversations still replay independently. A budget-parked row is not
+				// deliverable work, so it keeps the documented exception and does not hold the
+				// chain; completed and audited-terminal rows are already resolved evidence.
+				const latest = await this.#imageOutbox.get(entry.messageId).catch(() => undefined);
+				if (latest?.deferred === true) continue;
+				if (latest?.completed || (latest?.terminal && latest.audited)) continue;
+				break;
+			}
+		}
+	}
+
+	/**
+	 * Re-reads the source for persisted pending declined dispositions (including
+	 * unconfigured guild channels) and retries context-only ingestion before
+	 * settling the fence. Runs after history recovery so a configured channel's
+	 * history pass is not duplicated with an immediate context send.
+	 */
+	private async replayDeclinedPendingImages(passClient?: GajaewayClient): Promise<boolean> {
+		let pending: readonly PendingImage[];
+		try {
+			pending = await this.#imageOutbox.load();
+		} catch {
+			return true;
+		}
+		let incomplete = false;
+		const rows = pending
+			.filter((entry) => isDeclinedContextPendingImage(entry))
+			.sort((a, b) => compareSnowflakeIds(a.messageId, b.messageId));
+		const finalizedRestored = new Set<string>();
+		for (const entry of rows) {
+			if (passClient !== undefined && this.#client !== passClient) {
+				incomplete = true;
+				break;
+			}
+			if (
+				this.#imageOwners.has(entry.messageId) ||
+				this.#imageTurnOpen.has(entry.messageId) ||
+				this.#imageRetries.has(entry.messageId)
+			) {
+				incomplete = true;
+				continue;
+			}
+			let latest: PendingImage | undefined;
+			try {
+				latest = await this.#imageOutbox.get(entry.messageId);
+			} catch {
+				incomplete = true;
+				continue;
+			}
+			if (latest === undefined || !isDeclinedContextPendingImage(latest)) continue;
+			if (!(await this.replayDeclinedPendingImage(latest, passClient, finalizedRestored))) incomplete = true;
+		}
+		if (finalizedRestored.size > 0) {
+			try {
+				await this.#imageOutbox.finalizeDeclinedPending(finalizedRestored);
+				for (const messageId of finalizedRestored) this.resolveDeclinedPendingFence(messageId);
+			} catch {
+				incomplete = true;
+			}
+		}
+		return incomplete;
+	}
+
+	private async replayDeclinedPendingImage(
+		entry: PendingImage,
+		passClient?: GajaewayClient,
+		finalizedRestored?: Set<string>,
+	): Promise<boolean> {
+		const current = () => !this.#disposed && (passClient === undefined || this.#client === passClient);
+		let fetched: unknown;
+		try {
+			fetched = await this.discord.channels.fetch(entry.channelId);
+		} catch (error) {
+			if (isPermanentDiscordUnreadable(error)) {
+				return await this.settleUnreadableDeclinedPending(
+					entry,
+					error instanceof Error ? error.message : String(error),
+					finalizedRestored,
+				);
+			}
+			console.error(
+				`Discord declined context recovery could not fetch channel ${entry.channelId} for message=${entry.messageId}: ${error instanceof Error ? error.message : String(error)}; retrying.`,
+			);
+			return false;
+		}
+		if (!current()) return false;
+		if (!isRecoverableChannel(fetched)) {
+			return await this.settleUnreadableDeclinedPending(
+				entry,
+				"deleted, no access, or not a text channel",
+				finalizedRestored,
+			);
+		}
+		let message: DiscordInboundMessage | undefined;
+		try {
+			message = await fetchRecoveryMessageById(fetched, entry.messageId);
+		} catch (error) {
+			if (isPermanentDiscordUnreadable(error)) {
+				return await this.settleUnreadableDeclinedPending(
+					entry,
+					error instanceof Error ? error.message : String(error),
+					finalizedRestored,
+				);
+			}
+			console.error(
+				`Discord declined context recovery could not fetch message=${entry.messageId} channel=${entry.channelId}: ${error instanceof Error ? error.message : String(error)}; retrying.`,
+			);
+			return false;
+		}
+		if (!current()) return false;
+		// A source that no longer exists can never rebuild context; settle the fence so
+		// it does not wedge recovery. The final declined row still dedupes a replay.
+		if (!message) {
+			return await this.finalizeDeclinedPendingFence(entry, finalizedRestored);
+		}
+		const engagement = decideInbound(message, this.getBotUser(), this.config.channels);
+		if (!engagement) return await this.finalizeDeclinedPendingFence(entry, finalizedRestored);
+		const outcome = await this.processImage(
+			message,
+			engagement,
+			this.unnamedThreads,
+			RESOLVED_TURN,
+			true,
+			false,
+			false,
+			false,
+		);
+		return outcome !== "unavailable";
+	}
+
+	/** Settle a pending fence whose channel became permanently unreadable after quarantine. */
+	private async settleUnreadableDeclinedPending(
+		entry: PendingImage,
+		reason: string,
+		finalizedRestored?: Set<string>,
+	): Promise<boolean> {
+		if (this.noteUnreadableRecoveryTarget(entry.channelId, reason)) return false;
+		return await this.finalizeDeclinedPendingFence(entry, finalizedRestored);
+	}
+
+	private resolveDeclinedPendingFence(messageId: string): void {
+		this.forgetAttempts(messageId);
+		this.#imageSourceFences.delete(messageId);
+		this.#acceptThreadRoot(messageId);
+		this.#joinedThreadHistory.delete(messageId);
+		this.releaseImageWaiters(messageId);
+	}
+
+	private async finalizeDeclinedPendingFence(entry: PendingImage, finalizedRestored?: Set<string>): Promise<boolean> {
+		if (entry.declinedPending !== true && entry.restoredContextPending !== true) return true;
+		if (finalizedRestored !== undefined && entry.restoredContextPending === true) {
+			finalizedRestored.add(entry.messageId);
+			return true;
+		}
+		try {
+			const { declinedPending: _pending, restoredContextPending: _restoredPending, ...finalized } = entry;
+			await this.#imageOutbox.put(finalized);
+			this.resolveDeclinedPendingFence(entry.messageId);
+			return true;
+		} catch (error) {
+			console.error(
+				`Discord declined context fence finalization failed message=${entry.messageId}: ${error instanceof Error ? error.message : String(error)}; retrying.`,
+			);
+			return false;
+		}
+	}
+
+	/** Drop terminal rows only after the recovery watermark has passed them. */
+	private async compactTerminalImages(): Promise<void> {
+		const cursors = this.#cursors;
+		if (!cursors || this.#disposed) return;
+		try {
+			await this.#imageOutbox.compact((entry) => {
+				if (!entry.completed && !entry.terminal) return true;
+				// Read the live cursors per entry: a database-identity rewind may land while
+				// compaction is running, and comparing against the pre-rewind watermark would
+				// drop evidence the lowered floor still needs.
+				const live = this.#cursors ?? cursors;
+				const watermark = live.recoveredThrough[entry.channelId] ?? live.quarantined[entry.channelId]?.watermark;
+				if (watermark === undefined || snowflakeIsAfter(entry.messageId, watermark)) return true;
+				// Keep a short post-watermark grace so an in-flight settlement still
+				// observes the evidence before it is compacted below the watermark.
+				const age = Date.now() - (entry.completedAt ?? 0);
+				if (entry.completed) return age < IMAGE_REPLAY_RETENTION_MS;
+				// Restore reconciliation rewinds history by the full replay horizon. A terminal
+				// row compacted inside that window would be rediscovered as a fresh send — an
+				// edited message still carries its new image — so hold the evidence just as long
+				// as a completion tombstone.
+				const timestamp = Number((BigInt(entry.messageId) >> 22n) + 1_420_070_400_000n);
+				return Date.now() - timestamp < IMAGE_REPLAY_RETENTION_MS;
+			});
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return;
+			console.error("Discord image outbox terminal compaction failed; retaining rejected-image rows.");
+		}
+	}
+
+	/**
+	 * Completed rows whose source message is past the replay horizon protect
+	 * nothing: a restore rewinds every watermark only to that floor and history
+	 * never reads older, so the row can never suppress a replayed send. Keeping
+	 * it only spends the global completion quota. This is the routine reclamation
+	 * for rows watermark compaction cannot reach, and it deliberately covers DMs:
+	 * a DM ages out of the bounded known-DM set with no watermark at all, so
+	 * excluding it would let completed DMs fill the quota until an operator
+	 * intervened. Message age alone proves unreachability, so this does not wait
+	 * for a pass that read every target; a short outage elsewhere must not pin
+	 * aged evidence forever.
+	 */
+	private async reclaimAgedCompletedImages(): Promise<void> {
+		if (this.#disposed) return;
+		try {
+			const drop = new Set(
+				(await this.#imageOutbox.load())
+					.filter((entry) => entry.completed === true && isImageReplayBeyondDedupe(entry))
+					.map((entry) => entry.messageId),
+			);
+			if (drop.size > 0) await this.#imageOutbox.compact((entry) => !drop.has(entry.messageId));
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return;
+			console.error(
+				`Discord aged completion reclamation failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+
+	/**
+	 * Completed rows in channels history never revisits cannot be compacted by a
+	 * watermark. Remove them after compaction so live-only traffic in an
+	 * unconfigured channel cannot occupy the completion quota indefinitely.
+	 * Every row must also be past the replay horizon: a declined guild tombstone
+	 * is the only fence that keeps a later-reconfigured channel's recovery from
+	 * replaying the message as fresh work, because a gateway decline leaves no
+	 * accepted-turn dedupe record. DMs stay excluded here: within the replay
+	 * horizon a restore still needs their completion evidence, and
+	 * `reclaimAgedCompletedImages` reclaims them once no rewind can reach the
+	 * message.
+	 */
+	private async reclaimUnreachableCompletedImages(): Promise<void> {
+		// Durable scope only: per-pass discovery is incomplete by definition (a thread
+		// fetch can fail or fall outside the discovery window), and reclaiming a target
+		// a later pass will read loses evidence the gateway's dedupe window no longer
+		// covers.
+		const cursors = this.#cursors;
+		const reachable = new Set([
+			...Object.keys(this.config.channels ?? {}),
+			...Object.keys(cursors?.knownDms ?? {}),
+			...Object.keys(cursors?.recoveredThrough ?? {}),
+			...Object.keys(cursors?.quarantined ?? {}),
+			// Rendered unreadable on this or an earlier pass: keep its evidence until the
+			// channel is readable again. Retain-only, so it cannot hide a live target.
+			...this.#unreadableRecoveryTargets.keys(),
+		]);
+		try {
+			const drop = new Set(
+				(await this.#imageOutbox.load())
+					.filter(
+						(entry) =>
+							entry.completed && !entry.dm && !reachable.has(entry.channelId) && isImageReplayBeyondDedupe(entry),
+					)
+					.map((entry) => entry.messageId),
+			);
+			if (drop.size > 0) await this.#imageOutbox.compact((entry) => !drop.has(entry.messageId));
+		} catch (error) {
+			console.error(
+				`Discord unreachable completion reclamation failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+
+	/**
+	 * Reconcile a messageUpdate against a pending image intent. The update's
+	 * cached `before` can be a partial without attachments, so the caller's
+	 * before/after image predicate cannot recognize an image removal; compare the
+	 * fetched current source against the admitted source identity instead. Returns
+	 * true when a pending image intent was invalidated or fenced.
+	 */
+	async reconcileImageSourceUpdate(message: DiscordInboundMessage): Promise<boolean> {
+		const summary = "image source changed after the message was edited";
+		const active = this.#imageOwners.has(message.id);
+		if (active && selectNativeImageAttachments(message).length === 0) this.#imageSourceFences.set(message.id, summary);
+		let entry: PendingImage | undefined;
+		try {
+			entry = await this.#imageOutbox.get(message.id);
+		} catch {
+			return active || this.#imageSourceFences.has(message.id);
+		}
+		if (!entry) {
+			if (!active && !this.#imageSourceFences.has(message.id)) return false;
+			await this.invalidateImageSource(message.id, summary);
+			return true;
+		}
+		if (entry.completed || entry.terminal) {
+			if (isDeclinedContextPendingImage(entry)) {
+				this.#imageSourceFences.set(message.id, summary);
+				return true;
+			}
+			this.#imageSourceFences.delete(message.id);
+			return false;
+		}
+		const currentIdentity = imageSourceIdentity(message);
+		const currentText = typeof message.content === "string" ? message.content : "";
+		const changed =
+			(entry.sourceIdentity !== undefined && entry.sourceIdentity !== currentIdentity) ||
+			(entry.sourceText !== undefined && entry.sourceText !== currentText) ||
+			selectNativeImageAttachments(message).length === 0;
+		if (!changed) return false;
+		await this.invalidateImageSource(message.id, summary);
+		return true;
+	}
+
+	/** A deleted or edited Discord source invalidates a pending exact-request replay. */
+	async invalidateImageSource(messageId: string, summary: string): Promise<void> {
+		// Fence an ACTIVE owner synchronously, before any journal await. The owner may
+		// already have observed "no row" and still hold its first admission write; a
+		// lookup that lands in that gap would find nothing and let stale bytes through.
+		// Only an active owner can create that intent, so an unrelated deleted text
+		// message leaves no fence and no tombstone behind.
+		if (this.#imageOwners.has(messageId)) this.#imageSourceFences.set(messageId, summary);
+		try {
+			const entry = await this.#imageOutbox.get(messageId);
+			if (entry && !entry.completed && !entry.terminal) await this.terminateImage(entry, summary);
+			else if (entry && isDeclinedContextPendingImage(entry)) this.#imageSourceFences.set(messageId, summary);
+			else if (entry?.completed || entry?.terminal) this.#imageSourceFences.delete(messageId);
+		} catch {
+			// A store failure is retried by recovery; the synchronous fence stays so an
+			// owner that admits during this window still refuses to send.
+		}
+	}
+
+	/** Drop every per-id structure after the intent can never need another attempt. */
+	private cleanupImageState(id: string): void {
+		this.#imageAdmissionFailures.delete(id);
+		this.#preflightDeclinedIds.delete(id);
+		this.#imageSourceFences.delete(id);
+		this.#liveImageIds.delete(id);
+		const timer = this.#imageRetries.get(id);
+		if (timer) clearTimeout(timer);
+		this.#imageRetries.delete(id);
+		this.#imageRetryAttempts.delete(id);
+		this.#imageTurnOpen.delete(id);
+		this.releaseImageWaiters(id);
+	}
+
+	/** Release the ordered-ingress waiters of one image intent. */
+	private releaseImageWaiters(id: string): void {
+		for (const release of this.#imageSettled.get(id) ?? []) release();
+		this.#imageSettled.delete(id);
+	}
+
+	private ownImage(
+		id: string,
+		channelId: string,
+		work: () => Promise<ImageOutcome>,
+		retry: () => Promise<ImageOutcome>,
+	): Promise<ImageOutcome> {
+		const existing = this.#imageOwners.get(id);
+		if (existing) return existing.promise;
+		const generation = this.#imageGeneration;
+		const promise: Promise<ImageOutcome> = work()
+			.catch((error: unknown) => {
+				if (error instanceof RecoveryPassUnwind) {
+					if (this.#imageOwners.get(id) === owner) this.#imageOwners.delete(id);
+					throw error;
+				}
+				if (error instanceof ImageOutboxClosedError) return "unavailable" as const;
+				console.error(
+					`Discord image owner failed message=${id}: ${summarizeRecoveryFailure(error)}; retrying with backoff.`,
+				);
+				return "unavailable" as const;
+			})
+			.then((result) => {
+				this.#imageOwners.delete(id);
+				// An ACK can already have left the inbound gate when the database
+				// changes. Neither joined history nor the done cache may trust it.
+				if (owner.generation !== this.#imageGeneration) result = "unavailable";
+				if (result === "unavailable") this.#releaseUnrecoverableThreadRoot(id, "retryable");
+				if (result === "unavailable" && !this.#imageRetries.has(id)) {
+					this.scheduleImageRetry(id, channelId, retry);
+				} else if (result !== "unavailable") {
+					this.#imageDone.add(id);
+					if (this.#imageDone.size > 10_000) this.#imageDone.delete(this.#imageDone.values().next().value as string);
+					this.cleanupImageState(id);
+					if (!this.#disposed) void this.compactTerminalImages();
+				}
+				return result;
+			});
+		const owner = { generation, promise };
+		this.#imageOwners.set(id, owner);
+		return promise;
+	}
+
+	private scheduleImageRetry(id: string, channelId: string, retry: () => Promise<ImageOutcome>): void {
+		if (this.#disposed || this.#imageRetries.has(id)) return;
+		const attempt = this.#imageRetryAttempts.get(id) ?? 0;
+		this.#imageRetryAttempts.set(id, attempt + 1);
+		const delay = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_RETRY_BASE_MS * 2 ** Math.min(attempt, 6));
+		const timer = setTimeout(() => {
+			this.#imageRetries.delete(id);
+			if (this.#disposed) return;
+			void (async () => {
+				await this.recoverMissedMessages();
+				if (this.#disposed) return;
+				// Defer only while another recovery pass owns the adapter. A blocked
+				// channel is not a reason to skip the direct message fetch: that fetch is
+				// what reaches a permanent diagnosis and releases the waiter.
+				if (this.#recovering) {
+					// No owner ran, so this is the only re-arm; the timer map is empty here.
+					if (!this.#imageRetries.has(id)) this.scheduleImageRetry(id, channelId, retry);
+				} else await retry();
+			})();
+		}, delay);
+		timer.unref?.();
+		this.#imageRetries.set(id, timer);
+	}
+
+	private async deferMissingImageClient(entry: PendingImage): Promise<"unavailable"> {
+		entry = await this.noteImageFailure(entry);
+		if (this.imageIntentExpired(entry)) {
+			await this.terminateImage(entry, "image intent unresolved for 24 hours");
+			return "unavailable";
+		}
+		this.scheduleReconnect();
+		console.error(
+			`Discord image chat.send deferred message=${entry.messageId} channel=${entry.channelId}: gateway link unavailable.`,
+		);
+		return "unavailable";
+	}
+
+	private async sendPendingImage(entry: PendingImage, livePresence = false): Promise<ImageOutcome> {
+		const request = entry.request;
+		if (!request || !isReplayableImageRequest(request, entry.messageId))
+			return this.terminateImage(entry, "persisted image request is invalid");
+		if (isImageReplayBeyondDedupe(entry)) {
+			return this.terminateImage(entry, "image replay exceeds gateway dedupe retention");
+		}
+		await this.ensureCursors();
+		if (this.imageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
+		const savedAck = this.#cursors?.acknowledged[entry.messageId];
+		if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
+		if (
+			savedAck !== undefined &&
+			savedAck.restoredUnverified !== true &&
+			!this.#imageRootRequiresReconciliation(entry.messageId, savedAck)
+		)
+			return this.completeAcknowledgedImage(entry);
+		const requestOrigin = request.origin as OriginRef;
+		const admission = await this.awaitThreadRootAdmission(requestOrigin, entry.messageId);
+		if (admission === "link-lost") return "unavailable";
+		if (admission === "deferred") return await this.deferImageFailure(entry);
+		if (
+			requestOrigin.kind === "thread" &&
+			this.#ownsThreadRootBarrier(entry.messageId) &&
+			this.#client &&
+			!this.#gatewaySupportsThreadRootReconciliation(this.#client)
+		) {
+			this.#releaseUnrecoverableThreadRoot(entry.messageId, "retryable");
+			return "unavailable";
+		}
+		if (
+			isImageControlCommandBody(entry.sourceText ?? "") ||
+			isRenderedImageControlCommandBody(typeof request.text === "string" ? request.text : "")
+		)
+			return this.terminateImage(entry, "image input cannot be combined with a control command", true);
+		const generation = this.#imageGeneration;
+		// Preparation can span a restore. An actual send belongs to the
+		// generation it joins, not the one that started downloading bytes.
+		const owner = this.#imageOwners.get(entry.messageId);
+		if (owner) owner.generation = generation;
+		let barrierFailure: RecoveryFailureClass = "retryable";
+		let declinedFenced = false;
+		const verdict = await this.#inbound.join(entry.messageId, async () => {
+			// A delete/edit can invalidate the row while preparation, thread creation, or
+			// this gate's wait is pending. Re-read the authoritative row before dispatch so
+			// a stale owner never sends content whose source was removed or replaced.
+			// A failed read is not proof of a live intent: refuse rather than fail open.
+			let latest: PendingImage | undefined;
+			try {
+				latest = await this.#imageOutbox.get(entry.messageId);
+			} catch {
+				return "unavailable";
+			}
+			if (latest?.terminal || latest?.completed) {
+				this.#imageSourceFences.delete(entry.messageId);
+				return "unavailable";
+			}
+			// A failed terminal write leaves a non-terminal row behind; the fence, not
+			// the row, is the authority that the source is gone.
+			const sendFence = this.#imageSourceFences.get(entry.messageId);
+			if (sendFence) {
+				await this.terminateImage(latest ?? entry, sendFence);
+				return "unavailable";
+			}
+			if (!this.#client) return this.deferMissingImageClient(entry);
+			// The prepared bytes are not authority: the live source can be edited or
+			// cleared while preparation, the ingress wait, or a cache-missed update is
+			// in flight. Fail closed against the current Discord message immediately
+			// before chat.send, and re-read the durable row/fence so an invalidation
+			// that landed during that forced fetch cannot slip through.
+			const revalidated = await this.revalidateImageReplay(latest ?? entry);
+			if (!revalidated.ok) {
+				if (revalidated.terminal) {
+					await this.terminateImage(latest ?? entry, revalidated.summary);
+				} else {
+					entry = await this.noteImageFailure(latest ?? entry);
+					if (this.imageIntentExpired(entry)) await this.terminateImage(entry, "image intent unresolved for 24 hours");
+				}
+				return "unavailable";
+			}
+			// Final dispatch guard: a restore can start after the earlier predecessor
+			// check and during preparation or source validation. Re-check the restore
+			// state, the authoritative row/fence, and the predecessor set immediately
+			// before chat.send, and use the client only after its identity reconciliation
+			// has settled. The check and send share this synchronous handoff (no await
+			// between the last guard and client.request), so the decision cannot go stale.
+			for (;;) {
+				await this.awaitRestoreReconciliation();
+				const generationBeforeCheck = this.#imageGeneration;
+				let confirmed: PendingImage | undefined;
+				try {
+					confirmed = await this.#imageOutbox.get(entry.messageId);
+				} catch {
+					return "unavailable";
+				}
+				if (
+					this.#restorePending ||
+					this.#restoreCheck ||
+					generationBeforeCheck !== this.#imageGeneration ||
+					this.clientReconciliationPending()
+				)
+					continue;
+				if (!confirmed || confirmed.completed || confirmed.terminal) {
+					if (confirmed?.completed || confirmed?.terminal) this.#imageSourceFences.delete(entry.messageId);
+					return "unavailable";
+				}
+				const lateFence = this.#imageSourceFences.get(entry.messageId);
+				if (lateFence) {
+					await this.terminateImage(confirmed, lateFence);
+					return "unavailable";
+				}
+				const predecessors = await this.unresolvedImagePredecessors(
+					entry.messageId,
+					confirmed.channelId,
+					this.imageDestinationConversation(confirmed) ?? confirmed.channelId,
+				);
+				if (
+					this.#restorePending ||
+					this.#restoreCheck ||
+					generationBeforeCheck !== this.#imageGeneration ||
+					this.clientReconciliationPending()
+				)
+					continue;
+				if (predecessors === undefined || predecessors.length > 0) {
+					entry = await this.noteImageFailure(confirmed);
+					if (this.imageIntentExpired(entry)) await this.terminateImage(entry, "image intent unresolved for 24 hours");
+					return "unavailable";
+				}
+				const finalFence = this.#imageSourceFences.get(entry.messageId);
+				if (finalFence) {
+					await this.terminateImage(confirmed, finalFence);
+					return "unavailable";
+				}
+				if (this.#disposed) return "unavailable";
+				const client = this.#client;
+				if (!client) return this.deferMissingImageClient(confirmed);
+				const requestGeneration = this.#imageGeneration;
+				const requestClientEpoch = this.#clientEpoch;
+				try {
+					const { history: persistedHistory, ...replayBase } = request as unknown as ChatSendParams;
+					const history =
+						persistedHistory && persistedHistory.length > 0
+							? persistedHistory
+							: this.#joinedThreadHistory.get(entry.messageId);
+					const response = await client.request<{ engaged?: boolean; turnId?: string | null }>(
+						"chat.send",
+						boundedChatHistory(
+							replayBase,
+							history,
+							`Discord chat.send message=${entry.messageId} channel=${requestOrigin.conversationId}`,
+						),
+					);
+					// A restore or newly installed client can reconcile while this request is in
+					// flight and clear/replace the cursor this response was authorized against.
+					// A late old-generation ACK must not repopulate the reconciled cursor or arm
+					// presence; leave the image retryable so the restored gateway receives it.
+					if (
+						this.#disposed ||
+						this.#imageGeneration !== requestGeneration ||
+						this.#client !== client ||
+						this.#clientEpoch !== requestClientEpoch ||
+						this.#restorePending
+					)
+						return "unavailable";
+					// Presence belongs to a message this process admitted as live and whose
+					// acknowledgement opened a fresh turn. The persisted `live:true` marker is not
+					// eligibility (a restart or restore replay must stay silent), and a duplicate
+					// delivery reports engaged:true with turnId:null because the gateway already owns
+					// that turn; decorating it again would double the typing/status cycle.
+					const liveEligible = livePresence || this.#liveImageIds.has(entry.messageId);
+					if (liveEligible && response?.engaged && typeof response.turnId === "string" && response.turnId !== "") {
+						const origin = request.origin as OriginRef;
+						this.status?.arm(
+							origin.conversationId,
+							entry.messageId,
+							request.engagement as EngagementContext,
+							entry.channelId,
+						);
+						this.typing?.begin(origin.conversationId);
+					}
+					if (response?.engaged === false) {
+						const marked = this.markDeclined(entry.messageId, requestOrigin);
+						await this.cursorsFlushed;
+						if (marked === "bounded") {
+							// The cursor declined overflow is full. Establish the durable
+							// outbox fence before reporting the decline; local fence storage
+							// failure is backpressure, not a gateway send failure.
+							try {
+								await this.putImageCompletion(entry, this.declinedImageCompletion(entry, request.origin as OriginRef));
+								declinedFenced = true;
+							} catch (error) {
+								console.error(
+									`Discord image declined fence persistence failed message=${entry.messageId} channel=${entry.channelId}: ${error instanceof Error ? error.message : String(error)}; leaving request retryable.`,
+								);
+								try {
+									entry = await this.noteImageFailure(entry);
+								} catch {}
+								return "unavailable";
+							}
+						}
+						return "declined";
+					}
+					this.markAcknowledged(entry.messageId, requestOrigin, {
+						...(entry.sourceIdentity !== undefined ? { sourceIdentity: entry.sourceIdentity } : {}),
+						...(entry.sourceText !== undefined ? { sourceText: entry.sourceText } : {}),
+					});
+					await this.cursorsFlushed;
+					return "acked";
+				} catch (error) {
+					// A legacy rewind can rediscover an edited image whose original
+					// turn already exists. Retrying cannot replace that turn.
+					if (
+						(error as { code?: unknown } | null)?.code === "invalid_params" &&
+						error instanceof Error &&
+						(error.message === "messageId was already accepted with different image content" ||
+							error.message === "chat.send cannot combine prompt images with control commands")
+					) {
+						await this.terminateImage(entry, error.message);
+						return "unavailable";
+					}
+					const failure = classifyRecoveryFailure(error);
+					barrierFailure = failure;
+					const summary = summarizeRecoveryFailure(error);
+					// Never silent (#176): without this line an operator cannot tell that a
+					// channel's image intent is stuck.
+					console.error(
+						`Discord image chat.send failed message=${entry.messageId} channel=${entry.channelId}: ${summary}; left for image recovery.`,
+					);
+					this.noteAttempt(entry.messageId, entry.channelId, failure, summary);
+					this.flushCursors();
+					if (failure !== "terminal-message") this.scheduleReconnect();
+					entry = await this.noteImageFailure(entry);
+					if (this.imageIntentExpired(entry)) {
+						await this.terminateImage(entry, "image intent unresolved for 24 hours");
+						return "unavailable";
+					}
+					const terminalAttempts = this.#cursors?.attempts[entry.messageId]?.terminalAttempts ?? 0;
+					if (failure === "terminal-message" && terminalAttempts >= RECOVERY_MAX_ATTEMPTS) {
+						await this.terminateImage(entry, summary);
+						return "unavailable";
+					}
+					return "unavailable";
+				}
+			}
+		});
+		if (generation !== this.#imageGeneration) return "unavailable";
+		if (verdict === "unavailable") {
+			// The gate cannot carry "skip"; report it from the durable outcome so the
+			// owner does not arm a retry for an already dead-lettered intent.
+			const latest = await this.#imageOutbox.get(entry.messageId).catch(() => undefined);
+			if (latest?.completed) {
+				this.#acceptThreadRoot(entry.messageId);
+				this.#joinedThreadHistory.delete(entry.messageId);
+				return "skip";
+			}
+			if (latest?.terminal && latest.audited) {
+				this.#releaseUnrecoverableThreadRoot(entry.messageId, "terminal-message");
+				return "skip";
+			}
+			this.#releaseUnrecoverableThreadRoot(entry.messageId, barrierFailure);
+			return "unavailable";
+		}
+		// Keep only a completion tombstone. Before this durable write, a crash
+		// replays the exact request; afterwards history skips the acknowledged id.
+		// An explicit decline still leaves a tombstone (so a later pass does not
+		// redownload the bytes) but marks it reclaimable: it must never count
+		// against the global completion quota.
+		this.forgetAttempts(entry.messageId);
+		if (!(verdict === "declined" && declinedFenced)) {
+			const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: request.origin as OriginRef };
+			const evidenceEntry = verdict === "declined" ? { ...entry, origin: undefined } : replayEntry;
+			const hasSourceEvidence = entry.sourceIdentity !== undefined && entry.sourceText !== undefined;
+			const unknownPayload = verdict !== "declined" && !hasSourceEvidence;
+			await this.putImageCompletion(entry, {
+				messageId: entry.messageId,
+				channelId: entry.channelId,
+				completed: true,
+				completedAt: Date.now(),
+				...(verdict === "declined" ? { declined: true } : unknownPayload ? { payloadUnknown: true } : {}),
+				// Restored sources are fetched again. Keep admission evidence, not request bytes.
+				// Declined guild tombstones retain the resolved origin so context-only repair
+				// after a gateway DB replacement lands in the original thread, not its parent.
+				...(unknownPayload
+					? entry.dm
+						? { dm: true }
+						: replayEntry.origin !== undefined
+							? { origin: replayEntry.origin }
+							: {}
+					: entry.dm || verdict !== "declined"
+						? imageReplayEvidence(evidenceEntry)
+						: replayEntry.origin !== undefined
+							? { origin: replayEntry.origin }
+							: {}),
+				...(entry.dm ? { dm: true } : {}),
+			});
+		}
+		this.#imageSourceFences.delete(entry.messageId);
+		this.#imageAdmissionFailures.delete(entry.messageId);
+		this.#imageUnsent.delete(entry.messageId);
+		this.#acceptThreadRoot(entry.messageId);
+		this.#joinedThreadHistory.delete(entry.messageId);
+		return "acked";
+	}
+
+	private declinedImageCompletion(entry: PendingImage, requestOrigin: OriginRef): PendingImage {
+		const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: requestOrigin };
+		const evidenceEntry = { ...entry, origin: undefined };
+		return {
+			messageId: entry.messageId,
+			channelId: entry.channelId,
+			completed: true,
+			completedAt: Date.now(),
+			declined: true,
+			...(entry.dm
+				? imageReplayEvidence(evidenceEntry)
+				: replayEntry.origin !== undefined
+					? { origin: replayEntry.origin }
+					: {}),
+			...(entry.dm ? { dm: true } : {}),
+		};
+	}
+
+	/**
+	 * Declined completions that overflow the ordinary fence budget settle through the separate
+	 * context-only budget instead of retrying a refused tombstone until the 24h deadline.
+	 * Terminal completions keep their existing evidence handling.
+	 */
+	private async putImageCompletion(entry: PendingImage, tombstone: PendingImage): Promise<void> {
+		try {
+			await this.#imageOutbox.put(tombstone);
+		} catch (error) {
+			if (!(error instanceof ImageOutboxCapacityError) || tombstone.declined !== true || tombstone.contextOnly === true)
+				throw error;
+			await this.#imageOutbox.put({ ...tombstone, contextOnly: true });
+		}
+	}
+
+	/** Finish a durable intent whose id the gateway already acknowledged before a crash. */
+	private async completeAcknowledgedImage(entry: PendingImage): Promise<ImageOutcome> {
+		const acknowledged = this.#cursors?.acknowledged[entry.messageId];
+		// An unresolved legacy ACK has no disposition yet; completing the outbox as
+		// accepted or context-only would lock in the wrong state before it resolves.
+		if (acknowledged?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
+		const declined = acknowledged?.declined === true;
+		const sourceMatched =
+			!declined && this.acknowledgedImageSourceMatches(acknowledged, entry.sourceIdentity, entry.sourceText);
+		const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: entry.request?.origin as OriginRef };
+		const evidenceEntry = declined ? { ...entry, origin: undefined } : replayEntry;
+		const tombstone: PendingImage = declined
+			? {
+					messageId: entry.messageId,
+					channelId: entry.channelId,
+					completed: true,
+					completedAt: Date.now(),
+					declined: true,
+					...(entry.dm || !declined
+						? imageReplayEvidence(evidenceEntry)
+						: replayEntry.origin !== undefined
+							? { origin: replayEntry.origin }
+							: {}),
+					...(entry.dm ? { dm: true } : {}),
+				}
+			: !sourceMatched
+				? {
+						messageId: entry.messageId,
+						channelId: entry.channelId,
+						completed: true,
+						completedAt: Date.now(),
+						payloadUnknown: true,
+						...(entry.dm ? { dm: true } : replayEntry.origin !== undefined ? { origin: replayEntry.origin } : {}),
+					}
+				: {
+						messageId: entry.messageId,
+						channelId: entry.channelId,
+						completed: true,
+						completedAt: Date.now(),
+						...imageReplayEvidence(evidenceEntry),
+						...(entry.dm ? { dm: true } : {}),
+					};
+		try {
+			await this.putImageCompletion(entry, tombstone);
+		} catch (error) {
+			if (error instanceof ImageOutboxClosedError) return "unavailable";
+			if (error instanceof ImageOutboxCapacityError && !declined) {
+				// The completed-row budget is full, but the accepted ACK already fences this
+				// id in the cursor. A source-matched ACK carries its own evidence; a
+				// source-less one is marked so a restore cannot replay an unproven payload.
+				// Retrying instead would hold this conversation's recovery until the deadline.
+				const current = this.#cursors;
+				if (current !== undefined && tombstone.payloadUnknown === true) {
+					const next = recordPayloadUnknownAcknowledged(current, entry.messageId);
+					if (next !== current) this.persist(next);
+				}
+				await this.cursorsFlushed;
+				if (this.#cursorSaveFault || this.#cursors?.acknowledged[entry.messageId] === undefined) return "unavailable";
+				// A declined pending fence stays in the journal even though its accepted
+				// conversion was refused at the completion cap. Finalize the fence so it
+				// remains declined evidence without blocking newer ingress behind a pending
+				// context repair that can never be promoted.
+				const pending = await this.#imageOutbox.get(entry.messageId).catch(() => undefined);
+				if (
+					pending?.completed === true &&
+					pending.declined === true &&
+					(pending.declinedPending === true || pending.restoredContextPending === true)
+				) {
+					if (!(await this.finalizeDeclinedPendingFence(pending))) return "unavailable";
+				}
+				console.error(
+					`Discord image completion tombstone refused message=${entry.messageId} channel=${entry.channelId}: completed budget full; the durable acknowledgement remains the replay fence.`,
+				);
+				this.#imageSourceFences.delete(entry.messageId);
+				this.#imageAdmissionFailures.delete(entry.messageId);
+				this.#imageUnsent.delete(entry.messageId);
+				this.#acceptThreadRoot(entry.messageId);
+				this.#joinedThreadHistory.delete(entry.messageId);
+				this.forgetAttempts(entry.messageId);
+				return "skip";
+			}
+			const failure = classifyRecoveryFailure(error);
+			const summary = summarizeRecoveryFailure(error);
+			console.error(
+				`Discord image acknowledged completion failed message=${entry.messageId} channel=${entry.channelId}: ${summary}; leaving it retryable.`,
+			);
+			this.noteAttempt(entry.messageId, entry.channelId, failure, summary);
+			this.flushCursors();
+			let failed: PendingImage | undefined;
+			try {
+				failed = await this.noteImageFailure(entry);
+			} catch {
+				// The journal is unreadable; the cursor attempt clock still bounds the retry.
+			}
+			const ledger = this.#cursors?.attempts[entry.messageId];
+			const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+			if ((failed !== undefined && isImageIntentExpired(failed)) || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+				await this.terminateImage(entry, "image intent unresolved for 24 hours");
+				return "skip";
+			}
+			return "unavailable";
+		}
+		this.#imageSourceFences.delete(entry.messageId);
+		this.#imageAdmissionFailures.delete(entry.messageId);
+		this.#imageUnsent.delete(entry.messageId);
+		this.#acceptThreadRoot(entry.messageId);
+		this.#joinedThreadHistory.delete(entry.messageId);
+		this.forgetAttempts(entry.messageId);
+		return declined ? "acked" : "skip";
+	}
+
+	private async retryPendingImage(
+		entry: PendingImage,
+		source?: DiscordInboundMessage,
+		ordered = false,
+		liveRetry = false,
+		livePresence = false,
+	): Promise<ImageOutcome> {
+		if (this.#disposed) return "unavailable";
+		const savedAck = this.#cursors?.acknowledged[entry.messageId];
+		if (savedAck?.legacyUnresolved === true) return this.skipUnresolvedLegacyAck(entry.messageId);
+		if (
+			savedAck?.declined === true &&
+			savedAck.contextRepair === true &&
+			source &&
+			entry.completed !== true &&
+			entry.terminal !== true
+		) {
+			const engagement = decideInbound(source, this.getBotUser(), this.config.channels);
+			if (engagement)
+				return await this.finishDeclinedImage(
+					entry,
+					source,
+					entry.origin ?? discordMessageOrigin(source),
+					engagement,
+					RESOLVED_TURN,
+					false,
+				);
+		}
+		// A live owner already owns delivery and waits for its ingress turn. Awaiting it
+		// from recovery would deadlock the recovery pass behind an earlier stuck image.
+		if (this.#imageTurnOpen.has(entry.messageId) || this.#imageOwners.has(entry.messageId)) return "unavailable";
+		return this.ownImage(
+			entry.messageId,
+			entry.channelId,
+			async () => {
+				const current = await this.#imageOutbox.get(entry.messageId);
+				if (!current || current.completed) return "skip";
+				if (current.terminal) {
+					if (!current.audited) await this.recordTerminalImage(current, "image intent was previously rejected");
+					return "skip";
+				}
+				// A scheduled retry and any direct journal replay are independent owners: they
+				// have no batch cursor to hold them, so they must ask the journal before
+				// preparing or sending. This is the hold a timer used to bypass.
+				if (await this.hasUnresolvedImagePredecessor(current)) return this.deferImageFailure(current);
+				if (current.request) {
+					if (
+						!ordered &&
+						this.aheadOfImageHorizon(current) &&
+						(!liveRetry || this.#blockedRecoveryChannels.has(current.channelId))
+					)
+						return this.deferImageFailure(current);
+					if (!isReplayableImageRequest(current.request, current.messageId))
+						return this.terminateImage(current, "persisted image request is invalid");
+					// A request can outlive its source: the adapter may persist it, crash before
+					// the first send, and stay offline while the message is deleted or edited.
+					// The live delete/edit handlers cannot see that event, so re-read the source
+					// before the first replay. Only definitive not-found or changed bytes are
+					// terminal; transient reads keep retrying.
+					const revalidated = await this.revalidateImageReplay(current, source);
+					if (!revalidated.ok)
+						return revalidated.terminal
+							? this.terminateImage(current, revalidated.summary)
+							: this.deferImageFailure(current);
+					// A restored row is already a durable target: registering it here would
+					// give it the newest retention slot and evict a live DM at the cap.
+					if (!current.restored) await this.rememberInboundDm(current.request.origin as OriginRef);
+					return this.sendPendingImage(current, livePresence);
+				}
+				// Recovery usually holds the message that produced the intent, so use it
+				// instead of spending another API call on a fetch that may not be allowed.
+				// Keep permission failures retryable until the intent deadline, treating only
+				// definitive not-found as terminal, to maintain parity with request-bearing replay.
+				let inbound = source?.id === current.messageId ? source : undefined;
+				if (!inbound) {
+					// A crash between intent admission and request persistence leaves a
+					// requestless row. A permission failure here is operator-fixable, exactly as
+					// on the request-bearing path, so it must stay retryable instead of being
+					// dead-lettered by a broad permanent-unreadable classification.
+					const fetched = await this.fetchImageSource(current.channelId, current.messageId, true);
+					if (!("message" in fetched))
+						return fetched.outcome === "gone"
+							? this.terminateImage(current, fetched.summary)
+							: this.deferImageFailure(current);
+					inbound = fetched.message;
+				}
+				const engagement = decideInbound(inbound, this.getBotUser(), this.config.channels);
+				if (!engagement) return this.terminateImage(current, "no engagement policy for recovered image");
+				return this.processOwnedImage(
+					inbound,
+					engagement,
+					this.unnamedThreads,
+					RESOLVED_TURN,
+					!liveRetry,
+					ordered,
+					liveRetry,
+					livePresence,
+				);
+			},
+			// A scheduled retry runs later than the walk that produced `source`, so that
+			// snapshot must not become evidence a replay verification trusts. Dropping it
+			// makes the retry re-read the source through the forced fetch. The armed retry
+			// also outlives the pass's ordering context: retaining `ordered` would let it skip
+			// every later horizon and predecessor hold for the rest of the process, so the
+			// retry re-evaluates ordering against the state where it actually runs.
+			() => this.retryPendingImage(entry, undefined, false, liveRetry, livePresence),
+		);
+	}
+
+	/** Fetch the Discord message a persisted image intent was built from. */
+	private async fetchImageSource(
+		channelId: string,
+		messageId: string,
+		definitivelyGoneOnly = false,
+	): Promise<
+		{ readonly message: DiscordInboundMessage } | { readonly outcome: "gone" | "unavailable"; readonly summary: string }
+	> {
+		// Replay verification must not treat an operator-fixable permission failure as
+		// a deleted source: those keep retrying until the intent deadline.
+		const isGone = definitivelyGoneOnly ? isDefinitiveDiscordNotFound : isPermanentDiscordUnreadable;
+		let channel: unknown;
+		try {
+			channel = await this.discord.channels.fetch(channelId);
+		} catch (error) {
+			if (isGone(error)) return { outcome: "gone", summary: `channel unavailable: ${summarizeRecoveryFailure(error)}` };
+			return { outcome: "unavailable", summary: "channel fetch failed" };
+		}
+		if (!isRecoverableChannel(channel))
+			return { outcome: "gone", summary: "destination is no longer a recoverable channel" };
+		let message: unknown;
+		try {
+			// discord.js serves a cached non-partial message for a bare id, which would
+			// replay bytes from before a same-process delete or edit. Verification must
+			// read the API's current state, so the fetch is forced.
+			message = await (
+				channel.messages as unknown as {
+					fetch(options: { message: string; force: boolean }): Promise<unknown>;
+				}
+			).fetch({ message: messageId, force: true });
+		} catch (error) {
+			if (isGone(error)) return { outcome: "gone", summary: `message unavailable: ${summarizeRecoveryFailure(error)}` };
+			return { outcome: "unavailable", summary: "message fetch failed" };
+		}
+		if (!message || typeof message !== "object" || !("author" in message))
+			return { outcome: "unavailable", summary: "message fetch returned no message" };
+		return { message: message as DiscordInboundMessage };
+	}
+
+	/**
+	 * Revalidate a persisted exact request against its Discord source. A request can
+	 * outlive its message (deleted while offline) or point at replaced attachment
+	 * bytes (edited while offline); neither event can invalidate the row while the
+	 * adapter is disconnected.
+	 */
+	private async revalidateImageReplay(
+		current: PendingImage,
+		source?: DiscordInboundMessage,
+	): Promise<{ readonly ok: true } | { readonly ok: false; readonly terminal: boolean; readonly summary: string }> {
+		let inbound = source?.id === current.messageId ? source : undefined;
+		if (!inbound) {
+			const fetched = await this.fetchImageSource(current.channelId, current.messageId, true);
+			if (!("message" in fetched)) return { ok: false, terminal: fetched.outcome === "gone", summary: fetched.summary };
+			inbound = fetched.message;
+		}
+		if (current.sourceIdentity !== undefined && imageSourceIdentity(inbound) !== current.sourceIdentity)
+			return { ok: false, terminal: true, summary: "image source changed after the message was edited" };
+		if (current.sourceText !== undefined && (inbound.content ?? "") !== current.sourceText)
+			return { ok: false, terminal: true, summary: "image source changed after the message was edited" };
+		if (selectNativeImageAttachments(inbound).length === 0)
+			return { ok: false, terminal: true, summary: "image attachment no longer present" };
+		return { ok: true };
 	}
 
 	async connect(): Promise<void> {
@@ -2637,6 +5679,7 @@ export class ReconnectingGateway {
 	}
 
 	async #connect(initial: boolean): Promise<void> {
+		if (this.#disposed) return;
 		try {
 			// Refresh app-owner membership on every RE-connect (#862, finding 3):
 			// the first connection reports the set resolved at login; later
@@ -2657,7 +5700,7 @@ export class ReconnectingGateway {
 			const options = {
 				clientName: "adapter-discord",
 				adapterPlatform: "discord",
-				requiredCapabilities: ["chat.images", THREAD_ROOT_RECONCILE_CAPABILITY],
+				requiredCapabilities: ["chat.images", "gateway.status.databaseIdentity", THREAD_ROOT_RECONCILE_CAPABILITY],
 				// The gateway holds eligible legacy parent-origin thread roots until a
 				// Discord adapter completes a recovery pass that can reconcile them.
 				adapterThreadRootReconciliation: true,
@@ -2673,8 +5716,10 @@ export class ReconnectingGateway {
 			const client = initial
 				? await GajaewayClient.connectSocketWithBackoff(this.socketPath, options)
 				: await GajaewayClient.connectSocket(this.socketPath, options);
+			if (this.#disposed) return;
 			if (this.#client !== client) this.#resetGatewayPendingLegacyRoots();
 			this.#client = client;
+			this.#clientEpoch++;
 			this.#everConnected = true;
 			this.#attempt = 0;
 			// A pass still running for the previous link releases only its own hold, so
@@ -2710,9 +5755,21 @@ export class ReconnectingGateway {
 	 * safe alongside live traffic because the gateway durably dedupes on message id.
 	 */
 	async recoverMissedMessages(): Promise<void> {
+		if (this.#disposed) return;
 		if (this.#recovering) {
 			// A pass is already running and owns the follow-up decision for its own outcome;
 			// this caller still gets a retry so its trigger is not silently dropped.
+			this.scheduleRecoveryRetry();
+			return;
+		}
+		// A database-identity reconciliation must finish before this pass captures a
+		// watermark; otherwise its rewind would land mid-pass and the pass would
+		// re-advance the channel, losing the [floor, watermark) interval.
+		if (this.#restoreCheck) await this.#restoreCheck;
+		// The wait above yields, so another trigger may have started a pass in the
+		// meantime. Re-test the latch before claiming ownership; otherwise both would
+		// run, and the first finisher would clear #recovering under the survivor.
+		if (this.#recovering) {
 			this.scheduleRecoveryRetry();
 			return;
 		}
@@ -2730,132 +5787,368 @@ export class ReconnectingGateway {
 		const passClient = this.#client;
 		this.#recovering = true;
 		this.#retryRequestedDuringPass = false;
+		const recoveryPass = {};
+		this.#activeRecoveryPass = recoveryPass;
+		this.#recoveryDone = new Promise<void>((resolve) => {
+			this.#recoveryDoneRelease = resolve;
+		});
 		const discoveryHold = this.#clientSupportsPendingLegacyRootDiscovery(passClient)
 			? this.#beginThreadDiscoveryHold()
 			: undefined;
-		// A pass counts as complete only when every non-quarantined target finished cleanly.
-		// Permission-dead targets are still probed on reconnect, but stop driving a 60s error loop.
-		let completed = false;
-		// Held legacy roots depend only on their own channels: an unrelated channel
-		// that keeps failing must not hold them (and their conversation) forever.
-		let rootsSettled = false;
-		// The discovery hold survives early aborts and failed queries until every page
-		// was received and its barriers registered on this connection.
-		let discoveryUnanswered = true;
-		try {
-			await this.ensureCursors();
-			if (this.#client !== passClient) {
-				discoveryUnanswered = true;
-				return;
-			}
-			if (!this.#cursors) {
-				console.error(
-					`Discord recovery refused: cursor store ${this.recoveryCursorPath} is unusable (${this.#cursorFault ?? "unknown error"}); retrying with backoff.`,
-				);
-				return;
-			}
-			const pruned = pruneKnownDms(this.#cursors, Date.now());
-			if (pruned !== this.#cursors) this.persist(pruned);
-			const pendingRootQuery = await this.#pendingLegacyRoots(passClient);
-			if (this.#client !== passClient) {
-				discoveryUnanswered = true;
-				return;
-			}
-			if (pendingRootQuery !== undefined) {
-				this.#registerPendingLegacyRoots(pendingRootQuery, passClient);
-				discoveryUnanswered = false;
-				if (discoveryHold) this.#releaseThreadDiscoveryHold(discoveryHold);
-			} else {
-				// Any thread child may belong to a root this link has not named yet, so
-				// the hold outlives the pass until a retry is answered or the link drops.
-				discoveryUnanswered = true;
-			}
-			// An unanswered query proves nothing about held roots: the pass still
-			// recovers every channel but must not report completion, which would
-			// release the gateway's hold without reconciling them.
-			let incomplete = pendingRootQuery === undefined;
-			let rootsIncomplete = incomplete;
-			const pendingRootsByChannel = pendingRootQuery ?? new Map<string, string[]>();
-			const configuredIds = Object.keys(this.config.channels ?? {});
-			const queue = [...configuredIds, ...Object.keys(this.#cursors.knownDms)];
-			for (const channelId of pendingRootsByChannel.keys()) {
-				if (!queue.includes(channelId)) queue.push(channelId);
-			}
-			if (queue.length === 0) {
-				completed = !incomplete;
-				return;
-			}
-			const seen = new Set<string>();
-			this.#recoverableIds = new Set(queue);
-			for (let index = 0; index < queue.length; index++) {
-				const conversationId = queue[index] as string;
-				if (seen.has(conversationId)) continue;
-				seen.add(conversationId);
+		await this.#recoveryContext.run(recoveryPass, async () => {
+			this.#recoveryScannedChannels.clear();
+			// A pass counts as complete only when every non-quarantined target finished cleanly.
+			// Permission-dead targets are still probed on reconnect, but stop driving a 60s error loop.
+			let completed = false;
+			let interrupted = false;
+			// Reclamation needs a pass that read every target; retry scheduling only needs
+			// the history read to finish, so a persistently undiscoverable parent cannot
+			// drive a full pass every 60s forever.
+			let reclaimSafe = true;
+			// Held legacy roots depend only on their own channels: an unrelated channel
+			// that keeps failing must not hold them (and their conversation) forever.
+			let rootsSettled = false;
+			// The discovery hold survives early aborts and failed queries until every page
+			// was received and its barriers registered on this connection.
+			let discoveryUnanswered = true;
+			const blocked = new Set<string>();
+			try {
+				let pendingImages: readonly PendingImage[] | undefined;
 				try {
-					const result = await this.recoverChannel(
-						conversationId,
-						botUser,
-						configuredIds.includes(conversationId),
-						pendingRootsByChannel.get(conversationId) ?? [],
-						passClient,
-					);
-					if (this.#client !== passClient) {
-						incomplete = true;
-						if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
-						break;
-					}
-					if (result.incomplete) {
-						incomplete = true;
-						if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
-					}
-					for (const threadId of result.threadIds) {
-						if (seen.has(threadId)) continue;
-						this.#recoverableIds.add(threadId);
-						queue.push(threadId);
-					}
-				} catch (error) {
+					pendingImages = await this.#imageOutbox.load();
+				} catch {
 					console.error(
-						`Discord recovery aborted for conversation ${conversationId}: ${error instanceof Error ? error.message : String(error)}`,
+						"Discord image outbox unavailable; image recovery is paused. History probing continues, but dispatch waits for readable ordering evidence so recovered text cannot overtake a restored image.",
 					);
-					incomplete = true;
-					if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
 				}
+				// Load the cursor state before replay so an above-horizon intent can wait
+				// for the sorted history pass instead of overtaking older missed text. A
+				// failed load leaves it undefined and still replays every durable intent.
+				await this.ensureCursors();
+				let pendingRootQuery: Map<string, string[]> | undefined;
+				if (this.#cursors) {
+					pendingRootQuery = await this.#pendingLegacyRoots(passClient);
+					if (this.#client !== passClient) {
+						discoveryUnanswered = true;
+						return;
+					}
+					if (pendingRootQuery !== undefined) {
+						this.#registerPendingLegacyRoots(pendingRootQuery, passClient);
+						discoveryUnanswered = false;
+						if (discoveryHold) this.#releaseThreadDiscoveryHold(discoveryHold);
+					} else {
+						// Any thread child may belong to a root this link has not named yet, so
+						// the hold outlives the pass until a retry is answered or the link drops.
+						discoveryUnanswered = true;
+					}
+				}
+				if (this.#cursors && pendingRootQuery === undefined) {
+					// A capable gateway whose pending-root query failed cannot prove the
+					// history watermark is safe to rewind past held legacy roots. Replay
+					// independent durable images, then retry the pass (including restore
+					// reconciliation) after backoff.
+					if (pendingImages) pendingImages = await this.#imageOutbox.load();
+					await this.replayDurableImages(pendingImages);
+					await this.replayDeclinedPendingImages(passClient);
+					return;
+				}
+				// Resolve previously persisted unresolved ACKs before restore reconciliation
+				// so fresh legacy classifications are not queried twice in one pass.
+				await this.resolveUnresolvedLegacyAcknowledgements(passClient);
+				if (this.#client !== passClient) {
+					discoveryUnanswered = true;
+					return;
+				}
+				if (!(await this.reconcileGatewayRestore(true))) return;
+				// Restore reconciliation may replace completed DMs with durable replay
+				// intents, including DMs exceeding the bounded known-DM cursor set.
+				if (pendingImages) pendingImages = await this.#imageOutbox.load();
+				// The durable image consumer is independent of history recovery: an exact
+				// persisted request needs neither the cursor nor a history read, and a live
+				// image was admitted ahead of history in the first place.
+				await this.replayDurableImages(pendingImages);
+				if (!this.#cursors) {
+					console.error(
+						`Discord recovery refused: cursor store ${this.recoveryCursorPath} is unusable (${this.#cursorFault ?? "unknown error"}); durable image intents were replayed, retrying history with backoff.`,
+					);
+					return;
+				}
+				if (this.#client !== passClient) {
+					discoveryUnanswered = true;
+					return;
+				}
+				const now = Date.now();
+				const pruned = pruneKnownDms(this.#cursors, now);
+				if (pruned !== this.#cursors) this.persist(pruned);
+				// Outbox rows repair a cursor store that was broken when the image landed.
+				// Only rows that still need delivery qualify: a completed or terminal row
+				// is historical evidence, and stamping it with `now` would promote an old,
+				// never-configured DM into the bounded retention set and evict a genuinely
+				// recent DM that still needs history recovery. Record each remaining row's
+				// own observation time, oldest first, so retention order matches recency.
+				const observed = new Map<string, number>();
+				for (const entry of pendingImages ?? []) {
+					// A restore already queued this DM as an exact replay target; remembering it
+					// here would assign it the newest retention slot and evict a live DM.
+					if (
+						entry.restored ||
+						!entry.dm ||
+						entry.completed ||
+						entry.terminal ||
+						this.#cursors.knownDms[entry.channelId]
+					)
+						continue;
+					const at = entry.createdAt ?? entry.failureAt ?? snowflakeTimestamp(entry.messageId);
+					if (at <= 0 || now - at >= RECOVERY_KNOWN_DM_TTL_MS) continue;
+					observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
+				}
+				let withDms: RecoveryCursorState = this.#cursors;
+				for (const [channelId, at] of [...observed].sort((a, b) => a[1] - b[1]))
+					withDms = rememberKnownDm(withDms, channelId, at);
+				withDms = pruneKnownDms(withDms, now);
+				if (withDms !== this.#cursors) {
+					this.#cursors = withDms;
+					this.persist(withDms);
+				}
+				let incomplete = pendingImages === undefined;
+				let rootsIncomplete = false;
+				const pendingRootsByChannel = pendingRootQuery ?? new Map<string, string[]>();
+				const configuredIds = Object.keys(this.config.channels ?? {});
+				const queue = [
+					...configuredIds,
+					...Object.keys(this.#cursors.knownDms),
+					...(this.#cursors.restoredContextDms ?? []),
+					...(this.#cursors.restoredContextGuildChannels ?? []),
+					...(pendingImages ?? []).filter((entry) => !entry.completed).map((entry) => entry.channelId),
+				];
+				for (const channelId of pendingRootsByChannel.keys()) {
+					if (!queue.includes(channelId)) queue.push(channelId);
+				}
+				const seen = new Set<string>();
+				this.#recoverableIds = new Set(queue);
+				for (let index = 0; index < queue.length; index++) {
+					const conversationId = queue[index] as string;
+					if (seen.has(conversationId)) continue;
+					seen.add(conversationId);
+					try {
+						const result = await this.recoverChannel(
+							conversationId,
+							botUser,
+							configuredIds.includes(conversationId),
+							pendingRootsByChannel.get(conversationId) ?? [],
+							passClient,
+						);
+						if (this.#client !== passClient) {
+							incomplete = true;
+							if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
+							break;
+						}
+						if (result.incomplete) {
+							incomplete = true;
+							blocked.add(conversationId);
+							if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
+						}
+						if (result.discoveryComplete) this.#partialDiscovery.delete(conversationId);
+						else {
+							reclaimSafe = false;
+							if (this.notePartialDiscovery(conversationId)) incomplete = true;
+						}
+						if (this.#unreadableRecoveryTargets.has(conversationId)) blocked.add(conversationId);
+						// Discovery can lag the restore by multiple passes or a restart. Seed only
+						// missing cursors, before pending images and history choose their horizon.
+						if (result.threadIds.length && this.#cursors.restoredThreadParents?.includes(conversationId)) {
+							const recoveredThrough = { ...this.#cursors.recoveredThrough };
+							const floor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
+							let changed = false;
+							for (const id of result.threadIds) {
+								if (recoveredThrough[id] || this.#cursors.quarantined[id]) continue;
+								recoveredThrough[id] = floor;
+								changed = true;
+							}
+							if (changed) this.persist({ ...this.#cursors, recoveredThrough });
+						}
+						for (const threadId of result.threadIds) {
+							if (seen.has(threadId)) continue;
+							this.#recoverableIds.add(threadId);
+							queue.push(threadId);
+						}
+					} catch (error) {
+						if (error instanceof RecoveryPassUnwind) throw error;
+						console.error(
+							`Discord recovery aborted for conversation ${conversationId}: ${error instanceof Error ? error.message : String(error)}`,
+						);
+						incomplete = true;
+						blocked.add(conversationId);
+						if (pendingRootsByChannel.has(conversationId)) rootsIncomplete = true;
+					}
+				}
+				const remaining = new Map<string, PendingImage[]>();
+				for (const entry of pendingImages ?? []) {
+					if (entry.completed) continue;
+					const rows = remaining.get(entry.channelId);
+					if (rows) rows.push(entry);
+					else remaining.set(entry.channelId, [entry]);
+				}
+				for (const rows of remaining.values()) {
+					rows.sort((a, b) => compareSnowflakeIds(a.messageId, b.messageId));
+					// This direct retry after the history walk is another independent replay;
+					// it must honor the same predecessor hold so a newer send cannot overtake
+					// an older unavailable intent that the walk just failed to resolve.
+					let held = false;
+					for (const entry of rows) {
+						if (entry.completed) continue;
+						if (entry.terminal && entry.request) {
+							this.cleanupImageState(entry.messageId);
+							const hasSourceEvidence = entry.sourceIdentity !== undefined && entry.sourceText !== undefined;
+							await this.#imageOutbox.put({
+								messageId: entry.messageId,
+								channelId: entry.channelId,
+								completed: true,
+								completedAt: Date.now(),
+								...(hasSourceEvidence
+									? { sourceIdentity: entry.sourceIdentity, sourceText: entry.sourceText }
+									: { payloadUnknown: true }),
+								...(entry.dm ? { dm: true } : {}),
+							});
+							continue;
+						}
+						if (entry.terminal) {
+							if (!entry.audited) await this.recordTerminalImage(entry, "image intent was previously rejected");
+							continue;
+						}
+						if (held) {
+							incomplete = true;
+							continue;
+						}
+						// A request above the horizon waits for a later history pass when its
+						// channel was truncated or held; sending here would overtake older text.
+						if (entry.request && blocked.has(entry.channelId)) {
+							const watermark =
+								this.#cursors.recoveredThrough[entry.channelId] ??
+								this.#cursors.quarantined[entry.channelId]?.watermark;
+							if (watermark !== undefined && snowflakeIsAfter(entry.messageId, watermark)) {
+								// Defer behind history, but keep the same 24h clock: a channel that
+								// never converges must dead-letter instead of re-walking forever.
+								const failed = await this.noteImageFailure(entry);
+								if (this.imageIntentExpired(failed))
+									await this.terminateImage(failed, "image intent unresolved for 24 hours");
+								else incomplete = true;
+								continue;
+							}
+						}
+						// Attempt directly even when the conversation's history is unreadable:
+						// a permanent message/channel error must reach its terminal diagnosis, and a
+						// persisted request re-reads only its own source each attempt so a deleted or
+						// replaced attachment is detected without a full history walk.
+						if ((await this.retryPendingImage(entry)) !== "unavailable") continue;
+						incomplete = true;
+						const latest = await this.#imageOutbox.get(entry.messageId).catch(() => undefined);
+						if (latest?.deferred === true) continue;
+						if (latest?.completed || (latest?.terminal && latest.audited)) continue;
+						held = true;
+					}
+				}
+				if (await this.replayDeclinedPendingImages(passClient)) incomplete = true;
+				const remainingContextDms = this.#cursors.restoredContextDms?.filter((id) => blocked.has(id));
+				const remainingContextGuildChannels = this.#cursors.restoredContextGuildChannels?.filter((id) =>
+					blocked.has(id),
+				);
+				const {
+					restoredContextDms: _settledContextDms,
+					restoredContextGuildChannels: _settledContextGuildChannels,
+					...cursorBase
+				} = this.#cursors;
+				const nextCursors = {
+					...cursorBase,
+					...(remainingContextDms?.length ? { restoredContextDms: remainingContextDms } : {}),
+					...(remainingContextGuildChannels?.length
+						? { restoredContextGuildChannels: remainingContextGuildChannels }
+						: {}),
+				};
+				if (this.#client !== passClient) return;
+				this.persist(retainRecoveryCursors(nextCursors, this.#recoverableIds));
+				completed = !incomplete;
+				rootsSettled = !rootsIncomplete;
+			} catch (error) {
+				if (error instanceof RecoveryPassUnwind) {
+					interrupted = true;
+				} else {
+					console.error(
+						`Discord recovery pass failed: ${error instanceof Error ? error.message : String(error)}; retrying with backoff.`,
+					);
+				}
+			} finally {
+				const passClientCurrent = this.#client === passClient;
+				if (discoveryHold && !discoveryUnanswered && passClientCurrent) this.#releaseThreadDiscoveryHold(discoveryHold);
+				this.#recovering = false;
+				this.#activeRecoveryPass = undefined;
+				if (this.clientReconciliationPending()) {
+					const reconciliation = (async () => {
+						// A status check started while the pass held the latch returned without
+						// reconciling the new epoch. Let it settle, then run the real check now
+						// that the pass has unwound and a rewind can no longer land mid-pass.
+						if (this.#restoreCheck) await this.#restoreCheck.catch(() => {});
+						if (!this.clientReconciliationPending()) return true;
+						return this.reconcileGatewayRestore();
+					})();
+					if (interrupted) {
+						void reconciliation
+							.then((reconciled) => {
+								if (reconciled && !this.#recovering) void this.recoverMissedMessages();
+							})
+							.catch(() => {});
+					} else {
+						void reconciliation.catch(() => {});
+					}
+				}
+				const releaseRecoveryDone = this.#recoveryDoneRelease;
+				this.#recoveryDone = undefined;
+				this.#recoveryDoneRelease = undefined;
+				releaseRecoveryDone?.();
+				// Image retries defer only for their own conversation: an unrelated
+				// unreadable channel must not starve a healthy repaired intent.
+				this.#blockedRecoveryChannels.clear();
+				for (const channelId of blocked) this.#blockedRecoveryChannels.add(channelId);
+				const retryRequestedDuringPass = this.#retryRequestedDuringPass;
+				this.#retryRequestedDuringPass = false;
+				// A completed pass must not cancel a retry armed while the pass was running
+				// (a retained root barrier or a live non-root send failure), and a pass whose
+				// connection was replaced must never cancel the replacement connection's retry.
+				const supersededByConnection = this.#client !== undefined && !passClientCurrent;
+				if (
+					completed &&
+					!interrupted &&
+					!supersededByConnection &&
+					!retryRequestedDuringPass &&
+					!this.#hasRetainedRecoverableThreadRoot()
+				)
+					this.cancelRecoveryRetry();
+				else this.scheduleRecoveryRetry();
+				// A resolved pass means its progress is on disk. Persists stay fire-and-forget
+				// during the pass, then the pass joins the chain before reporting completion.
+				await this.cursorsFlushed;
+				const passClientStillCurrent = this.#client === passClient;
+				if ((completed || rootsSettled) && !interrupted && passClientStillCurrent)
+					await this.#reportRecoveryComplete(passClient);
+				// Compact only below the watermark that is now durable. Otherwise a crash
+				// could restore an older watermark after the terminal evidence is gone,
+				// resurrecting a rejected intent on the next rewalk.
+				if (!this.#cursorSaveFault) {
+					await this.compactTerminalImages();
+					// Age, not reachability, is what licenses this reclamation, so it runs on
+					// every resolved pass even when another target kept the pass incomplete.
+					await this.reclaimAgedCompletedImages();
+					// Only a pass that read every target can decide a channel is unreachable:
+					// a failed thread discovery would otherwise hide live targets for good.
+					// `completed` also excludes a thrown or incomplete pass; durable reachability
+					// is the safety property and these gates are extra caution.
+					if (completed && reclaimSafe) await this.reclaimUnreachableCompletedImages();
+				}
+				// The connection changed while the pass waited on cursor persistence: make sure
+				// the replacement connection still gets its own recovery pass.
+				if (!passClientStillCurrent && this.#client && !this.#recovering) this.scheduleRecoveryRetry();
 			}
-			if (this.#client !== passClient) return;
-			this.persist(retainRecoveryCursors(this.#cursors, this.#recoverableIds));
-			completed = !incomplete;
-			rootsSettled = !rootsIncomplete;
-		} catch (error) {
-			console.error(
-				`Discord recovery pass failed: ${error instanceof Error ? error.message : String(error)}; retrying with backoff.`,
-			);
-		} finally {
-			const passClientCurrent = this.#client === passClient;
-			if (discoveryHold && !discoveryUnanswered && passClientCurrent) this.#releaseThreadDiscoveryHold(discoveryHold);
-			this.#recovering = false;
-			const retryRequestedDuringPass = this.#retryRequestedDuringPass;
-			this.#retryRequestedDuringPass = false;
-			// A completed pass must not cancel a retry armed while the pass was running
-			// (a retained root barrier or a live non-root send failure), and a pass whose
-			// connection was replaced must never cancel the replacement connection's retry.
-			const supersededByConnection = this.#client !== undefined && !passClientCurrent;
-			if (
-				completed &&
-				!supersededByConnection &&
-				!retryRequestedDuringPass &&
-				!this.#hasRetainedRecoverableThreadRoot()
-			)
-				this.cancelRecoveryRetry();
-			else this.scheduleRecoveryRetry();
-			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
-			// during the pass, then the pass joins the chain before reporting completion.
-			await this.cursorsFlushed;
-			const passClientStillCurrent = this.#client === passClient;
-			if ((completed || rootsSettled) && passClientStillCurrent) await this.#reportRecoveryComplete(passClient);
-			// The connection changed while the pass waited on cursor persistence: make sure
-			// the replacement connection still gets its own recovery pass.
-			if (!passClientStillCurrent && this.#client && !this.#recovering) this.scheduleRecoveryRetry();
-		}
+		});
 	}
 
 	/** Announces that every held legacy root was reconciled or classified, so the gateway can admit the rest. */
@@ -2876,8 +6169,8 @@ export class ReconnectingGateway {
 	 * Asks the gateway for startup-held legacy Discord roots that are still
 	 * pending under their parent-channel origin. This is a read-only progress
 	 * report (`complete: false`) and does not release the gateway's admission hold.
-	 * Every frame-bounded page must arrive on this connection before the result is
-	 * usable; a failed or replaced page leaves the whole query unknown.
+	 * Every frame-bounded page must arrive on this connection before the result
+	 * is usable; a failed or replaced page leaves the whole query unknown.
 	 */
 	async #pendingLegacyRoots(
 		client: GajaewayClient | undefined = this.#client,
@@ -2971,6 +6264,15 @@ export class ReconnectingGateway {
 		return this.#retryTimer !== undefined;
 	}
 
+	/**
+	 * Test seam: how many reconnects THIS adapter instance armed. The reconnect log line
+	 * is process-global, so a leaked timer from another test's adapter cannot be told
+	 * apart from this one's; an instance counter can.
+	 */
+	get reconnectCount(): number {
+		return this.#reconnectCount;
+	}
+
 	/** Delay of the armed recovery retry timer, if there is one. */
 	get recoveryRetryDelayMs(): number | undefined {
 		return this.#retryDelayMs;
@@ -2983,6 +6285,72 @@ export class ReconnectingGateway {
 		this.#retryDelayMs = undefined;
 	}
 
+	/** Adopt the single-owner lease acquired by supported in-process startup. */
+	adoptOwnedLease(lease: Lease): void {
+		this.#ownedLease = lease;
+	}
+
+	/** Close the outbox to new writes and wait for journal operations already in flight. */
+	private drainOutbox(): Promise<void> {
+		if (!this.#outboxDrain) this.#outboxDrain = this.#imageOutbox.close();
+		return this.#outboxDrain;
+	}
+
+	/** Drain active journal operations, then release this adapter's owned lease. */
+	private releaseAfterDrain(): Promise<void> {
+		if (this.#closing) return this.#closing;
+		const lease = this.#ownedLease;
+		this.#ownedLease = undefined;
+		const closing = (async () => {
+			await Promise.all([this.drainOutbox(), this.#cursorSaves.catch(() => {})]);
+			if (lease) await lease.release();
+		})();
+		this.#closing = closing;
+		return closing;
+	}
+
+	/**
+	 * Test seam: stop every timer this adapter armed so teardown cannot leak a
+	 * reconnect or retry into a later test's mocked transport. An owned lease is
+	 * released only after the outbox has drained, so a successor cannot overlap
+	 * journal writes with this owner.
+	 */
+	dispose(): void {
+		if (!this.#disposed) {
+			this.#disposed = true;
+			if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
+			this.#reconnectTimer = undefined;
+			this.#reconnecting = false;
+			if (this.#monitorTimer) clearTimeout(this.#monitorTimer);
+			this.#monitorTimer = undefined;
+			this.cancelRecoveryRetry();
+			for (const timer of this.#imageRetries.values()) clearTimeout(timer);
+			this.#imageRetries.clear();
+			this.#imageRetryAttempts.clear();
+			this.#deliveryOff?.();
+			this.#deliveryOff = undefined;
+			this.#progressOff?.();
+			this.#progressOff = undefined;
+			// Close synchronously before any suspended image or recovery owner can resume
+			// and persist a stale journal snapshot over a successor's state.
+			void this.drainOutbox();
+		}
+		if (this.#ownedLease !== undefined) {
+			void this.releaseAfterDrain().catch((error: unknown) => {
+				console.error(
+					`Discord adapter lease release failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+		}
+	}
+
+	/** Stop timers and wait for active outbox writes (and any owned lease release). */
+	async close(): Promise<void> {
+		this.dispose();
+		if (this.#ownedLease !== undefined || this.#closing !== undefined) await this.releaseAfterDrain();
+		else await Promise.all([this.drainOutbox(), this.#cursorSaves.catch(() => {})]);
+	}
+
 	/** One recovery delivery shared by the watermark scan and skipped legacy roots. */
 	async #deliverRecoveryMessage(
 		message: DiscordInboundMessage,
@@ -2990,78 +6358,271 @@ export class ReconnectingGateway {
 		botUser: unknown,
 		passClient?: GajaewayClient,
 	): Promise<RecoveryDelivery> {
-		const passCurrent = () => passClient === undefined || this.#client === passClient;
+		const passCurrent = () => !this.#disposed && (passClient === undefined || this.#client === passClient);
 		if (!passCurrent()) return "unavailable";
 		// Same normalization as live messageCreate: one decision, one origin shape,
 		// one gateway verb — recovery never forks engagement semantics.
 		const engagement = decideInbound(message, botUser, this.config.channels);
+		const origin = discordMessageOrigin(message);
+		// Register before the first await so a live reply in the thread cannot
+		// overtake a root that recovery is retrying.
+		if (origin.kind === "channel" && engagement?.mentioned) this.registerThreadRoot(message.id, origin.conversationId);
+		let pendingImage: PendingImage | undefined;
+		try {
+			pendingImage = await this.#imageOutbox.get(message.id);
+		} catch {
+			// An edited message may have had an image removed. Its original
+			// identity cannot be checked until the outbox is readable again.
+			if (selectNativeImageAttachments(message).length > 0 || message.editedTimestamp != null) return "unavailable";
+		}
+		if (!passCurrent()) return "unavailable";
+		await this.ensureCursors();
+		const savedAck = this.#cursors?.acknowledged[message.id];
+		if (savedAck?.legacyUnresolved === true) return this.holdUnresolvedLegacyAck(message.id, origin);
+		if (pendingImage?.completed) {
+			if (!pendingImage.declined || pendingImage.adapterDeclined === true) {
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				return "skip";
+			}
+			if (!engagement) {
+				if (!(await this.finalizeDeclinedImageFence(pendingImage, message, pendingImage.origin ?? origin, channelId)))
+					return "unavailable";
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				return "skip";
+			}
+			const source = await this.resolveDeclinedContextSource(message, channelId);
+			if (
+				source.status === "unavailable" &&
+				!(await this.declinedRevalidationExpired(message.id, pendingImage.channelId))
+			)
+				return "unavailable";
+			if (source.status !== "current") {
+				if (!(await this.finalizeDeclinedImageFence(pendingImage, message, pendingImage.origin ?? origin, channelId)))
+					return "unavailable";
+				this.forgetAttempts(message.id);
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				return "skip";
+			}
+			const currentMessage = source.message;
+			const declinedText = describeInboundBody(currentMessage);
+			if (declinedText === "") {
+				if (
+					!(await this.finalizeDeclinedImageFence(
+						pendingImage,
+						currentMessage,
+						pendingImage.origin ?? origin,
+						channelId,
+					))
+				)
+					return "unavailable";
+				this.forgetAttempts(message.id);
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				return "skip";
+			}
+			const existing = this.#cursors?.attempts[message.id];
+			const failingForMs = existing?.firstAt === undefined ? 0 : Date.now() - existing.firstAt;
+			if ((existing?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+				const summary = `declined image context refused: ${existing?.summary ?? "terminal rejection"}`;
+				if (
+					!(await this.abandonDeclinedImageContext(
+						pendingImage,
+						currentMessage,
+						pendingImage.origin ?? origin,
+						channelId,
+						summary,
+					))
+				)
+					return "unavailable";
+				return "skip";
+			}
+			// A restored gateway database can predate the context ledger row that the
+			// gateway wrote before returning engaged=false. Rebuild that ledger through
+			// the idempotent context-only ingestion path, never as an engaged turn.
+			const result = await this.requestRecovered(
+				currentMessage.id,
+				pendingImage.origin ?? origin,
+				declinedText,
+				{
+					...engagement,
+					contextOnly: true,
+				},
+				undefined,
+				passClient,
+			);
+			if (result.verdict === "unavailable") {
+				this.noteAttempt(message.id, pendingImage.channelId, result.failure, result.summary);
+				this.flushCursors();
+				const ledger = this.#cursors?.attempts[message.id];
+				const failedForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+				if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failedForMs >= IMAGE_INTENT_MAX_AGE_MS) {
+					const summary = `declined image context refused: ${ledger?.summary ?? result.summary}`;
+					if (
+						await this.abandonDeclinedImageContext(
+							pendingImage,
+							currentMessage,
+							pendingImage.origin ?? origin,
+							channelId,
+							summary,
+						)
+					)
+						return "skip";
+				}
+				this.#releaseUnrecoverableThreadRoot(message.id, result.failure);
+				return "unavailable";
+			}
+			if (result.verdict === "acked" && result.duplicate === true) {
+				const accepted = await this.completeAcceptedImage(
+					pendingImage,
+					currentMessage,
+					pendingImage.origin ?? origin,
+					channelId,
+				);
+				if (accepted === "unavailable") {
+					this.#releaseUnrecoverableThreadRoot(message.id, "retryable");
+					return "unavailable";
+				}
+				this.forgetAttempts(message.id);
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				return "skip";
+			}
+			if (
+				!(await this.finalizeDeclinedImageFence(pendingImage, currentMessage, pendingImage.origin ?? origin, channelId))
+			) {
+				this.#releaseUnrecoverableThreadRoot(message.id, "retryable");
+				return "unavailable";
+			}
+			this.forgetAttempts(message.id);
+			this.#acceptThreadRoot(message.id);
+			this.#joinedThreadHistory.delete(message.id);
+			return "skip";
+		}
+		if (engagement && savedAck?.declined === true) {
+			if (!pendingImage) {
+				if (selectNativeImageAttachments(message).length > 0)
+					return await this.finishDeclinedImage(undefined, message, origin, engagement, RESOLVED_TURN, false);
+				if (savedAck.contextRepair === true)
+					return await this.repairDeclinedMessageContext(message, origin, engagement);
+			}
+			if (
+				pendingImage &&
+				pendingImage.completed !== true &&
+				pendingImage.terminal !== true &&
+				savedAck.contextRepair === true
+			)
+				return await this.finishDeclinedImage(pendingImage, message, origin, engagement, RESOLVED_TURN, false);
+		}
+		if (pendingImage) {
+			const pendingOrigin = (pendingImage.origin ?? pendingImage.request?.origin) as OriginRef | undefined;
+			if (
+				pendingOrigin &&
+				(this.#awaitsThreadDiscovery(pendingOrigin, message.id) ||
+					this.#rootBarrierFor(pendingOrigin, message.id) !== undefined)
+			)
+				return "unavailable";
+			return await this.retryPendingImage(pendingImage, message, true);
+		}
 		if (!engagement) return "skip";
+		if (selectNativeImageAttachments(message).length > 0) {
+			const prepared = await this.requestPrepared(
+				message.id,
+				async () => {
+					if (!passCurrent())
+						return {
+							verdict: "unavailable",
+							failure: "retryable",
+							summary: "gateway connection replaced during recovery",
+						};
+					const outcome = await this.processImage(message, engagement, this.unnamedThreads, RESOLVED_TURN, true, true);
+					return outcome === "unavailable"
+						? { verdict: "unavailable", failure: "retryable", summary: "image recovery pending" }
+						: { verdict: outcome === "acked" ? "acked" : "duplicate" };
+				},
+				true,
+				origin,
+				() => this.prepareImageOrigin(message, engagement, origin, this.unnamedThreads, origin.conversationId),
+				{
+					sourceIdentity: imageSourceIdentity(message),
+					sourceText: typeof message.content === "string" ? message.content : "",
+				},
+			);
+			return prepared.verdict;
+		}
 		const text = describeInboundBody(message);
 		if (text === "") return "skip";
+		// History recovery is partitioned by source channel, but an older image may target
+		// this conversation from a DIFFERENT source: an image admitted in the parent
+		// channel prepares to answer in this thread. Source cursors cannot order that
+		// pair, so consult the same source-or-destination predicate live text uses before
+		// dispatching recovered text. Parked and terminal rows are excluded by that
+		// predicate, so both documented release exceptions still apply. A blocker — or an
+		// unreadable journal, which cannot prove ordering — keeps this conversation's cursor
+		// behind the message. This pass never awaits settlement: unrelated conversations
+		// keep recovering and the image's own replay/retry path resolves the predecessor.
+		const predecessors = await this.unresolvedImagePredecessors(message.id, channelId, origin.conversationId);
+		if (predecessors === undefined) {
+			console.error(
+				`Discord recovery could not read the image outbox for channel=${channelId}; holding message=${message.id} instead of dispatching without ordering evidence.`,
+			);
+			return "unavailable";
+		}
+		const oldest = predecessors[0];
+		if (oldest !== undefined) {
+			console.error(
+				`Discord recovery holding message=${message.id} in channel=${channelId} behind unresolved image=${oldest.messageId}; cursor stays behind it.`,
+			);
+			return "unavailable";
+		}
 		let preparedImages: { readonly images: PromptImage[] } | undefined;
-		let imageFailure: DiscordImagePreparationError | undefined;
-		let preparationDone = false;
-		const origin = discordMessageOrigin(message);
-		// Register before the first preparation await so a live reply in the
-		// thread cannot overtake a root that recovery is retrying.
-		if (origin.kind === "channel" && engagement.mentioned) this.registerThreadRoot(message.id, origin.conversationId);
 		let failure: RecoveryFailureClass = "write-path-unknown";
 		let summary = "unclassified chat.send failure";
 		for (let attempt = 1; attempt <= RECOVERY_MAX_ATTEMPTS; attempt++) {
 			if (!passCurrent()) return "unavailable";
-			let result: RecoveredSendResult;
-			try {
-				result = await this.requestPrepared(
-					message.id,
-					async () => {
-						if (!passCurrent())
+			const result = await this.requestPrepared(
+				message.id,
+				async () => {
+					if (!passCurrent())
+						return {
+							verdict: "unavailable",
+							failure: "retryable",
+							summary: "gateway connection replaced during recovery",
+						};
+					if (origin.kind === "channel" && engagement.mentioned) {
+						try {
+							preparedImages ??= await this.prepareImages(message);
+						} catch (error) {
+							const terminal = error instanceof DiscordImagePreparationError && error.disposition === "terminal";
 							return {
 								verdict: "unavailable",
-								failure: "retryable",
-								summary: "gateway connection replaced during recovery",
+								failure: terminal ? "terminal-message" : "retryable",
+								summary: terminal ? "image input rejected" : "image download failed",
 							};
-						if (!preparationDone && imageFailure?.disposition !== "terminal") {
-							preparedImages = await this.prepareImages(message);
-							imageFailure = undefined;
-							preparationDone = true;
 						}
-						if (!passCurrent())
-							return {
-								verdict: "unavailable",
-								failure: "retryable",
-								summary: "gateway connection replaced during recovery",
-							};
-						if (imageFailure)
-							return {
-								verdict: "unavailable",
-								failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
-								summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
-							};
-						const replyOrigin = await this.prepareThreadOrigin(message, engagement, origin);
-						if (!passCurrent())
-							return {
-								verdict: "unavailable",
-								failure: "retryable",
-								summary: "gateway connection replaced during recovery",
-							};
-						return this.requestRecovered(message.id, replyOrigin, text, engagement, preparedImages?.images, passClient);
-					},
-					false,
-					origin,
-					() => this.prepareThreadOrigin(message, engagement, origin),
-				);
-			} catch (error) {
-				imageFailure =
-					error instanceof DiscordImagePreparationError ? error : new DiscordImagePreparationError("retryable");
-				console.error(
-					`Discord recovery image preparation ${imageFailure.disposition} failure message=${message.id}; no text-only send will be attempted.`,
-				);
-				result = {
-					verdict: "unavailable",
-					failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
-					summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
-				};
-			}
+					}
+					const replyOrigin = await this.prepareThreadOrigin(message, engagement, origin);
+					if (!passCurrent())
+						return {
+							verdict: "unavailable",
+							failure: "retryable",
+							summary: "gateway connection replaced during recovery",
+						};
+					return this.requestRecovered(
+						message.id,
+						replyOrigin,
+						text,
+						engagement,
+						preparedImages?.images.length ? preparedImages.images : undefined,
+						passClient,
+					);
+				},
+				true,
+				origin,
+				() => this.prepareThreadOrigin(message, engagement, origin),
+			);
 			if (result.verdict !== "unavailable") {
 				this.forgetAttempts(message.id);
 				return result.verdict;
@@ -3073,29 +6634,6 @@ export class ReconnectingGateway {
 			// failures still converges on its budget instead of blocking its channel.
 			this.noteAttempt(message.id, channelId, failure, summary);
 			if (attempt < RECOVERY_MAX_ATTEMPTS) await this.sleep(RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** (attempt - 1));
-		}
-		if (
-			imageFailure?.disposition === "terminal" &&
-			(this.#cursors?.attempts[message.id]?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS
-		) {
-			this.flushCursors();
-			const attempts = this.#cursors?.attempts[message.id]?.terminalAttempts ?? RECOVERY_MAX_ATTEMPTS;
-			this.deadLetter({
-				messageId: message.id,
-				conversationId: channelId,
-				classification: "terminal-message",
-				attempts,
-				at: new Date().toISOString(),
-				summary: "image input rejected",
-			});
-			this.abandonThreadRoot(message.id);
-			this.forgetAttempts(message.id);
-			console.error(
-				`Discord recovery rejected image message ${message.id} in channel ${channelId} after ${attempts} terminal preparation failures; dead-lettered without chat.send.`,
-			);
-			// Unlike a gateway terminal rejection, no later successful send is
-			// needed to prove the write path: local image validation is decisive.
-			return "skip";
 		}
 		this.flushCursors();
 		const terminalAttempts = this.#cursors?.attempts[message.id]?.terminalAttempts ?? 0;
@@ -3130,39 +6668,39 @@ export class ReconnectingGateway {
 		messageId: string,
 		botUser: unknown,
 		passClient: GajaewayClient,
-	): Promise<boolean> {
-		const passCurrent = () => this.#client === passClient;
-		if (!passCurrent()) return false;
+	): Promise<RecoveryDelivery> {
+		const passCurrent = () => !this.#disposed && this.#client === passClient;
+		if (!passCurrent()) return "unavailable";
 		let message: DiscordInboundMessage | undefined;
 		try {
 			message = await fetchRecoveryMessageById(channel, messageId);
 		} catch (error) {
-			if (!passCurrent()) return false;
+			if (!passCurrent()) return "unavailable";
 			if (isPermanentDiscordUnreadable(error)) {
 				console.warn(
 					`Discord legacy thread root ${messageId} in channel ${channelId} is permanently unreadable: ${error instanceof Error ? error.message : String(error)}; classifying it as skipped.`,
 				);
 				this.#settleLegacyRoot(messageId, passClient);
-				return true;
+				return "skip";
 			}
 			console.error(
 				`Discord legacy thread root ${messageId} in channel ${channelId} could not be fetched: ${error instanceof Error ? error.message : String(error)}; keeping admission held for retry.`,
 			);
-			return false;
+			return "unavailable";
 		}
-		if (!passCurrent()) return false;
+		if (!passCurrent()) return "unavailable";
 		if (!message) {
 			console.warn(
 				`Discord legacy thread root ${messageId} in channel ${channelId} is absent from channel history; classifying it as skipped.`,
 			);
 			this.#settleLegacyRoot(messageId, passClient);
-			return true;
+			return "skip";
 		}
 		const verdict = await this.#deliverRecoveryMessage(message, channelId, botUser, passClient);
-		if (verdict === "unavailable") return false;
-		if (!passCurrent()) return false;
+		if (verdict === "unavailable") return "unavailable";
+		if (!passCurrent()) return "unavailable";
 		this.#settleLegacyRoot(messageId, passClient);
-		return true;
+		return verdict;
 	}
 
 	/** Recovers one conversation and discovers child threads when this is a configured parent. */
@@ -3172,8 +6710,12 @@ export class ReconnectingGateway {
 		discoverThreads: boolean,
 		pendingRoots: readonly string[] = [],
 		passClient: GajaewayClient,
-	): Promise<{ readonly incomplete: boolean; readonly threadIds: readonly string[] }> {
-		const passCurrent = () => this.#client === passClient;
+	): Promise<{
+		readonly incomplete: boolean;
+		readonly threadIds: readonly string[];
+		readonly discoveryComplete: boolean;
+	}> {
+		const passCurrent = () => !this.#disposed && this.#client === passClient;
 		const channelRootBarriers = this.#threadRootBarriersForChannel(channelId);
 		let fetched: unknown;
 		try {
@@ -3183,7 +6725,7 @@ export class ReconnectingGateway {
 				console.error(
 					`Discord recovery could not fetch conversation ${channelId}: ${error instanceof Error ? error.message : String(error)}; cursor unchanged, retrying with backoff.`,
 				);
-				return { incomplete: true, threadIds: [] };
+				return { incomplete: true, threadIds: [], discoveryComplete: true };
 			}
 			return {
 				incomplete: this.noteUnreadableRecoveryTarget(
@@ -3191,21 +6733,26 @@ export class ReconnectingGateway {
 					error instanceof Error ? error.message : String(error),
 				),
 				threadIds: [],
+				discoveryComplete: true,
 			};
 		}
 		if (!isRecoverableChannel(fetched)) {
 			return {
 				incomplete: this.noteUnreadableRecoveryTarget(channelId, "deleted, no access, or not a text channel"),
 				threadIds: [],
+				discoveryComplete: true,
 			};
 		}
-		if (!passCurrent()) return { incomplete: true, threadIds: [] };
+		if (!passCurrent()) return { incomplete: true, threadIds: [], discoveryComplete: true };
 		// A readable target re-opens barrier retention for this pass: retryable
 		// root failures must stay held while recovery retries them, and a later
 		// permanent read failure re-quarantines the target and releases them.
 		this.#quarantinedRecoveryTargets.delete(channelId);
-		const threadIds = discoverThreads ? await discoverRecoveryThreadIds(fetched, channelId, Date.now()) : [];
-		if (!passCurrent()) return { incomplete: true, threadIds };
+		const discovery = discoverThreads
+			? await discoverRecoveryThreadIds(fetched, channelId, Date.now())
+			: { threadIds: [] as readonly string[], complete: true };
+		if (!passCurrent()) return { incomplete: true, threadIds: [], discoveryComplete: discovery.complete };
+		const threadIds = discovery.threadIds;
 
 		const cursors = this.#cursors;
 		// A quarantined watermark (channel previously dropped from config) counts: resuming
@@ -3216,29 +6763,64 @@ export class ReconnectingGateway {
 		// so a pending legacy root older than that window is skipped exactly like
 		// one behind a persisted watermark and still needs explicit reconciliation.
 		const before = persistedBefore ?? snowflakeFromTimestamp(nowMs - RECOVERY_BOOTSTRAP_LOOKBACK_MS);
+		// Pending intents can predate the cursor, and therefore will not occur in
+		// the history page. Resolve them before delivering any newer history. On a
+		// first-time DM there is no watermark yet; use the same bootstrap floor that
+		// recovery itself applies so pre-window intents are not overtaken either.
+		const pending = await this.#imageOutbox.load().catch(() => undefined);
+		if (pending) {
+			const horizon = before;
+			const older = pending
+				.filter(
+					(entry) =>
+						entry.channelId === channelId &&
+						!entry.completed &&
+						(!entry.terminal || !entry.audited) &&
+						!snowflakeIsAfter(entry.messageId, horizon),
+				)
+				.sort((a, b) => (snowflakeIsAfter(a.messageId, b.messageId) ? 1 : a.messageId === b.messageId ? 0 : -1));
+			for (const entry of older) {
+				if ((await this.retryPendingImage(entry)) !== "unavailable") continue;
+				// A budget-parked predecessor is not deliverable work and keeps the
+				// documented exception: it releases the ingress chain and must not hold the
+				// sorted history drain either.
+				const latest = await this.#imageOutbox.get(entry.messageId).catch(() => undefined);
+				if (latest?.deferred === true) continue;
+				if (latest?.completed || (latest?.terminal && latest.audited)) continue;
+				return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
+			}
+		}
 		// A persisted watermark can sit at or past a legacy root that is still
 		// pending under the parent-channel origin (for example after an earlier
-		// adapter/gateway crash). The after-watermark scan will never replay it,
-		// so reconcile those roots explicitly before reporting recovery complete.
-		const skippedPendingRoots = pendingRoots.filter((messageId) => !snowflakeIsAfter(messageId, before));
+		// adapter/gateway crash), and a legacy-cursor rewind can make one visible
+		// to the history scan. Reconcile every pending root explicitly before the
+		// scan so each is delivered from its fetched message exactly once.
+		const pendingRootIds = new Set(pendingRoots);
+		const reconciledPendingRoots = new Map<string, "skip" | "hold">();
 		let pendingRootsIncomplete = false;
-		for (const messageId of skippedPendingRoots) {
-			if (!passCurrent()) return { incomplete: true, threadIds };
-			if (!(await this.#reconcileLegacyRoot(fetched, channelId, messageId, botUser, passClient)))
-				pendingRootsIncomplete = true;
-			if (!passCurrent()) return { incomplete: true, threadIds };
+		for (const messageId of pendingRoots) {
+			if (!passCurrent()) return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
+			const verdict = await this.#reconcileLegacyRoot(fetched, channelId, messageId, botUser, passClient);
+			if (verdict === "unavailable") pendingRootsIncomplete = true;
+			else reconciledPendingRoots.set(messageId, verdict === "hold" ? "hold" : "skip");
+			if (!passCurrent()) return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
 		}
-		if (!passCurrent()) return { incomplete: true, threadIds };
+		if (!passCurrent()) return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
+		const heldScan = this.#heldRecoveryScans.get(channelId);
 		const outcome = await recoverConversation(fetched, {
 			cursor: before,
+			resumeFrom: heldScan?.cursor === before ? heldScan.resumeFrom : undefined,
 			nowMs,
 			// Attachment-only image messages have empty content but still need to
 			// reach deliver so their native bytes are recovered with the turn.
 			skipEmptyContent: false,
-			deliver: (message) =>
-				passCurrent()
-					? this.#deliverRecoveryMessage(message, channelId, botUser, passClient)
-					: Promise.resolve("unavailable"),
+			deliver: (message) => {
+				if (!passCurrent()) return Promise.resolve("unavailable");
+				if (pendingRootIds.has(message.id)) {
+					return Promise.resolve(reconciledPendingRoots.get(message.id) ?? "unavailable");
+				}
+				return this.#deliverRecoveryMessage(message, channelId, botUser, passClient);
+			},
 			onDiscard: (message) => {
 				const ledger = this.#cursors?.attempts[message.id];
 				console.error(
@@ -3256,7 +6838,7 @@ export class ReconnectingGateway {
 				this.forgetAttempts(message.id);
 			},
 		});
-		if (!passCurrent()) return { incomplete: true, threadIds };
+		if (!passCurrent()) return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
 		// Durable progress is everything the run walked past — acked sends, known duplicates
 		// and committed discards alike. Anything narrower strands the gap behind a page bound
 		// full of skipped messages.
@@ -3268,6 +6850,9 @@ export class ReconnectingGateway {
 		// dead-letter record is written before the cursor moves and is idempotent per message
 		// id, so the replay cannot double-count a discard.
 		this.advanceRecovered(channelId, outcome.advancedTo);
+		if (outcome.resumeFrom !== undefined && (outcome.truncated || outcome.failed))
+			this.#heldRecoveryScans.set(channelId, { cursor: outcome.advancedTo, resumeFrom: outcome.resumeFrom });
+		else this.#heldRecoveryScans.delete(channelId);
 		if (outcome.fetchError) {
 			// A conversation the bot cannot read must not drive the 60s pass loop forever:
 			// quarantine it under the same bound the channel-fetch path uses, so healthy
@@ -3276,11 +6861,12 @@ export class ReconnectingGateway {
 				return {
 					incomplete: this.noteUnreadableRecoveryTarget(channelId, outcome.fetchError) || pendingRootsIncomplete,
 					threadIds,
+					discoveryComplete: discovery.complete,
 				};
 			console.error(
 				`Discord recovery could not read history for channel ${channelId}: ${outcome.fetchError}; other channels continue, retrying with backoff.`,
 			);
-			return { incomplete: true, threadIds };
+			return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
 		}
 		if (outcome.failed) {
 			const reason =
@@ -3290,7 +6876,7 @@ export class ReconnectingGateway {
 			console.error(
 				`Discord recovery paused for channel ${channelId} at message ${outcome.advancedTo}; ${reason}, retrying with backoff.`,
 			);
-			return { incomplete: true, threadIds };
+			return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
 		}
 		if (outcome.truncated) {
 			const progress =
@@ -3300,7 +6886,7 @@ export class ReconnectingGateway {
 			console.error(
 				`Discord recovery hit the ${RECOVERY_MAX_PAGES}-page bound for channel ${channelId} after ${outcome.delivered} fresh message(s), ${outcome.duplicates} duplicate(s), and ${outcome.skipped} skip(s); ${progress}.`,
 			);
-			return { incomplete: true, threadIds };
+			return { incomplete: true, threadIds, discoveryComplete: discovery.complete };
 		}
 		if (outcome.delivered > 0 || outcome.duplicates > 0 || outcome.skipped > 0 || outcome.discarded > 0) {
 			console.log(
@@ -3311,18 +6897,12 @@ export class ReconnectingGateway {
 		// quarantines an unreadable conversation has to survive a pass whose fetch or history
 		// read failed, or the bound would never be reached.
 		this.clearUnreadableRecoveryTarget(channelId);
-		// A complete scan covered every pending root after the watermark: any that
-		// did not produce an accepted root are absent or skipped and thus classified.
-		if (!passCurrent()) return { incomplete: true, threadIds };
-		for (const rootMessageId of pendingRoots) {
-			if (skippedPendingRoots.includes(rootMessageId)) continue;
-			this.#settleLegacyRoot(rootMessageId, passClient);
-		}
 		// This pass read the channel end to end and will not revisit any root message it
 		// did not see (deleted, skipped, or outside the fetched history). Unresolved
 		// barriers from before the pass can no longer be accepted by recovery, so release them.
 		this.#releasePassedThreadRoots(channelRootBarriers, passClient);
-		return { incomplete: pendingRootsIncomplete, threadIds };
+		this.#recoveryScannedChannels.add(channelId);
+		return { incomplete: pendingRootsIncomplete, threadIds, discoveryComplete: discovery.complete };
 	}
 
 	private noteUnreadableRecoveryTarget(conversationId: string, reason: string): boolean {
@@ -3347,6 +6927,22 @@ export class ReconnectingGateway {
 		return false;
 	}
 
+	/**
+	 * Bounds partial thread discovery the same way an unreadable channel is bounded: it
+	 * stays an incomplete pass (and so keeps reclamation off) while attempts are below the
+	 * bound, then stops driving the 60s retry loop. Re-enumeration resumes on reconnect.
+	 */
+	private notePartialDiscovery(conversationId: string): boolean {
+		const attempts = (this.#partialDiscovery.get(conversationId) ?? 0) + 1;
+		this.#partialDiscovery.set(conversationId, attempts);
+		if (attempts < RECOVERY_UNREADABLE_QUARANTINE_ATTEMPTS) return true;
+		if (attempts === RECOVERY_UNREADABLE_QUARANTINE_ATTEMPTS)
+			console.warn(
+				`Discord recovery quarantined partial thread discovery for ${conversationId} after ${attempts} attempts; history recovery continues and completed image reclamation stays disabled for this process until discovery succeeds.`,
+			);
+		return false;
+	}
+
 	private clearUnreadableRecoveryTarget(conversationId: string): void {
 		this.#quarantinedRecoveryTargets.delete(conversationId);
 		const attempts = this.#unreadableRecoveryTargets.get(conversationId);
@@ -3358,6 +6954,7 @@ export class ReconnectingGateway {
 
 	/** Re-runs recovery after a backoff so a paused or truncated gap keeps draining. */
 	private scheduleRecoveryRetry(): void {
+		if (this.#disposed) return;
 		if (this.#recovering) this.#retryRequestedDuringPass = true;
 		if (this.#retryTimer) return;
 		const delay = Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_RETRY_BASE_MS * 2 ** Math.min(this.#retryAttempt++, 6));
@@ -3416,6 +7013,8 @@ export class ReconnectingGateway {
 		this.#cursorLoads ??= loadRecoveryCursors(this.recoveryCursorPath)
 			.then((state) => {
 				this.#cursors = state;
+				this.#loadedKnownDms = Object.keys(pruneKnownDms(state, Date.now()).knownDms).length > 0;
+				this.#loadedAcknowledged = Object.keys(state.acknowledged).length > 0;
 				this.#cursorFault = undefined;
 			})
 			.catch((error: unknown) => {
@@ -3448,13 +7047,711 @@ export class ReconnectingGateway {
 		);
 	}
 
+	private scheduleClientReconciliation(): void {
+		const run = () =>
+			this.ensureCursors()
+				.then(() => this.reconcileGatewayRestore())
+				.catch(() => {});
+		const active = this.#restoreCheck;
+		if (active) void active.catch(() => {}).then(run);
+		else void run();
+	}
+
+	private clientReconciliationPending(): boolean {
+		if (this.#client === undefined) return false;
+		// Unavailable cursor state is not proof that a database restore has already
+		// been reconciled. The active recovery pass still replays persisted exact
+		// requests before its cursor fail-fast; every ordering-sensitive live path waits.
+		if (this.#cursors === undefined) return !this.inActiveRecoveryPass();
+		return this.#reconciledClientEpoch < this.#clientEpoch;
+	}
+
+	private wakeClientReconcileWaiters(): void {
+		const waiters = this.#clientReconcileWaiters.splice(0);
+		for (const wake of waiters) wake();
+	}
+
+	private markClientReconciled(epoch: number, client: GajaewayClient): void {
+		if (this.#client !== client || this.#clientEpoch !== epoch) return;
+		if (epoch <= this.#reconciledClientEpoch) return;
+		this.#reconciledClientEpoch = epoch;
+		this.wakeClientReconcileWaiters();
+	}
+
+	private awaitClientReconciled(): Promise<void> {
+		if (!this.#client || !this.clientReconciliationPending()) return Promise.resolve();
+		return new Promise<void>((resolve) => {
+			this.#clientReconcileWaiters.push(resolve);
+		});
+	}
+
+	/** Single-flight guard: concurrent monitor ticks and recovery passes adopt one identity once. */
+	#restoreCheck: Promise<boolean> | undefined;
+	/**
+	 * Resolves only after a detected database-identity change has been adopted. A
+	 * failed attempt keeps it pending so live dispatch cannot pass a completed
+	 * image predecessor while its replay intent is still unwritten.
+	 */
+	#restorePending: Promise<void> | undefined;
+	#restorePendingRelease: (() => void) | undefined;
+
+	private reconcileGatewayRestore(fromRecovery = false): Promise<boolean> {
+		this.#restoreCheck ??= this.checkGatewayRestore(fromRecovery).finally(() => {
+			this.#restoreCheck = undefined;
+		});
+		return this.#restoreCheck;
+	}
+
+	private markRestorePending(): void {
+		this.#checkedDeclinedEvidence.clear();
+		if (this.#restorePending) return;
+		this.#restorePending = new Promise<void>((resolve) => {
+			this.#restorePendingRelease = resolve;
+		});
+	}
+
+	private settleRestorePending(): void {
+		const release = this.#restorePendingRelease;
+		this.#restorePending = undefined;
+		this.#restorePendingRelease = undefined;
+		release?.();
+	}
+
+	/**
+	 * Hold a live ordering decision until a database-identity reconciliation has
+	 * settled. Until then a completed image row may still be converted into a
+	 * replay intent; treating it as resolved evidence would let newer work reach
+	 * the gateway first and invert restored/live order.
+	 */
+	private inActiveRecoveryPass(): boolean {
+		return (
+			this.#recovering &&
+			this.#activeRecoveryPass !== undefined &&
+			this.#recoveryContext.getStore() === this.#activeRecoveryPass
+		);
+	}
+
+	private async awaitRestoreReconciliation(): Promise<void> {
+		let cursorLoadAttempt = 0;
+		for (;;) {
+			if (this.#restorePending) {
+				await this.#restorePending;
+				continue;
+			}
+			if (this.#restoreCheck) {
+				await this.#restoreCheck.catch(() => {});
+				continue;
+			}
+			if (this.#client !== undefined && this.#cursors === undefined && !this.inActiveRecoveryPass()) {
+				await this.ensureCursors();
+				if (this.#cursors === undefined) {
+					this.scheduleRecoveryRetry();
+					const backoff = Math.min(
+						RECOVERY_RETRY_MAX_MS,
+						RECOVERY_ATTEMPT_BACKOFF_MS * 2 ** Math.min(cursorLoadAttempt++, 6),
+					);
+					console.error(
+						`Discord ordering could not load recovery cursors${this.#cursorFault ? ` (${this.#cursorFault})` : ""}; holding live dispatch for ${backoff}ms before retrying the load.`,
+					);
+					await this.sleep(backoff);
+					continue;
+				}
+			}
+			if (this.clientReconciliationPending()) {
+				if (this.#recovering) {
+					// The guarded status check returns without marking a new client epoch
+					// reconciled while a pass owns the latch. The pass must unwind first so
+					// the epoch can reconcile without rewinding mid-pass; other callers wait
+					// for that unwind instead of waiting on a reconciliation that cannot run.
+					if (this.inActiveRecoveryPass()) throw new RecoveryPassUnwind();
+					if (this.#recoveryDone) {
+						await this.#recoveryDone;
+						continue;
+					}
+				}
+				// A newly installed client must reconcile its database identity before an
+				// existing owner (or a fresh image) may dispatch through it.
+				const reconciled = this.awaitClientReconciled();
+				void this.reconcileGatewayRestore().catch(() => {});
+				await reconciled;
+				continue;
+			}
+			return;
+		}
+	}
+
+	/**
+	 * Adopts the gateway database identity the socket reports and reconciles the
+	 * cursors written under a different one.
+	 *
+	 * Cursor files predating identity tracking have watermarks but no baseline. If
+	 * an operator restored the database before that first baseline was recorded,
+	 * recovery would resume after messages the restored backup lacks. The first
+	 * identity is therefore only adopted as-is when the state carries no recovery
+	 * evidence; a populated legacy state is rewound to the replay floor and its
+	 * image completion tombstones are invalidated once, exactly like a detected
+	 * database replacement.
+	 */
+	private async checkGatewayRestore(fromRecovery = false): Promise<boolean> {
+		if (this.#disposed) return false;
+		// A rewind must never land inside a running recovery pass: the pass captured the
+		// old watermark, so it would re-advance that channel after the rewind and the
+		// [floor, old watermark) interval would never be replayed. The pass reconciles
+		// itself before it reads cursors; every other caller waits for the next poll.
+		if (this.#recovering && !fromRecovery) return true;
+		const state = this.#cursors;
+		const client = this.#client;
+		if (!state || !client) return true;
+		const clientEpoch = this.#clientEpoch;
+		let result: GatewayStatusResult | undefined;
+		try {
+			result = await client.request<GatewayStatusResult>("gateway.status");
+		} catch {
+			console.error(
+				fromRecovery
+					? "Discord gateway database identity probe failed; holding recovery."
+					: "Discord gateway database identity probe failed; keeping client unreconciled and reconnecting.",
+			);
+			// Never mark an unknown client epoch reconciled: a completed image row may still
+			// need rewind/invalidation against a restored database. Reconnect to obtain an
+			// authoritative identity; live ordering waits on the pending epoch until then.
+			if (!fromRecovery) this.scheduleReconnect();
+			return false;
+		}
+		if (this.#disposed) return false;
+		const identity = result?.database?.identity;
+		if (identity === undefined) {
+			// Lightweight fake clients predating capability negotiation answer with an
+			// empty status object; a status that explicitly carries `database` without
+			// an identity is a negotiated gateway that failed to prove its baseline.
+			const negotiated = (client as { readonly negotiatedCapabilities?: readonly string[] }).negotiatedCapabilities;
+			const answeredWithoutDatabase = typeof result === "object" && result !== null && "database" in result;
+			if (negotiated === undefined && !answeredWithoutDatabase) {
+				this.markClientReconciled(clientEpoch, client);
+				this.settleRestorePending();
+				return true;
+			}
+			console.error(
+				fromRecovery
+					? "Discord gateway database identity unavailable; holding recovery."
+					: "Discord gateway database identity unavailable; keeping client unreconciled and reconnecting.",
+			);
+			if (!fromRecovery) this.scheduleReconnect();
+			return false;
+		}
+		if (identity === state.gatewayDbIdentity) {
+			this.markClientReconciled(clientEpoch, client);
+			this.settleRestorePending();
+			return true;
+		}
+		// Mark the rewind before any await: live dispatch that observes the old
+		// completed rows must wait for their invalidation, not just for the cursor
+		// flush in progress.
+		this.markRestorePending();
+		const legacy = state.gatewayDbIdentity === undefined;
+		let next: RecoveryCursorState = this.#cursors ?? state;
+		// Legacy live guild sends never advanced cursors, even before the first history pass.
+		const configured = new Set(Object.keys(this.config.channels ?? {}));
+		if (!legacy || (await this.hasRecoveryEvidence(next))) {
+			// Completed guild images keep their resolved destination across the rewind:
+			// history rediscovery alone would default a thread-bound image back to
+			// its source channel for recovered non-live replay.
+			const retainGuild = (entry: PendingImage) =>
+				!entry.declined && entry.payloadUnknown !== true && !isImageReplayBeyondDedupe(entry);
+			const replayChannels = new Set<string>();
+			let completedDms: Array<{ channelId: string; at: number }> = [];
+			const contextRepairDms = new Set<string>();
+			const contextRepairGuildChannels = new Set<string>();
+			const restoredDeclinedIds = new Set<string>();
+			const now = Date.now();
+			const cutoff = now - RECOVERY_KNOWN_DM_TTL_MS;
+			const restoredFloor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
+			let latest = this.#cursors ?? state;
+			let preservedAcknowledged: Record<string, RecoveryAcknowledgedEntry> = {};
+			try {
+				const observed = new Map<string, number>();
+				// Local durable image evidence can resolve a legacy ACK whose gateway
+				// disposition did not survive the restore: a declined fence proves
+				// context-only, while a live/completed non-declined intent proves an
+				// accepted image that must replay against the restored database.
+				const localDeclined = new Set<string>();
+				const localAccepted = new Set<string>();
+				for (const entry of await this.#imageOutbox.load()) {
+					if (entry.declined === true) localDeclined.add(entry.messageId);
+					else if (entry.terminal !== true && entry.payloadUnknown !== true) localAccepted.add(entry.messageId);
+					if (!entry.completed) continue;
+					if (entry.declined) {
+						if (entry.adapterDeclined === true) continue;
+						const at = entry.completedAt ?? snowflakeTimestamp(entry.messageId);
+						if (at <= 0 || at < cutoff) continue;
+						restoredDeclinedIds.add(entry.messageId);
+						if (entry.dm) {
+							observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
+							contextRepairDms.add(entry.channelId);
+						} else {
+							contextRepairGuildChannels.add(entry.channelId);
+						}
+						continue;
+					}
+					if (entry.payloadUnknown === true) continue;
+					if (!entry.dm) {
+						if (retainGuild(entry)) replayChannels.add(entry.channelId);
+						continue;
+					}
+					const at = entry.completedAt ?? snowflakeTimestamp(entry.messageId);
+					if (at <= 0) continue;
+					observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
+				}
+				// Legacy ACK-only ids never recorded whether the gateway accepted a turn
+				// or only context. Reconcile them with durable inbound evidence in the
+				// current gateway database. Accepted rows and swept markers resolve to an
+				// accepted acknowledgement; decline receipts, pre-receipt context-only rows,
+				// and local declined fences resolve to context-repair-only. Absent evidence
+				// stays explicitly unresolved instead of fabricating a decline, so it is
+				// neither replayed as a turn nor completed as context-only until later
+				// recovery finds evidence.
+				latest = this.#cursors ?? state;
+				const legacySnapshotAcknowledged = latest.acknowledged;
+				const evidenceEntries = Object.fromEntries(
+					Object.entries(legacySnapshotAcknowledged).filter(([, entry]) =>
+						legacy ? true : entry.legacyUnresolved === true || entry.declined === true,
+					),
+				);
+				const legacyEvidence =
+					legacy || Object.keys(evidenceEntries).length > 0
+						? await this.legacyAcknowledgementEvidence(client, evidenceEntries)
+						: undefined;
+				// Live cursor mutations may land while the evidence query awaits; never
+				// overwrite them with the pre-query snapshot, and retry on a replaced client.
+				if (this.#disposed || this.#client !== client || this.#clientEpoch !== clientEpoch) return false;
+				latest = this.#cursors ?? state;
+				const snapshotIds = new Set(Object.keys(legacySnapshotAcknowledged));
+				preservedAcknowledged = Object.fromEntries(
+					Object.entries(latest.acknowledged).flatMap(([id, entry]) => {
+						if (!snapshotIds.has(id)) {
+							return [[id, entry.declined === true ? { ...entry, contextRepair: true } : { ...entry }] as const];
+						}
+						const original = legacySnapshotAcknowledged[id];
+						if (legacyEvidence?.accepted.has(id)) {
+							// Accepted entries verified against durable inbound or swept evidence stay
+							// acknowledged; a conflicting decline receipt or stale declined fence never
+							// supersedes the accepted turn.
+							const { legacyUnresolved: _unresolved, contextRepair: _repair, declined: _declined, ...accepted } = entry;
+							return [[id, accepted] as const];
+						}
+						if (entry.declined === true || original?.declined === true) {
+							const { legacyUnresolved: _unresolved, ...continued } = entry;
+							return [[id, { ...continued, declined: true, contextRepair: true }] as const];
+						}
+						if (original?.legacyUnresolved === true && entry.legacyUnresolved !== true) {
+							// A live ACK resolved the retained unresolved id while the evidence
+							// query awaited; keep that fresh acknowledgement.
+							return [[id, { ...entry }] as const];
+						}
+						if (legacyEvidence?.declined.has(id)) {
+							const { legacyUnresolved: _unresolved, ...declined } = entry;
+							return [[id, { ...declined, declined: true, contextRepair: true }] as const];
+						}
+						if (localDeclined.has(id)) {
+							// A local declined fence resolves the ACK as context-only (never promoted).
+							const { legacyUnresolved: _unresolved, ...declined } = entry;
+							return [[id, { ...declined, declined: true, contextRepair: true }] as const];
+						}
+						if (localAccepted.has(id)) {
+							// A local non-declined image intent is accepted-image evidence: drop the
+							// stale ACK so recovery replays the accepted image instead of holding it
+							// as unresolved or resolving it to context-only.
+							return [];
+						}
+						if (legacyEvidence?.legacyContext.has(id)) {
+							// Accepted/swept evidence was excluded above, so a pre-receipt context row
+							// shows the base gateway handled this id as context-only. Persist that as a
+							// context-repair fence so a later restore can rebuild the row without ever
+							// promoting it into an engaged turn.
+							const { legacyUnresolved: _unresolved, ...declined } = entry;
+							return [[id, { ...declined, declined: true, contextRepair: true }] as const];
+						}
+						if (!legacy && entry.legacyUnresolved !== true) {
+							// The restored database may lack an accepted row (or its payload), so
+							// revalidate this ACK against the recovered source instead of dropping it
+							// and letting an edited image replay blind as a fresh turn.
+							if (snowflakeIsAfter(id, restoredFloor)) return [[id, { ...entry, restoredUnverified: true }] as const];
+							return [];
+						}
+						// No evidence proves the old disposition: keep it unresolved, never a
+						// fabricated decline, and never an engaged turn on its own.
+						const { legacyUnresolved: _unresolved, contextRepair: _repair, ...unresolved } = entry;
+						return [[id, { ...unresolved, legacyUnresolved: true }] as const];
+					}),
+				);
+				for (const [id, entry] of Object.entries(preservedAcknowledged)) {
+					if (entry.legacyUnresolved === true) this.skipUnresolvedLegacyAck(id);
+				}
+				// Acknowledged fallback dispositions have no outbox row when both decline
+				// budgets were full, but the surviving cursor record still identifies the
+				// channel whose context-only receipt rebuilds after the restore.
+				for (const [id, entry] of Object.entries(preservedAcknowledged)) {
+					if (entry.declined !== true || entry.originKey === undefined) continue;
+					let origin: OriginRef;
+					try {
+						origin = parseOriginKey(entry.originKey);
+					} catch {
+						continue;
+					}
+					if (origin.platform !== "discord") continue;
+					let at = now;
+					try {
+						at = snowflakeTimestamp(id);
+					} catch {
+						// Invalid legacy id: keep the latest observation instead of dropping evidence.
+					}
+					if (at <= 0 || at < cutoff) continue;
+					if (origin.kind === "dm") {
+						observed.set(origin.conversationId, Math.max(observed.get(origin.conversationId) ?? 0, at));
+						contextRepairDms.add(origin.conversationId);
+					} else {
+						contextRepairGuildChannels.add(origin.conversationId);
+						if (origin.parentId) contextRepairGuildChannels.add(origin.parentId);
+					}
+				}
+				completedDms = [...observed].map(([channelId, at]) => ({ channelId, at }));
+			} catch {
+				// Rewinding watermarks without clearing completion evidence could leave an
+				// acknowledged image suppressed forever. Keep the old state and retry the
+				// adoption on the next status poll.
+				return false;
+			}
+			// The rewind invalidates completed tombstones; without this the post-rewind
+			// walk would still skip every image this process already delivered, and a
+			// completed DM whose tombstone was just cleared would drop out of history.
+			this.#imageGeneration++;
+			this.#imageDone.clear();
+			this.#inbound.resetAcknowledged();
+			this.#heldRecoveryScans.clear();
+			const floor = snowflakeFromTimestamp(Date.now() - IMAGE_REPLAY_RETENTION_MS);
+			next = {
+				...latest,
+				// The gateway database was replaced, so durable successful acknowledgements from
+				// the old database must not suppress replay of messages it no longer holds.
+				// Legacy ids verified against this database's accepted-inbound evidence keep
+				// their accepted acknowledgement; unverified legacy ids were fenced as
+				// declined instead. Declined dispositions survive as context-only fences and
+				// must still rebuild their context in the restored ledger without becoming turns.
+				acknowledged: preservedAcknowledged,
+				recoveredThrough: Object.fromEntries(
+					Object.entries(latest.recoveredThrough).map(([id, watermark]) => [
+						id,
+						snowflakeIsAfter(watermark, floor) ? floor : watermark,
+					]),
+				),
+				quarantined: Object.fromEntries(
+					Object.entries(latest.quarantined).map(([id, entry]) => [
+						id,
+						{
+							...entry,
+							watermark: snowflakeIsAfter(entry.watermark, floor) ? floor : entry.watermark,
+						},
+					]),
+				),
+			};
+			// Rebind below every existing live slot: a completed DM that only needs a history
+			// target must never displace a genuinely recent live DM when the bounded set is
+			// full. `pruneKnownDms` keeps the highest seq, so newest-first ordering is what
+			// preserves the newest completions; lastSeenAt keeps their real observation time
+			// so TTL expires from the DM's own recency, not from the restore.
+			const known = { ...next.knownDms };
+			let seq = Math.min(...Object.values(known).map((entry) => entry.seq), next.sequence + 1);
+			for (const { channelId, at } of completedDms
+				.filter((entry) => entry.at >= cutoff && known[entry.channelId] === undefined)
+				.sort((a, b) => b.at - a.at)) {
+				known[channelId] = { lastSeenAt: new Date(Math.min(at, now)).toISOString(), seq: --seq };
+			}
+			const knownDms = pruneKnownDms({ ...next, knownDms: known }, now).knownDms;
+			// Live DM discovery need not have advanced a watermark. On restore,
+			// scan the full horizon instead of the 24h bootstrap window.
+			const recoveredThrough = { ...next.recoveredThrough };
+			for (const id of [...configured, ...replayChannels, ...contextRepairGuildChannels]) {
+				if (!next.quarantined[id]) recoveredThrough[id] ??= floor;
+			}
+			// Completed DMs remain recovery targets even when the live set is full.
+			for (const id of [...Object.keys(knownDms), ...completedDms.map((dm) => dm.channelId)])
+				recoveredThrough[id] ??= next.quarantined[id]?.watermark ?? floor;
+			const {
+				restoredContextDms: _replacedContextDms,
+				restoredContextGuildChannels: _replacedContextGuildChannels,
+				...nextBase
+			} = next;
+			next = {
+				...nextBase,
+				knownDms,
+				recoveredThrough,
+				restoredThreadParents: [...configured],
+				...(contextRepairDms.size ? { restoredContextDms: [...contextRepairDms] } : {}),
+				...(contextRepairGuildChannels.size ? { restoredContextGuildChannels: [...contextRepairGuildChannels] } : {}),
+			};
+			// Persist the rewind and DM discovery while completion tombstones still
+			// exist. A crash or cursor write failure must not lose the only durable
+			// reference to a non-enumerable DM before the restore can replay it.
+			this.persist(next);
+			await this.cursorsFlushed;
+			if (this.#cursorSaveFault) return false;
+			try {
+				await this.#imageOutbox.invalidateCompleted(
+					retainGuild,
+					(entry) =>
+						restoredDeclinedIds.has(entry.messageId) && entry.declined === true && entry.adapterDeclined !== true,
+				);
+				// Owners started during cursor persistence could still have read
+				// a pre-restore tombstone. Fence those observations as well.
+				this.#imageGeneration++;
+				this.#imageDone.clear();
+			} catch {
+				// Keep the identity unadopted so the next status poll retries the replay.
+				return false;
+			}
+			console.error(
+				legacy
+					? "Discord recovery cursors predate gateway database identity tracking; rewound their watermarks to the replay floor and invalidated image completion tombstones, so a database restore during the upgrade cannot hide messages."
+					: "Discord gateway database was replaced; rewound recovery watermarks and invalidated image completion tombstones after the gateway socket identity changed.",
+			);
+		} else if (configured.size) {
+			// Seed the legacy gap without resetting acknowledgements made in this process.
+			const floor = snowflakeFromTimestamp(Date.now() - IMAGE_REPLAY_RETENTION_MS);
+			const latest = this.#cursors ?? next;
+			const recoveredThrough = { ...latest.recoveredThrough };
+			for (const id of configured) recoveredThrough[id] ??= floor;
+			this.persist({
+				...latest,
+				recoveredThrough,
+				restoredThreadParents: [...configured],
+				gatewayDbIdentity: identity,
+			});
+			this.markClientReconciled(clientEpoch, client);
+			this.settleRestorePending();
+			return true;
+		}
+		this.persist({ ...(this.#cursors ?? next), gatewayDbIdentity: identity });
+		this.markClientReconciled(clientEpoch, client);
+		this.settleRestorePending();
+		return true;
+	}
+
+	/** True when a cursor state recorded progress that a database restore could invalidate. */
+	private async hasRecoveryEvidence(state: RecoveryCursorState): Promise<boolean> {
+		// Legacy adapters recorded live DMs even without a watermark. Distinguish
+		// those from traffic seen on a fresh install before its first status poll.
+		if (this.#loadedKnownDms) return true;
+		if (this.#loadedAcknowledged) return true;
+		if (Object.keys(state.recoveredThrough).length > 0 || Object.keys(state.quarantined).length > 0) return true;
+		const pending = await this.#imageOutbox.load().catch(() => undefined);
+		return pending === undefined ? true : pending.some((entry) => entry.completed === true);
+	}
+
+	/**
+	 * Classifies legacy ACK-only ids against durable inbound evidence in the connected
+	 * gateway database. Returns undefined when the gateway lacks the negotiation capability;
+	 * the caller then keeps every legacy ACK conservatively unresolved. Transient query
+	 * failures and malformed responses throw so the restore retries instead of committing
+	 * a partial classification.
+	 */
+	private async legacyAcknowledgementEvidence(
+		client: GajaewayClient,
+		acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>,
+	): Promise<
+		| {
+				readonly accepted: ReadonlySet<string>;
+				readonly declined: ReadonlySet<string>;
+				readonly legacyContext: ReadonlySet<string>;
+		  }
+		| undefined
+	> {
+		const candidates = Object.entries(acknowledged).flatMap(([id]) => (!isPlatformMessageId(id) ? [] : [id]));
+		if (candidates.length === 0)
+			return { accepted: new Set<string>(), declined: new Set<string>(), legacyContext: new Set<string>() };
+		const capabilities = (client as { readonly negotiatedCapabilities?: readonly string[] }).negotiatedCapabilities;
+		if (!capabilities?.includes(LEGACY_ACK_EVIDENCE_CAPABILITY)) return undefined;
+		const accepted = new Set<string>();
+		const declined = new Set<string>();
+		const legacyContext = new Set<string>();
+		for (let offset = 0; offset < candidates.length; offset += ADAPTER_RECOVERY_EVIDENCE_MAX_IDS) {
+			const batch = candidates.slice(offset, offset + ADAPTER_RECOVERY_EVIDENCE_MAX_IDS);
+			let result:
+				| {
+						readonly acceptedMessageIds?: unknown;
+						readonly declinedMessageIds?: unknown;
+						readonly legacyContextMessageIds?: unknown;
+				  }
+				| undefined;
+			try {
+				result = await client.request<{
+					readonly acceptedMessageIds?: unknown;
+					readonly declinedMessageIds?: unknown;
+					readonly legacyContextMessageIds?: unknown;
+				}>("gateway.adapterRecovery", {
+					platform: "discord",
+					complete: false,
+					messageIds: batch,
+				});
+			} catch (error) {
+				console.error(
+					`Discord legacy acknowledgement evidence query failed: ${error instanceof Error ? error.message : String(error)}; holding rewind for retry.`,
+				);
+				throw error;
+			}
+			if (
+				!Array.isArray(result?.acceptedMessageIds) ||
+				(result?.declinedMessageIds !== undefined && !Array.isArray(result.declinedMessageIds)) ||
+				(result?.legacyContextMessageIds !== undefined && !Array.isArray(result.legacyContextMessageIds))
+			) {
+				const error = new Error("Discord legacy acknowledgement evidence query returned an invalid result");
+				console.error(`${error.message}; holding rewind for retry.`);
+				throw error;
+			}
+			const batchIds = new Set(batch);
+			for (const id of result.acceptedMessageIds) {
+				if (typeof id === "string" && batchIds.has(id)) accepted.add(id);
+			}
+			for (const id of result.declinedMessageIds ?? []) {
+				if (typeof id !== "string" || !batchIds.has(id) || accepted.has(id)) continue;
+				// Accepted inbound or swept identity outranks an overlapping decline receipt.
+				declined.add(id);
+			}
+			for (const id of result.legacyContextMessageIds ?? []) {
+				if (typeof id !== "string" || !batchIds.has(id) || accepted.has(id) || declined.has(id)) continue;
+				// Legacy context-only evidence must not supersede accepted/swept identity.
+				legacyContext.add(id);
+			}
+		}
+		return { accepted, declined, legacyContext };
+	}
+
+	/**
+	 * Local outbox evidence: declined fences prove context-only, non-terminal intents
+	 * prove an accepted image. An unknown-payload tombstone is neither: it must not
+	 * authorize a replayable turn after a restore.
+	 */
+	private async localImageAcknowledgementEvidence(): Promise<
+		{ readonly accepted: ReadonlySet<string>; readonly declined: ReadonlySet<string> } | undefined
+	> {
+		try {
+			const accepted = new Set<string>();
+			const declined = new Set<string>();
+			for (const entry of await this.#imageOutbox.load()) {
+				if (entry.declined === true) declined.add(entry.messageId);
+				else if (entry.terminal !== true && entry.payloadUnknown !== true) accepted.add(entry.messageId);
+			}
+			return { accepted, declined };
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * Expires unresolved legacy ACKs while preserving their recovery boundary. Removing one
+	 * without advancing the held cursor could replay an ambiguous message as a fresh turn.
+	 */
+	private expireLegacyAcknowledgements(state: RecoveryCursorState, nowMs = Date.now()): RecoveryCursorState {
+		const next = expireUnresolvedLegacyAcknowledgements(state, nowMs);
+		if (next !== state) this.#heldRecoveryScans.clear();
+		return next;
+	}
+
+	/**
+	 * Resolves persisted unresolved legacy ACKs against durable gateway evidence on a
+	 * later recovery pass. Missing capability or a failed query leaves them unresolved
+	 * without retrying a send or wedging the pass.
+	 */
+	private async resolveUnresolvedLegacyAcknowledgements(client: GajaewayClient): Promise<void> {
+		if (this.#disposed) return;
+		const initial = this.#cursors;
+		if (!initial) return;
+		const expired = this.expireLegacyAcknowledgements(initial);
+		if (expired !== initial) this.persist(expired);
+		const current = this.#cursors;
+		if (!current) return;
+		const relevant = Object.fromEntries(
+			Object.entries(current.acknowledged).filter(
+				([id, entry]) =>
+					isPlatformMessageId(id) &&
+					(entry.legacyUnresolved === true || (entry.declined === true && !this.#checkedDeclinedEvidence.has(id))),
+			),
+		);
+		if (Object.keys(relevant).length === 0) return;
+		let evidence:
+			| {
+					readonly accepted: ReadonlySet<string>;
+					readonly declined: ReadonlySet<string>;
+					readonly legacyContext: ReadonlySet<string>;
+			  }
+			| undefined;
+		try {
+			evidence = await this.legacyAcknowledgementEvidence(client, relevant);
+		} catch {
+			return;
+		}
+		const local = await this.localImageAcknowledgementEvidence();
+		if (this.#disposed || this.#client !== client) return;
+		const latest = this.#cursors;
+		if (!latest) return;
+		const acknowledged: Record<string, RecoveryAcknowledgedEntry> = { ...latest.acknowledged };
+		let changed = false;
+		let unresolvedRemains = false;
+		for (const [id, entry] of Object.entries(acknowledged)) {
+			if (entry.legacyUnresolved !== true && entry.declined !== true) continue;
+			if (entry.legacyUnresolved !== true) {
+				if (evidence?.accepted.has(id)) {
+					const { declined: _declined, contextRepair: _repair, ...resolved } = entry;
+					acknowledged[id] = resolved;
+					changed = true;
+				} else if (evidence !== undefined) {
+					this.#checkedDeclinedEvidence.add(id);
+				}
+				continue;
+			}
+			if (evidence?.accepted.has(id)) {
+				const { legacyUnresolved: _unresolved, declined: _declined, contextRepair: _repair, ...resolved } = entry;
+				acknowledged[id] = resolved;
+				changed = true;
+			} else if (evidence?.declined.has(id)) {
+				const { legacyUnresolved: _unresolved, ...resolved } = entry;
+				acknowledged[id] = { ...resolved, declined: true, contextRepair: true };
+				changed = true;
+			} else if (local?.accepted.has(id)) {
+				// Accepted-image evidence resolves the ambiguous ACK only by dropping the
+				// stale ack: retain the replay intent so recovery re-sends the image.
+				delete acknowledged[id];
+				changed = true;
+			} else if (local?.declined.has(id) || evidence?.legacyContext.has(id)) {
+				const { legacyUnresolved: _unresolved, ...resolved } = entry;
+				acknowledged[id] = { ...resolved, declined: true, contextRepair: true };
+				changed = true;
+			} else {
+				unresolvedRemains = true;
+			}
+		}
+		if (changed) {
+			// A resolved hold may now be replayable, so walk from the durable cursor again.
+			this.#heldRecoveryScans.clear();
+			this.persist({ ...latest, acknowledged });
+		}
+		if (unresolvedRemains) {
+			for (const [id, entry] of Object.entries(acknowledged)) {
+				if (entry.legacyUnresolved === true) this.skipUnresolvedLegacyAck(id);
+			}
+		}
+	}
+
 	/**
 	 * Records a gateway-acknowledged message id durably so restart recovery can skip its
 	 * preparation. This is separate from the recovery watermark: a live ack is not evidence
 	 * that the older messages behind it were backfilled. The accepted origin is stored so
 	 * upgrade recovery can tell a legacy origin-less ACK from a confirmed thread-origin one.
 	 */
-	private markAcknowledged(messageId: string, origin: OriginRef): void {
+	private markAcknowledged(
+		messageId: string,
+		origin: OriginRef,
+		source?: { readonly sourceIdentity?: string; readonly sourceText?: string },
+	): void {
 		const current = this.#cursors;
 		if (!current) return;
 		let acceptedOrigin: string | undefined;
@@ -3463,8 +7760,168 @@ export class ReconnectingGateway {
 		} catch {
 			// A malformed origin cannot name the accepted gateway key; leave it legacy.
 		}
-		const next = recordAcknowledged(current, messageId, acceptedOrigin);
+		const next = recordAcknowledged(
+			this.expireLegacyAcknowledgements(current),
+			messageId,
+			acceptedOrigin,
+			undefined,
+			source,
+		);
 		if (next !== current) this.persist(next);
+	}
+
+	/**
+	 * Records explicit accepted evidence for an id, overriding any conflicting declined
+	 * fence. Used when the gateway proves the id was already accepted inbound or swept.
+	 */
+	private markAccepted(
+		messageId: string,
+		origin: OriginRef,
+		source?: { readonly sourceIdentity?: string; readonly sourceText?: string },
+	): void {
+		const current = this.#cursors;
+		if (!current) return;
+		let acceptedOrigin: string | undefined;
+		try {
+			acceptedOrigin = originKey(origin);
+		} catch {
+			// A malformed origin cannot name the accepted gateway key; leave it legacy.
+		}
+		const next = recordAcceptedAcknowledged(
+			this.expireLegacyAcknowledgements(current),
+			messageId,
+			acceptedOrigin,
+			undefined,
+			source,
+		);
+		if (next !== current) this.persist(next);
+	}
+
+	/**
+	 * True only when the durable acknowledgement recorded the same image source
+	 * identity and text observed now. ID/origin-only legacy ACKs carry no image
+	 * payload evidence and must never authorize a replayable completion.
+	 */
+	private acknowledgedImageSourceMatches(
+		entry: RecoveryAcknowledgedEntry | undefined,
+		sourceIdentity: string | undefined,
+		sourceText: string | undefined,
+	): boolean {
+		return (
+			entry !== undefined &&
+			entry.declined !== true &&
+			entry.legacyUnresolved !== true &&
+			entry.payloadUnknown !== true &&
+			sourceIdentity !== undefined &&
+			sourceText !== undefined &&
+			entry.sourceIdentity === sourceIdentity &&
+			entry.sourceText === sourceText
+		);
+	}
+
+	private async hasDurableAcceptedImageSource(
+		messageId: string,
+		sourceIdentity: string,
+		sourceText: string,
+	): Promise<boolean> {
+		if (!this.acknowledgedImageSourceMatches(this.#cursors?.acknowledged[messageId], sourceIdentity, sourceText))
+			return false;
+		await this.cursorsFlushed;
+		return (
+			!this.#cursorSaveFault &&
+			this.acknowledgedImageSourceMatches(this.#cursors?.acknowledged[messageId], sourceIdentity, sourceText)
+		);
+	}
+
+	/**
+	 * Records a gateway-declined image id before the fallible outbox completion rewrite.
+	 * Recovery keeps the decline disposition even if that rewrite fails and policy changes.
+	 */
+	private markDeclined(messageId: string, origin: OriginRef): "recorded" | "expired" | "bounded" | "unavailable" {
+		const current = this.#cursors;
+		if (!current) return "unavailable";
+		let acceptedOrigin: string | undefined;
+		try {
+			acceptedOrigin = originKey(origin);
+		} catch {
+			// A malformed origin cannot name the accepted gateway key; leave it legacy.
+		}
+		const base = this.expireLegacyAcknowledgements(current);
+		const next = recordDeclinedAcknowledged(base, messageId, acceptedOrigin);
+		if (next === base) {
+			if (base !== current) this.persist(base);
+			else if (base.acknowledged[messageId]?.declined === true && this.#cursorSaveFault) this.persist(base);
+			return base.acknowledged[messageId]?.declined === true ? "recorded" : "bounded";
+		}
+		if (next !== current) this.persist(next);
+		if (next.acknowledged[messageId]?.declined === true) return "recorded";
+		// The id aged out of the replay horizon before persistence; no durable fence is needed.
+		return "expired";
+	}
+
+	/**
+	 * True only when the declined acknowledgement is present and its cursor save succeeded.
+	 * Awaiting the save chain alone is not enough: a save failure is caught and swallowed.
+	 */
+	private async hasDurableDeclinedAcknowledgement(messageId: string): Promise<boolean> {
+		if (this.#cursors?.acknowledged[messageId]?.declined !== true) return false;
+		await this.cursorsFlushed;
+		return !this.#cursorSaveFault && this.#cursors?.acknowledged[messageId]?.declined === true;
+	}
+
+	/**
+	 * Leaves an unresolved legacy acknowledgement alone while making sure it cannot open a
+	 * turn, block newer messages, or complete its image outbox before evidence resolves it.
+	 * Logged once per id without any message content so the operator can see it was skipped.
+	 */
+	private noteUnresolvedLegacyAck(messageId: string): void {
+		if (!this.#loggedUnresolvedLegacyAcks.has(messageId)) {
+			this.#loggedUnresolvedLegacyAcks.add(messageId);
+			console.error(
+				`Discord legacy acknowledgement remains unresolved message=${messageId}; holding recovery before it until gateway evidence resolves its disposition.`,
+			);
+		}
+		this.#acceptThreadRoot(messageId);
+		this.#joinedThreadHistory.delete(messageId);
+		this.releaseImageWaiters(messageId);
+	}
+
+	/**
+	 * Skips an unresolved legacy acknowledgement on non-history paths (image retries,
+	 * live ingress) so it cannot open a turn or complete its outbox.
+	 */
+	private skipUnresolvedLegacyAck(messageId: string): "skip" {
+		this.noteUnresolvedLegacyAck(messageId);
+		return "skip";
+	}
+
+	/**
+	 * Holds the durable recovery cursor before an unresolved legacy acknowledgement so
+	 * later evidence can still replay an accepted image the restored database lacks.
+	 * Observing the message in a conversation also records the origin provenance an
+	 * origin-less legacy ACK needs for safe, scoped expiry later.
+	 */
+	private holdUnresolvedLegacyAck(messageId: string, origin?: OriginRef): "hold" {
+		this.noteUnresolvedLegacyAck(messageId);
+		this.recordUnresolvedLegacyAckOrigin(messageId, origin);
+		return "hold";
+	}
+
+	private recordUnresolvedLegacyAckOrigin(messageId: string, origin: OriginRef | undefined): void {
+		if (origin === undefined) return;
+		const current = this.#cursors;
+		const entry = current?.acknowledged[messageId];
+		if (!current || entry?.legacyUnresolved !== true || entry.originKey !== undefined) return;
+		let key: string;
+		try {
+			key = originKey(origin);
+		} catch {
+			return;
+		}
+		this.persist({
+			...current,
+			acknowledged: { ...current.acknowledged, [messageId]: { ...entry, originKey: key } },
+		});
 	}
 
 	#cursorSaveDirty = false;
@@ -3472,6 +7929,7 @@ export class ReconnectingGateway {
 
 	/** Coalesced, serialized cursor-store write; concurrent updates flush only the latest snapshot instead of queuing one fsync per message. */
 	private persist(next: RecoveryCursorState): void {
+		if (this.#disposed) return;
 		this.#cursors = next;
 		this.#cursorSaveDirty = true;
 		if (this.#cursorSaveInFlight) return;
@@ -3482,13 +7940,17 @@ export class ReconnectingGateway {
 					while (this.#cursorSaveDirty) {
 						this.#cursorSaveDirty = false;
 						const snapshot = this.#cursors;
-						if (snapshot) await this.saveCursors(this.recoveryCursorPath, snapshot);
+						if (snapshot) {
+							await this.saveCursors(this.recoveryCursorPath, snapshot);
+							this.#cursorSaveFault = false;
+						}
 					}
 				} finally {
 					this.#cursorSaveInFlight = false;
 				}
 			})
 			.catch((error: unknown) => {
+				this.#cursorSaveFault = true;
 				this.#cursorSaveInFlight = false;
 				console.error(
 					`Discord recovery cursor persist failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -3676,9 +8138,14 @@ export class ReconnectingGateway {
 		message: DiscordInboundMessage,
 		engagement: EngagementContext,
 		origin: OriginRef,
+		options: {
+			readonly recoverAmbiguous?: (messageId: string) => Promise<OriginRef | undefined>;
+			readonly unnamed?: UnnamedThreads;
+		} = {},
 	): Promise<OriginRef> {
 		if (origin.kind === "channel") this.registerThreadRoot(message.id, origin.conversationId);
 		const existing = this.#threadOrigins.get(message.id);
+		const unnamed = options.unnamed ?? this.unnamedThreads;
 		if (existing) {
 			const threadOrigin = await existing;
 			// A barrier released by quarantine is gone from the map; a late
@@ -3689,15 +8156,18 @@ export class ReconnectingGateway {
 			return threadOrigin;
 		}
 		const preparation = (async () => {
-			void nameThreadFromMessage(message, origin, this.#unnamedThreads);
+			void nameThreadFromMessage(message, origin, unnamed);
 			const threadOrigin = await maybeCreateThreadOnMention(
 				message,
 				engagement,
 				origin,
 				this.config.channels?.[origin.conversationId],
-				this.#unnamedThreads,
+				unnamed,
 				this.config.threadOnMention,
-				(joinedOrigin) => this.captureJoinedThreadHistory(joinedOrigin, message),
+				{
+					...(options.recoverAmbiguous ? { recoverAmbiguous: options.recoverAmbiguous } : {}),
+					onJoinedThread: (joinedOrigin) => this.captureJoinedThreadHistory(joinedOrigin, message),
+				},
 			);
 			if (threadOrigin.kind === "thread" && threadOrigin.conversationId !== message.id)
 				this.#addThreadRootAlias(threadOrigin.conversationId, message.id);
@@ -3814,6 +8284,7 @@ export class ReconnectingGateway {
 		retryFailedPreparation = false,
 		recoveryOrigin?: OriginRef,
 		resolveDestination?: () => Promise<OriginRef>,
+		imageSource?: { readonly sourceIdentity: string; readonly sourceText: string },
 	): Promise<RecoveredSendResult> {
 		await this.ensureCursors();
 		if (recoveryOrigin) {
@@ -3825,8 +8296,13 @@ export class ReconnectingGateway {
 			if (this.#awaitsThreadDiscovery(recoveryOrigin, messageId))
 				return { verdict: "unavailable", failure: "retryable", summary: "waiting for pending legacy root discovery" };
 			const rootBarrier = this.#rootBarrierFor(recoveryOrigin, messageId);
-			if (rootBarrier)
-				return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+			if (rootBarrier) {
+				if (this.#cursors?.acknowledged[rootBarrier.ownerMessageId]?.legacyUnresolved === true) {
+					this.skipUnresolvedLegacyAck(rootBarrier.ownerMessageId);
+				} else {
+					return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+				}
+			}
 		}
 		const pendingPrepared = this.#pendingPrepared.get(messageId);
 		if (pendingPrepared) {
@@ -3838,8 +8314,8 @@ export class ReconnectingGateway {
 				return { verdict: "duplicate" };
 			} catch (error) {
 				if (this.#pendingPrepared.get(messageId) === pendingPrepared) this.#pendingPrepared.delete(messageId);
-				if (!retryFailedPreparation) throw error;
-				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination);
+				if (error instanceof RecoveryPassUnwind || !retryFailedPreparation) throw error;
+				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination, imageSource);
 			}
 		}
 		const pendingSend = this.#inbound.pending(messageId);
@@ -3853,10 +8329,33 @@ export class ReconnectingGateway {
 				return { verdict: "duplicate" };
 			} catch (error) {
 				if (!retryFailedPreparation) throw error;
-				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination);
+				return this.requestPrepared(messageId, send, false, recoveryOrigin, resolveDestination, imageSource);
 			}
 		}
+		if (this.#imageDone.has(messageId)) {
+			this.#acceptThreadRoot(messageId);
+			this.#joinedThreadHistory.delete(messageId);
+			return { verdict: "duplicate" };
+		}
+		if (this.imageInFlight(messageId))
+			return { verdict: "unavailable", failure: "retryable", summary: "image delivery is still in progress" };
 		const savedAck = this.#cursors?.acknowledged[messageId];
+		if (savedAck?.legacyUnresolved === true) {
+			// An unresolved legacy ACK has no proven disposition: it must neither open a
+			// turn nor hold a thread-root barrier for newer messages.
+			this.skipUnresolvedLegacyAck(messageId);
+			return { verdict: "duplicate" };
+		}
+		if (savedAck?.declined === true) {
+			// A declined legacy or restored acknowledgement must never be promoted by a
+			// root-barrier reconciliation under a policy that now admits the message.
+			this.#acceptThreadRoot(messageId);
+			this.#joinedThreadHistory.delete(messageId);
+			return { verdict: "duplicate" };
+		}
+		// A restored-unverified ACK must be revalidated against the recovered source,
+		// never trusted as an ordinary duplicate shortcut.
+		const trustedAck = savedAck?.restoredUnverified === true ? undefined : savedAck;
 		const rootOwner = this.#ownsThreadRootBarrier(messageId);
 		// Legacy cursor files recorded only the message id; an origin-bearing ACK under
 		// the parent channel does not prove the root was ever reconciled to its thread.
@@ -3864,7 +8363,7 @@ export class ReconnectingGateway {
 		// only an ACK for the destination (or a confirmed thread-origin ACK) may skip.
 		let resolvedDestinationKey: string | undefined;
 		let resolvedDestinationIsThread = false;
-		if (rootOwner && savedAck !== undefined && resolveDestination) {
+		if (rootOwner && trustedAck !== undefined && resolveDestination) {
 			try {
 				const destination = await resolveDestination();
 				resolvedDestinationKey = originKey(destination);
@@ -3874,17 +8373,17 @@ export class ReconnectingGateway {
 				// proper image/preparation classification.
 			}
 		}
-		const savedAckIsThreadOrigin = this.#isThreadOriginKey(savedAck?.originKey);
+		const savedAckIsThreadOrigin = this.#isThreadOriginKey(trustedAck?.originKey);
 		const rootAckSkip =
 			rootOwner &&
-			savedAck !== undefined &&
-			savedAck.originKey !== undefined &&
+			trustedAck !== undefined &&
+			trustedAck.originKey !== undefined &&
 			(savedAckIsThreadOrigin ||
-				(savedAck.originKey !== undefined &&
+				(trustedAck.originKey !== undefined &&
 					resolvedDestinationKey !== undefined &&
-					savedAck.originKey === resolvedDestinationKey));
+					trustedAck.originKey === resolvedDestinationKey));
 		const rootRequiresReconciliation =
-			rootOwner && (savedAck === undefined || savedAck.originKey === undefined || rootAckSkip === false);
+			rootOwner && (trustedAck === undefined || trustedAck.originKey === undefined || rootAckSkip === false);
 		if (
 			rootRequiresReconciliation &&
 			resolvedDestinationIsThread &&
@@ -3899,7 +8398,14 @@ export class ReconnectingGateway {
 			this.#releaseUnrecoverableThreadRoot(messageId, unavailable.failure);
 			return unavailable;
 		}
-		if ((!rootOwner && (this.#inbound.acked(messageId) || savedAck !== undefined)) || rootAckSkip) {
+		const acceptedImageEvidence =
+			imageSource === undefined ||
+			(trustedAck !== undefined &&
+				(await this.hasDurableAcceptedImageSource(messageId, imageSource.sourceIdentity, imageSource.sourceText)));
+		if (
+			((!rootOwner && (this.#inbound.acked(messageId) || trustedAck !== undefined)) || rootAckSkip) &&
+			acceptedImageEvidence
+		) {
 			this.#acceptThreadRoot(messageId);
 			this.#joinedThreadHistory.delete(messageId);
 			return { verdict: "duplicate" };
@@ -3918,6 +8424,13 @@ export class ReconnectingGateway {
 		} finally {
 			if (this.#pendingPrepared.get(messageId) === attempt) this.#pendingPrepared.delete(messageId);
 		}
+	}
+
+	/** Persist a DM conversation as a known recovery target before sending. */
+	private async rememberInboundDm(origin: OriginRef): Promise<void> {
+		if (origin.platform !== "discord" || origin.kind !== "dm") return;
+		await this.ensureCursors();
+		if (this.#cursors) this.persist(rememberKnownDm(this.#cursors, origin.conversationId, Date.now()));
 	}
 
 	/** Gateway decision, null if never sent, undefined if the outcome is unknown. */
@@ -3972,7 +8485,12 @@ export class ReconnectingGateway {
 		messageChannelId?: string,
 		images?: readonly PromptImage[],
 	): Promise<RecoveredSendResult> {
+		if (this.#disposed) return { verdict: "unavailable", failure: "retryable", summary: "adapter shutting down" };
 		await this.ensureCursors();
+		if (this.#cursors?.acknowledged[messageId]?.legacyUnresolved === true) {
+			this.skipUnresolvedLegacyAck(messageId);
+			return { verdict: "duplicate" };
+		}
 		const admission = await this.#awaitThreadDiscoveryAdmission(origin, messageId);
 		if (admission === "link-lost") {
 			return {
@@ -3983,13 +8501,18 @@ export class ReconnectingGateway {
 		}
 		const rootBarrier = this.#rootBarrierFor(origin, messageId);
 		if (rootBarrier && !rootBarrier.settled) {
-			const waited = await this.#awaitGate(rootBarrier.promise, this.#client);
-			if (waited === "link-lost") {
-				return {
-					verdict: "unavailable",
-					failure: "retryable",
-					summary: "gateway link lost while waiting for thread root acceptance",
-				};
+			if (this.#cursors?.acknowledged[rootBarrier.ownerMessageId]?.legacyUnresolved === true) {
+				// The unresolved root is skipped, not accepted; never let it hold a child.
+				this.skipUnresolvedLegacyAck(rootBarrier.ownerMessageId);
+			} else {
+				const waited = await this.#awaitGate(rootBarrier.promise, this.#client);
+				if (waited === "link-lost") {
+					return {
+						verdict: "unavailable",
+						failure: "retryable",
+						summary: "gateway link lost while waiting for thread root acceptance",
+					};
+				}
 			}
 		}
 		if (
@@ -4009,7 +8532,7 @@ export class ReconnectingGateway {
 		if (origin.platform === "discord" && origin.kind === "dm") {
 			if (this.#cursors) this.persist(rememberKnownDm(this.#cursors, origin.conversationId, Date.now()));
 		}
-		let result: { engaged?: boolean; turnId?: string | null } | undefined;
+		let result: { engaged?: boolean; turnId?: string | null; duplicate?: boolean } | undefined;
 		let own = false;
 		let notSent = false;
 		let failure: RecoveryFailureClass = "write-path-unknown";
@@ -4019,7 +8542,7 @@ export class ReconnectingGateway {
 		const verdict = await this.#inbound.join(messageId, async () => {
 			own = true;
 			const client = this.#client;
-			if (!client) {
+			if (this.#disposed || !client) {
 				// The link can drop after gatewayAvailable(), while Discord defers.
 				notSent = true;
 				this.scheduleReconnect();
@@ -4030,7 +8553,7 @@ export class ReconnectingGateway {
 			try {
 				// The gateway acknowledges engagement before running the turn, so typing starts only for
 				// turns that will actually produce a reply and never outlives the delivery that clears it.
-				result = await client.request<{ engaged?: boolean; turnId?: string | null }>(
+				result = await client.request<{ engaged?: boolean; turnId?: string | null; duplicate?: boolean }>(
 					"chat.send",
 					boundedChatHistory(
 						{
@@ -4046,6 +8569,7 @@ export class ReconnectingGateway {
 						`Discord chat.send message=${messageId} channel=${origin.conversationId}`,
 					),
 				);
+				if (this.#disposed) return "unavailable";
 				// No recovery-watermark write here on purpose: a live message is no evidence that
 				// the older messages behind it were ever backfilled (issue #33).
 				// The gateway's engagement decision is authoritative: every turn it admits
@@ -4087,13 +8611,15 @@ export class ReconnectingGateway {
 		} else {
 			this.abandonThreadRoot(messageId);
 		}
-		if (verdict === "duplicate" || (verdict === "acked" && !own)) return { verdict: "duplicate" };
+		if (verdict === "duplicate" || verdict === "declined" || (verdict === "acked" && !own))
+			return { verdict: "duplicate" };
 		if (verdict === "acked") {
 			this.markAcknowledged(messageId, origin);
 			return {
 				verdict,
 				...(result?.engaged !== undefined ? { engaged: result.engaged } : {}),
 				...(result?.turnId !== undefined ? { turnId: result.turnId } : {}),
+				...(result?.duplicate === true ? { duplicate: true } : {}),
 			};
 		}
 		return { verdict, failure, summary, ...(notSent ? { notSent: true } : {}) };
@@ -4117,7 +8643,12 @@ export class ReconnectingGateway {
 		images?: readonly PromptImage[],
 		expectedClient?: GajaewayClient,
 	): Promise<RecoveredSendResult> {
+		if (this.#disposed) return { verdict: "unavailable", failure: "retryable", summary: "adapter shutting down" };
 		await this.ensureCursors();
+		if (this.#cursors?.acknowledged[messageId]?.legacyUnresolved === true) {
+			this.skipUnresolvedLegacyAck(messageId);
+			return { verdict: "duplicate" };
+		}
 		if (expectedClient && this.#client !== expectedClient)
 			return {
 				verdict: "unavailable",
@@ -4128,9 +8659,14 @@ export class ReconnectingGateway {
 			return { verdict: "unavailable", failure: "retryable", summary: "waiting for pending legacy root discovery" };
 		const rootBarrier = this.#rootBarrierFor(origin, messageId);
 		if (rootBarrier) {
-			// Recovery processes the parent channel before discovered threads; if
-			// the root is still unaccepted, hold this child for a later pass.
-			return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+			if (this.#cursors?.acknowledged[rootBarrier.ownerMessageId]?.legacyUnresolved === true) {
+				// The unresolved root is skipped, not accepted; never let it hold a child.
+				this.skipUnresolvedLegacyAck(rootBarrier.ownerMessageId);
+			} else {
+				// Recovery processes the parent channel before discovered threads; if
+				// the root is still unaccepted, hold this child for a later pass.
+				return { verdict: "unavailable", failure: "retryable", summary: "waiting for thread root acceptance" };
+			}
 		}
 		if (
 			origin.kind === "thread" &&
@@ -4148,11 +8684,11 @@ export class ReconnectingGateway {
 		}
 		let failure: RecoveryFailureClass | undefined;
 		let summary: string | undefined;
-		let response: { engaged?: boolean; turnId?: string | null } | undefined;
+		let response: { engaged?: boolean; turnId?: string | null; duplicate?: boolean } | undefined;
 		const history = this.#joinedThreadHistory.get(messageId);
 		const verdict = await this.#inbound.join(messageId, async () => {
 			const client = this.#client;
-			if (!client) {
+			if (this.#disposed || !client) {
 				failure = "retryable";
 				summary = "gateway link not connected";
 				return "unavailable";
@@ -4163,7 +8699,7 @@ export class ReconnectingGateway {
 				return "unavailable";
 			}
 			try {
-				response = await client.request<{ engaged?: boolean; turnId?: string | null }>(
+				response = await client.request<{ engaged?: boolean; turnId?: string | null; duplicate?: boolean }>(
 					"chat.send",
 					boundedChatHistory(
 						{
@@ -4178,7 +8714,7 @@ export class ReconnectingGateway {
 						`Discord chat.send message=${messageId} channel=${origin.conversationId}`,
 					),
 				);
-				return "acked";
+				return this.#disposed ? "unavailable" : "acked";
 			} catch (error) {
 				failure = classifyRecoveryFailure(error);
 				summary = summarizeRecoveryFailure(error);
@@ -4193,12 +8729,18 @@ export class ReconnectingGateway {
 				verdict,
 				...(response?.engaged ? { engaged: true } : {}),
 				...(response?.turnId !== undefined ? { turnId: response.turnId } : {}),
+				...(response?.duplicate === true ? { duplicate: true } : {}),
 			};
 		}
 		if (verdict === "duplicate") {
 			this.#acceptThreadRoot(messageId);
 			this.#joinedThreadHistory.delete(messageId);
 			return { verdict };
+		}
+		if (verdict === "declined") {
+			this.#acceptThreadRoot(messageId);
+			this.#joinedThreadHistory.delete(messageId);
+			return { verdict: "duplicate" };
 		}
 		this.#releaseUnrecoverableThreadRoot(messageId, failure);
 		return {
@@ -4209,11 +8751,25 @@ export class ReconnectingGateway {
 	}
 
 	private monitor(client: GajaewayClient, strikes = 0): void {
-		setTimeout(
+		if (this.#disposed) return;
+		this.#monitorTimer = setTimeout(
 			() => {
-				if (this.#client !== client) return;
-				void client.request("gateway.status").then(
-					() => this.monitor(client, 0),
+				this.#monitorTimer = undefined;
+				if (this.#disposed || this.#client !== client) return;
+				void client.request<GatewayStatusResult>("gateway.status").then(
+					(result) => {
+						const identity = result?.database?.identity;
+						// Includes the first observed identity: a populated legacy state must be
+						// reconciled before it is adopted as the baseline. An absent identity or
+						// still-unreconciled client also retries rather than accepting dispatch.
+						if (
+							identity === undefined ||
+							identity !== this.#cursors?.gatewayDbIdentity ||
+							this.clientReconciliationPending()
+						)
+							void this.reconcileGatewayRestore().catch(() => {});
+						this.monitor(client, 0);
+					},
 					() => {
 						const next = monitorFailureDecision(strikes);
 						if (next.action === "reconnect") this.scheduleReconnect();
@@ -4226,17 +8782,21 @@ export class ReconnectingGateway {
 	}
 
 	private scheduleReconnect(): void {
-		if (this.#reconnecting) return;
+		if (this.#disposed || this.#reconnecting) return;
 		this.#reconnecting = true;
+		this.#reconnectCount++;
 		this.#client = undefined;
+		this.wakeClientReconcileWaiters();
 		this.#notifyLinkLoss();
 		this.#deliveryOff?.();
 		void this.downAlarm?.down();
 		const delay = Math.min(30_000, 500 * 2 ** Math.min(this.#attempt++, 6));
 		const jitter = Math.floor(Math.random() * Math.max(1, delay / 4));
 		console.log(`Discord adapter gateway reconnecting in ${delay + jitter}ms.`);
-		setTimeout(() => {
+		this.#reconnectTimer = setTimeout(() => {
+			this.#reconnectTimer = undefined;
 			this.#reconnecting = false;
+			if (this.#disposed) return;
 			void this.connect();
 		}, delay + jitter);
 	}
@@ -4279,6 +8839,7 @@ interface RecoveryThreadManagerLike {
 	fetchArchived(options: {
 		readonly type: "public" | "private";
 		readonly limit: number;
+		readonly before?: Date | string;
 	}): Promise<{ readonly threads: unknown; readonly hasMore?: boolean }>;
 }
 
@@ -4323,16 +8884,16 @@ async function fetchRecoveryMessageById(
 }
 
 /**
- * Attaches joined-thread history only when the complete encoded chat.send request
- * fits in one protocol frame. Oldest entries are dropped until the newest suffix
- * fits; when none fits the trigger is sent without history and the omission is logged.
+ * Chooses the newest suffix of joined-thread history that fits one protocol frame.
+ * Oldest entries are dropped until the suffix fits; when none fits it returns
+ * undefined and logs the omission once.
  */
-function boundedChatHistory(
+function boundedJoinedThreadHistory(
 	base: Omit<ChatSendParams, "history">,
 	history: readonly ChatHistoryEntry[] | undefined,
 	label: string,
-): ChatSendParams {
-	if (!history?.length) return { ...base };
+): readonly ChatHistoryEntry[] | undefined {
+	if (!history?.length) return undefined;
 	const withHistory = (entries: readonly ChatHistoryEntry[]): ChatSendParams =>
 		entries.length > 0 ? { ...base, history: entries } : { ...base };
 	const fits = (entries: readonly ChatHistoryEntry[]): boolean => {
@@ -4350,7 +8911,7 @@ function boundedChatHistory(
 			throw error;
 		}
 	};
-	if (fits(history)) return withHistory(history);
+	if (fits(history)) return history;
 	let low = 0;
 	let high = history.length - 1;
 	while (low < high) {
@@ -4362,9 +8923,22 @@ function boundedChatHistory(
 		console.error(
 			`${label}: joined-thread history does not fit one ${MAX_FRAME_BYTES}-byte frame; sending trigger without history.`,
 		);
-		return withHistory([]);
+		return undefined;
 	}
-	return withHistory(history.slice(-low));
+	return history.slice(-low);
+}
+
+/**
+ * Attaches joined-thread history only when the complete encoded chat.send request
+ * fits in one protocol frame.
+ */
+function boundedChatHistory(
+	base: Omit<ChatSendParams, "history">,
+	history: readonly ChatHistoryEntry[] | undefined,
+	label: string,
+): ChatSendParams {
+	const entries = boundedJoinedThreadHistory(base, history, label);
+	return entries?.length ? { ...base, history: entries } : { ...base };
 }
 
 function collectionValues(value: unknown): unknown[] {
@@ -4376,15 +8950,21 @@ async function discoverRecoveryThreadIds(
 	parent: RecoverableChannel,
 	parentId: string,
 	nowMs: number,
-): Promise<readonly string[]> {
+): Promise<{ readonly threadIds: readonly string[]; readonly complete: boolean }> {
 	const manager = (parent as { readonly threads?: Partial<RecoveryThreadManagerLike> }).threads;
-	if (!manager || typeof manager.fetchActive !== "function" || typeof manager.fetchArchived !== "function") return [];
-	const candidates: Array<{ readonly thread: RecoveryThreadLike; readonly archived: boolean }> = [];
+	if (!manager || typeof manager.fetchActive !== "function" || typeof manager.fetchArchived !== "function")
+		return { threadIds: [], complete: true };
+	const cutoff = nowMs - RECOVERY_THREAD_RETENTION_MS;
+	const ids = new Set<string>();
 	let failed = false;
+	const addThread = (thread: RecoveryThreadLike): void => {
+		if (ids.has(thread.id)) return;
+		if (ids.size >= RECOVERY_THREAD_TARGET_CAP) failed = true;
+		else ids.add(thread.id);
+	};
 	try {
 		const active = await manager.fetchActive(false);
-		for (const value of collectionValues(active.threads))
-			if (isRecoveryThread(value, parentId)) candidates.push({ thread: value, archived: false });
+		for (const value of collectionValues(active.threads)) if (isRecoveryThread(value, parentId)) addThread(value);
 	} catch (error) {
 		failed = true;
 		console.error(
@@ -4393,9 +8973,41 @@ async function discoverRecoveryThreadIds(
 	}
 	for (const type of ["public", "private"] as const) {
 		try {
-			const archived = await manager.fetchArchived({ type, limit: 100 });
-			for (const value of collectionValues(archived.threads))
-				if (isRecoveryThread(value, parentId)) candidates.push({ thread: value, archived: true });
+			let before: Date | string | undefined;
+			while (true) {
+				const archived = await manager.fetchArchived({ type, limit: 100, before });
+				const threads = collectionValues(archived.threads).filter((value): value is RecoveryThreadLike =>
+					isRecoveryThread(value, parentId),
+				);
+				for (const thread of threads) if (threadActivityTimestamp(thread) >= cutoff) addThread(thread);
+				if (!archived.hasMore) break;
+				const last = threads.at(-1);
+				// discord.js 14.27 uses archive dates for public threads, but snowflake
+				// IDs for joined private threads (the default fetchAll: false endpoint).
+				if (type === "public" && last?.archiveTimestamp != null && last.archiveTimestamp < cutoff) break;
+				if (ids.size >= RECOVERY_THREAD_TARGET_CAP || !last) {
+					failed = true;
+					break;
+				}
+				if (type === "public") {
+					const timestamp = last.archiveTimestamp;
+					if (
+						timestamp == null ||
+						!Number.isFinite(timestamp) ||
+						(before instanceof Date && timestamp >= before.getTime())
+					) {
+						failed = true;
+						break;
+					}
+					before = new Date(timestamp);
+				} else {
+					if (!/^\d{17,19}$/.test(last.id) || (typeof before === "string" && BigInt(last.id) >= BigInt(before))) {
+						failed = true;
+						break;
+					}
+					before = last.id;
+				}
+			}
 		} catch (error) {
 			failed = true;
 			console.error(
@@ -4403,18 +9015,11 @@ async function discoverRecoveryThreadIds(
 			);
 		}
 	}
-	const cutoff = nowMs - RECOVERY_THREAD_RETENTION_MS;
-	const ids = new Set<string>();
-	for (const { thread, archived } of candidates) {
-		if (archived && threadActivityTimestamp(thread) < cutoff) continue;
-		ids.add(thread.id);
-		if (ids.size >= RECOVERY_THREAD_TARGET_CAP) break;
-	}
 	if (failed)
 		console.warn(
 			`Discord recovery thread discovery for channel ${parentId} was partial; ${ids.size} readable thread(s) remain eligible and other conversations continue.`,
 		);
-	return [...ids];
+	return { threadIds: [...ids], complete: !failed };
 }
 
 function isRecoveryThread(value: unknown, parentId: string): value is RecoveryThreadLike {
@@ -4434,17 +9039,7 @@ function threadActivityTimestamp(thread: RecoveryThreadLike): number {
 	return 0;
 }
 export async function runDiscordAdapterWithLease<T>(home: string, start: (lease: Lease) => Promise<T>): Promise<T> {
-	let lease: Lease;
-	try {
-		lease = await acquireLease(home, "adapter-discord");
-		console.info(`lease_acquired name=adapter-discord pid=${process.pid}`);
-	} catch (error) {
-		if (!(error instanceof LeaseHeldError))
-			console.error(
-				`lease_failed name=adapter-discord detail=${error instanceof Error ? error.message : String(error)}`,
-			);
-		throw error;
-	}
+	const lease = await acquireDiscordAdapterLease(home);
 	try {
 		return await start(lease);
 	} finally {
@@ -4494,32 +9089,55 @@ if (import.meta.main) {
 			path: join(adapterHome(), "adapter-discord.log"),
 		});
 		void runDiscordAdapterWithLease(adapterHome(), async (lease) => {
+			let adapter: ReconnectingGateway | undefined;
+			let shutdownRequested = false;
+			let resolveStopped!: () => void;
+			const stopped = new Promise<void>((resolve) => {
+				resolveStopped = resolve;
+			});
 			const shutdown = (): void => {
-				void lease.release().then(
-					() => {
-						disposeLogging();
-						process.exit(0);
-					},
-					(error) => {
-						console.error(
-							`Discord adapter lease release failed: ${error instanceof Error ? error.message : String(error)}`,
-						);
-						disposeLogging();
-						process.exit(1);
-					},
-				);
+				if (shutdownRequested) return;
+				shutdownRequested = true;
+				if (adapter === undefined) {
+					resolveStopped();
+					return;
+				}
+				// Drain active outbox writes before resolving: the lease wrapper
+				// releases the single-owner lease only after this callback returns.
+				void adapter.close().then(resolveStopped, (error: unknown) => {
+					console.error(`Discord adapter shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+					resolveStopped();
+				});
 			};
 			process.once("SIGINT", shutdown);
 			process.once("SIGTERM", shutdown);
-			await startDiscordAdapter(await loadDiscordAdapterConfig());
-			await new Promise<void>(() => {});
-		}).catch((error) => {
-			if (error instanceof LeaseHeldError) exitOnLeaseHeld(error);
-			console.error(error instanceof Error ? error.message : String(error));
-			disposeLogging();
-			// Startup may already own recovery/monitor timers. Exit now so the service
-			// manager can retry login rather than keeping a permanently offline process.
-			process.exit(1);
-		});
+			const startPromise = loadDiscordAdapterConfig().then((config) => startDiscordAdapter(config, { lease }));
+			void startPromise.then(
+				(late) => {
+					if (shutdownRequested) void late.close().catch(() => {});
+				},
+				() => {},
+			);
+			const started = await Promise.race([startPromise, stopped.then(() => undefined)]);
+			if (started === undefined || shutdownRequested) {
+				if (started !== undefined) await started.close();
+				return;
+			}
+			adapter = started;
+			await stopped;
+		}).then(
+			() => {
+				disposeLogging();
+				process.exit(0);
+			},
+			(error: unknown) => {
+				if (error instanceof LeaseHeldError) exitOnLeaseHeld(error);
+				console.error(error instanceof Error ? error.message : String(error));
+				disposeLogging();
+				// Startup may already own recovery/monitor timers. Exit now so the service
+				// manager can retry login rather than keeping a permanently offline process.
+				process.exit(1);
+			},
+		);
 	}
 }

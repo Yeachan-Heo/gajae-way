@@ -1,6 +1,10 @@
-import { mkdir, open, readFile, rename } from "node:fs/promises";
+import { Buffer } from "node:buffer";
+import { randomUUID } from "node:crypto";
+import { open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { parseOriginKey } from "@gajae-gateway/protocol";
 import { adapterHome } from "./config";
+import { ensureDurableDirectory, IMAGE_REPLAY_RETENTION_MS, syncDirectory } from "./image-outbox";
 import type { DiscordInboundMessage } from "./main";
 
 /**
@@ -64,6 +68,8 @@ export interface RecoveryAttemptRecord {
 	readonly attempts: number;
 	/** Subset of `attempts` classified `terminal-message`; only these can reach discard. */
 	readonly terminalAttempts: number;
+	/** Epoch ms of the first failure; absent on records written before it was tracked. */
+	readonly firstAt?: number;
 	readonly seq: number;
 	readonly summary: string;
 }
@@ -83,6 +89,40 @@ export interface RecoveryAcknowledgedEntry {
 	 * gateway before a thread root barrier treats them as thread-origin acceptance.
 	 */
 	readonly originKey?: string;
+	/** The gateway explicitly declined this id; recovery must preserve that disposition. */
+	readonly declined?: boolean;
+	/**
+	 * The declined id must rebuild its context row: it survived a gateway database
+	 * restore, or a base-era ACK was classified from pre-receipt legacy context evidence.
+	 */
+	readonly contextRepair?: boolean;
+	/**
+	 * Accepted image source identity captured with the acknowledgement. Only a
+	 * matching identity proves the currently observed attachment bytes were what
+	 * the gateway accepted; a legacy ID/origin-only ACK carries no such evidence.
+	 */
+	readonly sourceIdentity?: string;
+	/** Message text captured with sourceIdentity. */
+	readonly sourceText?: string;
+	/**
+	 * An accepted ACK survived a gateway database restore. Its source evidence must
+	 * be matched against the recovered message before replay or refusal; a legacy
+	 * source-less ACK can never be treated as replayable image evidence.
+	 */
+	readonly restoredUnverified?: boolean;
+	/**
+	 * A legacy ACK whose disposition could not be established against the restored
+	 * gateway. It is neither accepted nor declined: later recovery must not promote
+	 * it or complete it as context-only until the disposition is resolved.
+	 */
+	readonly legacyUnresolved?: boolean;
+	/**
+	 * An accepted source-less image ACK whose completion tombstone could not be
+	 * stored because the completed-row budget was full. The durable acknowledgement
+	 * is the unknown-payload replay fence: it is never replayable image evidence and
+	 * is preserved across cap eviction and restores.
+	 */
+	readonly payloadUnknown?: boolean;
 }
 
 export interface RecoveryCursorState {
@@ -108,7 +148,8 @@ export interface RecoveryCursorState {
 	 * insertion sequence and accepted origin when known. Persisted separately from
 	 * recoveredThrough so a restart can skip duplicate image preparation without claiming
 	 * recovery progress it never made.
-	 * Bounded by RECOVERY_ACKNOWLEDGED_CAP, lowest `seq` pruned first.
+	 * Bounded by RECOVERY_ACKNOWLEDGED_CAP, lowest `seq` pruned first; declined
+	 * dispositions are instead retained for the replay horizon and never evicted by cap.
 	 */
 	readonly acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>;
 	/** Bounded discard log, oldest pruned first (RECOVERY_DEAD_LETTER_CAP). */
@@ -117,9 +158,17 @@ export interface RecoveryCursorState {
 	readonly deadLetterDigest: Readonly<Record<string, RecoveryDeadLetterDigest>>;
 	/** Monotonic allocator for the `seq` fields above. */
 	readonly sequence: number;
+	/** Inode of the gateway database seen at the last cursor write; detects operator restore. */
+	readonly gatewayDbIdentity?: string;
+	/** Parents whose as-yet undiscovered threads need the full replay lookback. */
+	readonly restoredThreadParents?: readonly string[];
+	/** Gateway-declined DM targets that still need a context-only history repair pass. */
+	readonly restoredContextDms?: readonly string[];
+	/** Gateway-declined guild channels that still need a context-only history repair pass. */
+	readonly restoredContextGuildChannels?: readonly string[];
 }
 
-export type RecoveryGateResult = "acked" | "duplicate" | "unavailable";
+export type RecoveryGateResult = "acked" | "declined" | "duplicate" | "unavailable";
 
 const EMPTY_STATE: RecoveryCursorState = {
 	recoveredThrough: {},
@@ -139,7 +188,10 @@ export function recoveryCursorPath(home: string = adapterHome()): string {
 /** Snowflake-keyed in-flight/acked gate shared by the live and recovery send paths. */
 export class RecoveryGate {
 	readonly #pending = new Map<string, Promise<RecoveryGateResult>>();
-	readonly #acked = new Set<string>();
+	// An outbox completion write may fail after acknowledgement. Retain the
+	// disposition so retrying the write cannot charge a decline to the quota.
+	readonly #acked = new Map<string, "acked" | "declined">();
+	#generation = 0;
 
 	constructor(readonly limit = 10_000) {
 		if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("recovery gate limit must be a positive integer");
@@ -154,14 +206,17 @@ export class RecoveryGate {
 	join(messageId: string, attempt: () => Promise<RecoveryGateResult>): Promise<RecoveryGateResult> {
 		const pending = this.#pending.get(messageId);
 		if (pending) return pending;
-		if (this.#acked.has(messageId)) return Promise.resolve("duplicate");
+		const cached = this.#acked.get(messageId);
+		if (cached) return Promise.resolve(cached === "declined" ? cached : "duplicate");
+		const generation = this.#generation;
 		const attemptPromise = Promise.resolve()
 			.then(attempt)
 			.then(
 				(verdict) => {
 					this.#pending.delete(messageId);
-					if (verdict === "acked") {
-						this.#acked.add(messageId);
+					if (verdict === "acked" || verdict === "declined") {
+						if (generation !== this.#generation) return "unavailable";
+						this.#acked.set(messageId, verdict);
 						this.forgetBeyond(this.limit);
 					}
 					return verdict;
@@ -180,6 +235,12 @@ export class RecoveryGate {
 		return this.#acked.has(messageId);
 	}
 
+	/** Forget process-local acknowledgements after the gateway database is replaced. */
+	resetAcknowledged(): void {
+		this.#acked.clear();
+		this.#generation++;
+	}
+
 	/** The in-flight attempt for this id, or undefined; lets callers join before extra work. */
 	pending(messageId: string): Promise<RecoveryGateResult> | undefined {
 		return this.#pending.get(messageId);
@@ -187,7 +248,7 @@ export class RecoveryGate {
 
 	/** Bounded memory: forget acked ids beyond the limit (least-recently added first). */
 	forgetBeyond(limit: number): void {
-		while (this.#acked.size > limit) this.#acked.delete(this.#acked.values().next().value as string);
+		while (this.#acked.size > limit) this.#acked.delete(this.#acked.keys().next().value as string);
 	}
 }
 
@@ -227,6 +288,20 @@ export async function loadRecoveryCursors(path: string): Promise<RecoveryCursorS
 		// Never hand back a sequence below anything already stored, or fresh entries would
 		// collide with old ones and the retention order would be wrong after a restart.
 		sequence: Math.max(stored, ...seqs, 0),
+		...(typeof record.gatewayDbIdentity === "string" ? { gatewayDbIdentity: record.gatewayDbIdentity } : {}),
+		...(Array.isArray(record.restoredThreadParents)
+			? { restoredThreadParents: record.restoredThreadParents.filter((id): id is string => typeof id === "string") }
+			: {}),
+		...(Array.isArray(record.restoredContextDms)
+			? { restoredContextDms: record.restoredContextDms.filter((id): id is string => typeof id === "string") }
+			: {}),
+		...(Array.isArray(record.restoredContextGuildChannels)
+			? {
+					restoredContextGuildChannels: record.restoredContextGuildChannels.filter(
+						(id): id is string => typeof id === "string",
+					),
+				}
+			: {}),
 	};
 }
 
@@ -326,10 +401,137 @@ function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledged
 			const entry = value as Record<string, unknown>;
 			if (typeof entry.seq !== "number" || !Number.isSafeInteger(entry.seq) || entry.seq < 0) continue;
 			const originKey = typeof entry.originKey === "string" && entry.originKey ? entry.originKey : undefined;
-			acknowledged[id] = { seq: entry.seq, ...(originKey ? { originKey } : {}) };
+			const sourceIdentity = typeof entry.sourceIdentity === "string" ? entry.sourceIdentity : undefined;
+			const sourceText = typeof entry.sourceText === "string" ? entry.sourceText : undefined;
+			acknowledged[id] = {
+				seq: entry.seq,
+				...(originKey ? { originKey } : {}),
+				...(entry.declined === true ? { declined: true } : {}),
+				...(entry.contextRepair === true ? { contextRepair: true } : {}),
+				...(entry.legacyUnresolved === true ? { legacyUnresolved: true } : {}),
+				...(entry.restoredUnverified === true ? { restoredUnverified: true } : {}),
+				...(entry.payloadUnknown === true ? { payloadUnknown: true } : {}),
+				...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
+				...(sourceText !== undefined ? { sourceText } : {}),
+			};
 		}
 	}
 	return acknowledged;
+}
+
+/** Discord snowflake creation time in epoch milliseconds; undefined for a malformed id. */
+function snowflakeMessageTimestamp(messageId: string): number | undefined {
+	try {
+		return Number((BigInt(messageId) >> 22n) + 1_420_070_400_000n);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Prunes declined fences past the replay horizon. Unresolved legacy acknowledgements expire
+ * through `expireUnresolvedLegacyAcknowledgements` instead, because removing one must also
+ * advance the recovery boundary that was held behind it.
+ */
+function pruneExpiredDeclinedAcknowledged(
+	acknowledged: Record<string, RecoveryAcknowledgedEntry>,
+	now = Date.now(),
+): void {
+	const floor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
+	for (const [id, entry] of Object.entries(acknowledged)) {
+		if (entry.declined !== true) continue;
+		try {
+			if (snowflakeIsAfter(floor, id)) delete acknowledged[id];
+		} catch {
+			// Non-snowflake test/legacy ids cannot be aged by message timestamp; keep them.
+		}
+	}
+}
+
+/**
+ * Recovery conversation keys whose watermark may have been held behind an acknowledged
+ * message. The ACK's stored origin names its own conversation; Discord thread starters
+ * are also visible under the parent channel (and channel-origin starters under their
+ * thread id, which equals the starter message id).
+ */
+function expiryConversationKeys(messageId: string, originKey: string | undefined): readonly string[] {
+	if (originKey === undefined) return [];
+	try {
+		const origin = parseOriginKey(originKey);
+		const keys = new Set<string>([origin.conversationId]);
+		if (origin.platform === "discord") {
+			if (origin.kind === "thread" && origin.conversationId === messageId && origin.parentId !== undefined)
+				keys.add(origin.parentId);
+			else if (origin.kind === "channel") keys.add(messageId);
+		}
+		return [...keys];
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * Removes unresolved legacy acknowledgements past the replay horizon and advances only
+ * the persisted recovery watermark of the conversation each ACK belonged to. Unresolved
+ * ACKs hold the durable recovery cursor before their message; deleting one without that
+ * checkpoint would let the next scan replay a previously context-only message under
+ * current engagement policy, or replay messages beyond the intended horizon. An ACK
+ * without parseable origin provenance cannot be attributed to a conversation, so it
+ * stays held rather than risk advancing another conversation past its own history.
+ * Malformed ids cannot be aged and stay held.
+ */
+export function expireUnresolvedLegacyAcknowledgements(
+	state: RecoveryCursorState,
+	nowMs = Date.now(),
+): RecoveryCursorState {
+	const cutoff = nowMs - IMAGE_REPLAY_RETENTION_MS;
+	let acknowledged: Record<string, RecoveryAcknowledgedEntry> | undefined;
+	const expired = new Map<string, { newestId: string; count: number }>();
+	const checkpoints = new Map<string, string>();
+	for (const [id, entry] of Object.entries(state.acknowledged)) {
+		if (entry.legacyUnresolved !== true) continue;
+		const timestamp = snowflakeMessageTimestamp(id);
+		if (timestamp === undefined || timestamp >= cutoff) continue;
+		const conversationIds = expiryConversationKeys(id, entry.originKey);
+		if (conversationIds.length === 0) continue;
+		acknowledged ??= { ...state.acknowledged };
+		delete acknowledged[id];
+		const provenance = entry.originKey ?? "unknown";
+		const seen = expired.get(provenance);
+		expired.set(provenance, {
+			newestId: seen === undefined || snowflakeIsAfter(id, seen.newestId) ? id : seen.newestId,
+			count: (seen?.count ?? 0) + 1,
+		});
+		for (const conversationId of conversationIds) {
+			const existing = checkpoints.get(conversationId);
+			if (existing === undefined || snowflakeIsAfter(id, existing)) checkpoints.set(conversationId, id);
+		}
+	}
+	if (acknowledged === undefined) return state;
+	const recoveredThrough = { ...state.recoveredThrough };
+	const quarantined = { ...state.quarantined };
+	for (const [conversationId, checkpoint] of checkpoints) {
+		const watermark = recoveredThrough[conversationId];
+		if (watermark !== undefined && snowflakeIsAfter(checkpoint, watermark))
+			recoveredThrough[conversationId] = checkpoint;
+		const parked = quarantined[conversationId];
+		if (parked !== undefined && snowflakeIsAfter(checkpoint, parked.watermark))
+			quarantined[conversationId] = { ...parked, watermark: checkpoint };
+	}
+	let next: RecoveryCursorState = { ...state, acknowledged, recoveredThrough, quarantined };
+	// These messages are never replayed, so leave the operator a record of the gap. One
+	// record per conversation keeps a large expiry from evicting other dead letters.
+	const at = new Date(nowMs).toISOString();
+	for (const [conversationId, { newestId, count }] of expired)
+		next = recordDeadLetter(next, {
+			messageId: newestId,
+			conversationId,
+			classification: "write-path-unknown",
+			attempts: 0,
+			at,
+			summary: `${count} message(s) up to this id were acknowledged by an older version and expired without gateway evidence that they were handled`,
+		});
+	return next;
 }
 
 /**
@@ -337,28 +539,64 @@ function readAcknowledged(entries: unknown): Record<string, RecoveryAcknowledged
  * image preparation. Deliberately does not touch recoveredThrough: only a completed
  * recovery pass may advance the recovery watermark. A legacy record without an origin is
  * upgraded in place when a later confirmation supplies the origin that accepted it.
+ * Declined dispositions are retained for the replay horizon and are never evicted by cap.
  */
 export function recordAcknowledged(
 	state: RecoveryCursorState,
 	messageId: string,
 	originKey?: string,
 	cap = RECOVERY_ACKNOWLEDGED_CAP,
+	source?: { readonly sourceIdentity?: string; readonly sourceText?: string },
 ): RecoveryCursorState {
-	const existing = state.acknowledged[messageId];
-	if (existing !== undefined && (originKey === undefined || existing.originKey !== undefined)) return state;
+	const current = expireUnresolvedLegacyAcknowledgements(state);
+	const existing = current.acknowledged[messageId];
+	const sourceIdentity = existing?.sourceIdentity ?? source?.sourceIdentity;
+	const sourceText = existing?.sourceText ?? source?.sourceText;
+	const addsSource =
+		(existing?.sourceIdentity === undefined && sourceIdentity !== undefined) ||
+		(existing?.sourceText === undefined && sourceText !== undefined);
+	const clearsRestore = existing?.restoredUnverified === true;
+	if (
+		existing !== undefined &&
+		existing.legacyUnresolved !== true &&
+		(originKey === undefined || existing.originKey !== undefined) &&
+		!addsSource &&
+		!clearsRestore
+	)
+		return current;
 	const isNew = existing === undefined;
-	const sequence = isNew ? state.sequence + 1 : state.sequence;
+	const sequence = isNew ? current.sequence + 1 : current.sequence;
 	const acknowledged: Record<string, RecoveryAcknowledgedEntry> = {
-		...state.acknowledged,
+		...current.acknowledged,
 		[messageId]: {
 			seq: existing?.seq ?? sequence,
 			...((existing?.originKey ?? originKey) ? { originKey: existing?.originKey ?? originKey } : {}),
+			...(existing?.declined === true ? { declined: true } : {}),
+			...(existing?.contextRepair === true ? { contextRepair: true } : {}),
+			...(existing?.payloadUnknown === true && !addsSource ? { payloadUnknown: true } : {}),
+			...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
+			...(sourceText !== undefined ? { sourceText } : {}),
 		},
 	};
+	pruneExpiredDeclinedAcknowledged(acknowledged);
 	if (isNew) {
 		let overflow = Object.keys(acknowledged).length - cap;
 		if (overflow > 0) {
-			const oldest = Object.entries(acknowledged).sort((a, b) => a[1].seq - b[1].seq);
+			// Never evict a declined fence, an unresolved legacy acknowledgement, or an ACK
+			// awaiting restore revalidation: the first is restore-safe dedupe evidence,
+			// the second must not resurface as replayable work while its disposition is
+			// unknown, and the third must stay available until recovery compares it.
+			// Evict ordinary acknowledgements first; declined and legacy-unresolved entries
+			// age out by the replay horizon above.
+			const oldest = Object.entries(acknowledged)
+				.filter(
+					([, entry]) =>
+						entry.declined !== true &&
+						entry.legacyUnresolved !== true &&
+						entry.restoredUnverified !== true &&
+						entry.payloadUnknown !== true,
+				)
+				.sort((a, b) => a[1].seq - b[1].seq);
 			for (const [id] of oldest) {
 				if (overflow <= 0) break;
 				delete acknowledged[id];
@@ -366,7 +604,130 @@ export function recordAcknowledged(
 			}
 		}
 	}
-	return { ...state, acknowledged, sequence };
+	return { ...current, acknowledged, sequence };
+}
+
+/**
+ * Marks an already-acknowledged source-less image id as an unknown-payload fence
+ * when its completion tombstone could not be stored within the completed budget.
+ * The fence survives cap eviction and restores so replay remains blocked without
+ * growing the image journal. Only the newest `cap` fences inside the replay horizon
+ * keep that protection; the rest become ordinary acknowledgements, which still
+ * dedupe until the ordinary cap evicts them.
+ */
+export function recordPayloadUnknownAcknowledged(
+	state: RecoveryCursorState,
+	messageId: string,
+	cap = RECOVERY_PAYLOAD_UNKNOWN_CAP,
+	nowMs = Date.now(),
+): RecoveryCursorState {
+	const existing = state.acknowledged[messageId];
+	if (existing === undefined || existing.declined === true || existing.legacyUnresolved === true) return state;
+	if (existing.payloadUnknown === true) return state;
+	const acknowledged: Record<string, RecoveryAcknowledgedEntry> = {
+		...state.acknowledged,
+		[messageId]: { ...existing, payloadUnknown: true },
+	};
+	const cutoff = nowMs - IMAGE_REPLAY_RETENTION_MS;
+	const fences = Object.entries(acknowledged)
+		.filter(([, entry]) => entry.payloadUnknown === true)
+		.sort((a, b) => b[1].seq - a[1].seq);
+	let kept = 0;
+	for (const [id, entry] of fences) {
+		const timestamp = snowflakeMessageTimestamp(id);
+		if ((timestamp === undefined || timestamp >= cutoff) && kept < cap) {
+			kept++;
+			continue;
+		}
+		const { payloadUnknown: _unknown, ...ordinary } = entry;
+		acknowledged[id] = ordinary;
+	}
+	return { ...state, acknowledged };
+}
+
+/**
+ * Records explicit accepted evidence for an id. Unlike {@link recordAcknowledged},
+ * this overrides a conflicting declined fence because accepted identity outranks
+ * a context-only decline receipt written against an already-accepted message.
+ */
+export function recordAcceptedAcknowledged(
+	state: RecoveryCursorState,
+	messageId: string,
+	originKey?: string,
+	cap = RECOVERY_ACKNOWLEDGED_CAP,
+	source?: { readonly sourceIdentity?: string; readonly sourceText?: string },
+): RecoveryCursorState {
+	const next = recordAcknowledged(state, messageId, originKey, cap, source);
+	const existing = next.acknowledged[messageId];
+	if (
+		existing === undefined ||
+		(existing.declined !== true && existing.contextRepair !== true && existing.legacyUnresolved !== true)
+	)
+		return next;
+	const {
+		declined: _declined,
+		contextRepair: _repair,
+		legacyUnresolved: _unresolved,
+		restoredUnverified: _restored,
+		...accepted
+	} = existing;
+	return {
+		...next,
+		acknowledged: {
+			...next.acknowledged,
+			[messageId]: {
+				...accepted,
+				...(accepted.originKey === undefined && originKey !== undefined ? { originKey } : {}),
+			},
+		},
+	};
+}
+
+function declinedAcknowledgedUsage(acknowledged: Readonly<Record<string, RecoveryAcknowledgedEntry>>): {
+	readonly count: number;
+	readonly bytes: number;
+} {
+	let count = 0;
+	let bytes = 0;
+	for (const [id, entry] of Object.entries(acknowledged)) {
+		if (entry.declined !== true) continue;
+		count++;
+		bytes += Buffer.byteLength(JSON.stringify({ [id]: entry }), "utf8");
+	}
+	return { count, bytes };
+}
+
+/**
+ * Record a durable declined disposition before any fallible completion rewrite.
+ * Later recovery preserves the decline even when the outbox write failed or a policy
+ * change would otherwise admit the image as a fresh turn. New declined ids obey an
+ * independent count and byte bound so this overflow cannot grow the cursor without
+ * limit; when the bound is exhausted the original state is returned unchanged and
+ * the caller must keep its retryable intent instead of acknowledging the message.
+ */
+export function recordDeclinedAcknowledged(
+	state: RecoveryCursorState,
+	messageId: string,
+	originKey?: string,
+	cap = RECOVERY_ACKNOWLEDGED_CAP,
+	declinedCap = RECOVERY_DECLINED_ACKNOWLEDGED_CAP,
+	declinedBytesCap = RECOVERY_DECLINED_ACKNOWLEDGED_BYTES_CAP,
+): RecoveryCursorState {
+	const next = recordAcknowledged(state, messageId, originKey, cap);
+	const existing = next.acknowledged[messageId];
+	if (existing === undefined || existing.declined === true) {
+		if (existing?.declined === true && next !== state) {
+			const usage = declinedAcknowledgedUsage(next.acknowledged);
+			if (usage.count > declinedCap || usage.bytes > declinedBytesCap) return state;
+		}
+		return next;
+	}
+	const { legacyUnresolved: _unresolved, ...resolved } = existing;
+	const acknowledged = { ...next.acknowledged, [messageId]: { ...resolved, declined: true } };
+	pruneExpiredDeclinedAcknowledged(acknowledged);
+	const usage = declinedAcknowledgedUsage(acknowledged);
+	if (usage.count > declinedCap || usage.bytes > declinedBytesCap) return state;
+	return { ...next, acknowledged };
 }
 
 function readAttempts(entries: unknown): Record<string, RecoveryAttemptRecord> {
@@ -380,6 +741,7 @@ function readAttempts(entries: unknown): Record<string, RecoveryAttemptRecord> {
 				conversationId: entry.conversationId,
 				attempts: typeof entry.attempts === "number" ? entry.attempts : 0,
 				terminalAttempts: typeof entry.terminalAttempts === "number" ? entry.terminalAttempts : 0,
+				...(typeof entry.firstAt === "number" ? { firstAt: entry.firstAt } : {}),
 				seq: typeof entry.seq === "number" && Number.isSafeInteger(entry.seq) ? entry.seq : 0,
 				summary: typeof entry.summary === "string" ? entry.summary : "",
 			};
@@ -430,35 +792,32 @@ function readDigest(entries: unknown): Record<string, RecoveryDeadLetterDigest> 
 }
 
 /**
- * Atomic write (tmp + rename) plus an fsync of the temp file and of its directory, so a
- * completed save survives a host crash and never leaves a truncated file behind. Directory
- * fsync is best-effort: platforms that reject fsync on a directory fd still get the atomic
- * rename and the file-level fsync.
+ * Atomic write (tmp + rename) plus an fsync of the temp file, the directory hierarchy it
+ * was created in, and the renamed directory entry, so a completed save survives a host
+ * crash and never leaves a truncated file behind.
  */
-export async function saveRecoveryCursors(path: string, state: RecoveryCursorState): Promise<void> {
+export async function saveRecoveryCursors(
+	path: string,
+	state: RecoveryCursorState,
+	openFile: typeof open = open,
+): Promise<void> {
 	const payload = `${JSON.stringify(state, null, "\t")}\n`;
 	const directory = dirname(path);
-	await mkdir(directory, { recursive: true, mode: 0o700 });
-	const tmp = `${path}.${process.pid}.tmp`;
-	const handle = await open(tmp, "w", 0o600);
+	await ensureDurableDirectory(directory, openFile);
+	const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
 	try {
-		await handle.writeFile(payload, "utf8");
-		await handle.sync();
-	} finally {
-		await handle.close();
-	}
-	await rename(tmp, path);
-	try {
-		const dirHandle = await open(directory, "r");
+		const handle = await openFile(tmp, "w", 0o600);
 		try {
-			await dirHandle.sync();
+			await handle.writeFile(payload, "utf8");
+			await handle.sync();
 		} finally {
-			await dirHandle.close();
+			await handle.close();
 		}
-	} catch {
-		// Best-effort: the rename is already atomic, only the directory entry's durability
-		// window widens on platforms that refuse fsync on a directory handle.
+		await rename(tmp, path);
+	} finally {
+		await unlink(tmp).catch(() => {});
 	}
+	await syncDirectory(directory, openFile);
 }
 
 /**
@@ -522,6 +881,7 @@ export function recordAttempt(
 			conversationId,
 			attempts: (previous?.attempts ?? 0) + 1,
 			terminalAttempts: (previous?.terminalAttempts ?? 0) + (classification === "terminal-message" ? 1 : 0),
+			firstAt: previous?.firstAt ?? Date.now(),
 			seq: previous?.seq ?? sequence,
 			summary,
 		},
@@ -688,6 +1048,16 @@ export const RECOVERY_DEAD_LETTER_CAP = 50;
 export const RECOVERY_ATTEMPT_LEDGER_CAP = 200;
 /** Retention bound for durable gateway-acknowledged message ids. */
 export const RECOVERY_ACKNOWLEDGED_CAP = 10_000;
+/** Bound on unknown-payload image fences that are exempt from the acknowledgement cap. */
+export const RECOVERY_PAYLOAD_UNKNOWN_CAP = 2_000;
+/**
+ * Separate hard bound for declined acknowledgements whose outbox fence could not be
+ * stored. Declined entries are retained for the replay horizon instead of being
+ * evicted by the ordinary cap, so this overflow has its own count and byte budget;
+ * callers must backpressure retryable intent when it is exhausted.
+ */
+export const RECOVERY_DECLINED_ACKNOWLEDGED_CAP = 1_000;
+export const RECOVERY_DECLINED_ACKNOWLEDGED_BYTES_CAP = 256 * 1024;
 /**
  * How many consecutive discard candidates (distinct message ids, no success in between) mean
  * "this looks uniform, not message-specific". At that point the pass bails out without
@@ -723,15 +1093,25 @@ export interface RecoverableChannel {
  *   in-process RecoveryGate acked cache. It says nothing about the write path right now and
  *   can never justify a discard.
  * - `skip`: nothing to send (no engagement, empty content); the cursor advances.
+ * - `hold`: the message cannot be settled yet (an ambiguous legacy ACK whose disposition is
+ *   unresolved). The scan may continue past it, but the durable cursor must stay before it.
  * - `discard-candidate`: this message burned its terminal-failure budget and looks
  *   message-specific. It is NOT discarded here: it is held until a fresh `acked` lands later
  *   in the same pass, which is the only proof the failure is not uniform.
  */
-export type RecoveryDelivery = "acked" | "duplicate" | "unavailable" | "skip" | "discard-candidate";
+export type RecoveryDelivery = "acked" | "duplicate" | "unavailable" | "skip" | "hold" | "discard-candidate";
 
 export interface RecoveryOutcome {
-	/** Highest message id this run walked past (delivered, duplicate, skipped or discarded). */
+	/**
+	 * Highest message id this run may durably advance past (delivered, duplicate, skipped or
+	 * discarded). Stays before the first `hold` so an ambiguous message can be revisited.
+	 */
 	readonly advancedTo: string;
+	/**
+	 * Set when a `hold` kept `advancedTo` back: how far the run got otherwise. A caller that
+	 * retries passes it back so a page-bounded run does not rewalk the same pages forever.
+	 */
+	readonly resumeFrom?: string;
 	readonly delivered: number;
 	/** Messages already acknowledged by an earlier live or recovery attempt. */
 	readonly duplicates: number;
@@ -756,6 +1136,8 @@ export interface RecoveryOutcome {
 
 export interface RecoveryOptions {
 	readonly cursor?: string;
+	/** Progress past an earlier `hold`: scanning starts here while `cursor` stays the durable position. */
+	readonly resumeFrom?: string;
 	readonly nowMs: number;
 	readonly pageLimit?: number;
 	readonly maxPages?: number;
@@ -788,6 +1170,21 @@ export function isPermanentDiscordUnreadable(error: unknown): boolean {
 }
 
 /**
+ * A Discord response that proves the target no longer exists, as opposed to a
+ * permission problem the operator can repair. Replay verification terminalizes
+ * only these; access failures keep the intent retryable.
+ */
+export function isDefinitiveDiscordNotFound(error: unknown): boolean {
+	const candidate = error as { readonly code?: unknown; readonly status?: unknown; readonly httpStatus?: unknown };
+	return (
+		candidate?.code === 10_003 ||
+		candidate?.code === 10_008 ||
+		candidate?.status === 404 ||
+		candidate?.httpStatus === 404
+	);
+}
+
+/**
  * Replays the bounded gap after `cursor` in ascending id order, delivering each message and
  * advancing only past finished ones. Stops early on an unavailable delivery or when discard
  * candidates pile up (uniform failure); reports `truncated` when `maxPages` full pages were
@@ -802,11 +1199,15 @@ export async function recoverConversation(
 	const maxPages = options.maxPages ?? RECOVERY_MAX_PAGES;
 	const uniformLimit = options.uniformFailureLimit ?? RECOVERY_UNIFORM_FAILURE_LIMIT;
 	const skipEmpty = options.skipEmptyContent ?? true;
-	let cursor = options.cursor ?? snowflakeFromTimestamp(options.nowMs - RECOVERY_BOOTSTRAP_LOOKBACK_MS);
+	const start = options.cursor ?? snowflakeFromTimestamp(options.nowMs - RECOVERY_BOOTSTRAP_LOOKBACK_MS);
+	let cursor = options.resumeFrom ?? start;
 	// The durable cursor stays behind held candidates. The scan cursor still advances through
 	// the fetched window so one blocked tail message cannot make every later page refetch the
 	// already-processed prefix in the same pass.
 	let scanCursor = cursor;
+	// A `hold` freezes the durable position here while `cursor` keeps tracking progress.
+	let holdAt = options.resumeFrom === undefined ? undefined : start;
+	const position = () => (holdAt === undefined ? { advancedTo: cursor } : { advancedTo: holdAt, resumeFrom: cursor });
 	let delivered = 0;
 	let duplicates = 0;
 	let skipped = 0;
@@ -829,7 +1230,7 @@ export async function recoverConversation(
 			fetched = await channel.messages.fetch({ after: scanCursor, limit: pageLimit });
 		} catch (error) {
 			return {
-				advancedTo: cursor,
+				...position(),
 				delivered,
 				duplicates,
 				skipped,
@@ -853,7 +1254,7 @@ export async function recoverConversation(
 			// A broken/repeated page must not spin until the bound while pretending to
 			// make progress. Leave the cursor unchanged so the next reconnect retries it.
 			return {
-				advancedTo: cursor,
+				...position(),
 				delivered,
 				duplicates,
 				skipped,
@@ -870,7 +1271,7 @@ export async function recoverConversation(
 		});
 		if (batch.length === 0) {
 			return {
-				advancedTo: cursor,
+				...position(),
 				delivered,
 				duplicates,
 				skipped,
@@ -892,7 +1293,7 @@ export async function recoverConversation(
 			const verdict = await options.deliver(message);
 			if (verdict === "unavailable") {
 				return {
-					advancedTo: cursor,
+					...position(),
 					delivered,
 					duplicates,
 					skipped,
@@ -910,7 +1311,7 @@ export async function recoverConversation(
 					// fresh ack in between: that is a write-path problem, not a payload problem.
 					// Drop the held candidates without discarding and leave the cursor alone.
 					return {
-						advancedTo: cursor,
+						...position(),
 						delivered,
 						duplicates,
 						skipped,
@@ -920,6 +1321,15 @@ export async function recoverConversation(
 						failed: true,
 					};
 				}
+				continue;
+			}
+			if (verdict === "hold") {
+				// Ambiguous disposition: the in-pass scan continues so newer messages are not
+				// blocked, but the durable cursor never advances past this id.
+				scanCursor = message.id;
+				holdAt ??= cursor;
+				if (held.size === 0) cursor = message.id;
+				skipped++;
 				continue;
 			}
 			if (verdict === "skip" || verdict === "duplicate") {
@@ -947,7 +1357,7 @@ export async function recoverConversation(
 		}
 		if (batch.length < pageLimit) {
 			return {
-				advancedTo: cursor,
+				...position(),
 				delivered,
 				duplicates,
 				skipped,
@@ -959,7 +1369,7 @@ export async function recoverConversation(
 		}
 	}
 	return {
-		advancedTo: cursor,
+		...position(),
 		delivered,
 		duplicates,
 		skipped,

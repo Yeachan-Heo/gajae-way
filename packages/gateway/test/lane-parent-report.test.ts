@@ -47,7 +47,7 @@ async function eventually<T>(read: () => T | Promise<T>, accept: (value: T) => b
 	throw new Error(`timed out waiting for ${label}`);
 }
 
-async function connect(socketPath: string) {
+async function connect(socketPath: string, adapterPlatform?: string) {
 	const frames: any[] = [];
 	let buffered = Buffer.alloc(0);
 	const socket = await Bun.connect({
@@ -80,7 +80,11 @@ async function connect(socketPath: string) {
 			return await eventually<any>(() => frames.find((frame) => frame.id === id), Boolean, `${verb} response`);
 		},
 	};
-	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	client.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], ...(adapterPlatform ? { adapter: { platform: adapterPlatform } } : {}) },
+	});
 	await eventually(
 		() => frames,
 		(value) => value.some((frame) => frame.type === "negotiated"),
@@ -114,6 +118,7 @@ async function fixture(
 		readonly allowNested?: boolean;
 		readonly channels?: GatewayConfig["channels"];
 		readonly handoffTargets?: GatewayConfig["handoffTargets"];
+		readonly adapterPlatform?: string;
 	} = {},
 ) {
 	const home = await mkdtemp(join(tmpdir(), "lane-parent-report-"));
@@ -145,7 +150,7 @@ async function fixture(
 	});
 	attachTestBrokerOwnership(database, port, join(home, "agent"));
 	const server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database.close() });
-	const client = await connect(config.socketPath);
+	const client = await connect(config.socketPath, options.adapterPlatform);
 	const current = { home, server, database, port, client, config };
 	fixtures.push(current);
 	return current;
@@ -1000,6 +1005,7 @@ test("a newer unengaged human context message sets the destination locale guidan
 	const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "ko-context-order-target" };
 	const f = await fixture({
 		ownerTarget: origin,
+		adapterPlatform: "discord",
 		channels: {
 			"en-context-order-source": { engagement: "open" as const, audience: "all" as const },
 			"ko-context-order-target": { engagement: "open" as const, audience: "all" as const },

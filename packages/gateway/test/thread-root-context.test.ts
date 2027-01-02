@@ -1442,7 +1442,11 @@ test("a context-only Telegram topic creation becomes the root of the topic's fir
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
 	server = await startUnixServer({ config, database, sessionPort, onStop: () => database?.close() });
 	const client = await connect(config.socketPath);
-	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	client.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "telegram" } },
+	});
 	await waitFor(client.frames, 1);
 
 	const origin = {
