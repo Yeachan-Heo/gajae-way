@@ -4,10 +4,11 @@ import WebKit
 /// A window around the fleet server. The server holds all logic; quitting the app
 /// stops only the control plane, and the gajaes keep running in their VMs.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
 	private let server = Process()
 	private var window: NSWindow?
 	private var output = ""
+	private let copyWatch = CopyWatch()
 
 	func applicationDidFinishLaunching(_: Notification) {
 		NSApp.mainMenu = makeMenu()
@@ -46,13 +47,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 		output += text
 		guard let line = output.split(separator: "\n", omittingEmptySubsequences: true).first,
 			output.contains("\n"), let url = URL(string: String(line)) else { return }
-		let view = WKWebView(frame: .zero)
+		let configuration = WKWebViewConfiguration()
+		configuration.userContentController.add(self, name: "copied")
+		let view = WKWebView(frame: .zero, configuration: configuration)
 		view.uiDelegate = self
 		view.navigationDelegate = self
 		let created = NSWindow(
-			contentRect: NSRect(x: 0, y: 0, width: 760, height: 680),
-			styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+			contentRect: NSRect(x: 0, y: 0, width: 660, height: 760),
+			styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered,
+			defer: false)
 		created.title = "가재"
+		created.titleVisibility = .hidden
+		created.titlebarAppearsTransparent = true
+		created.minSize = NSSize(width: 520, height: 480)
 		created.isReleasedWhenClosed = false
 		created.contentView = view
 		created.center()
@@ -62,7 +69,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 		NSApp.activate(ignoringOtherApps: true)
 	}
 
-	/// Sign-in and app-creation pages belong in the user's own browser.
+	/// The page names the value it waits for and is told when the person has copied it.
+	func userContentController(_: WKUserContentController, didReceive message: WKScriptMessage) {
+		guard message.frameInfo.securityOrigin.host == "127.0.0.1", let view = message.webView,
+			let kind = message.body as? String else { return }
+		copyWatch.start(kind) { value in
+			view.callAsyncJavaScript(
+				"window.copied(result)", arguments: ["result": ["kind": kind, "value": value]], in: nil, in: .page,
+				completionHandler: nil)
+			NSApp.activate(ignoringOtherApps: true)
+		}
+	}
+
+	/// Sign-in pages belong in the user's own browser; Slack refuses an embedded one.
 	func webView(
 		_: WKWebView, createWebViewWith _: WKWebViewConfiguration, for action: WKNavigationAction,
 		windowFeatures _: WKWindowFeatures
