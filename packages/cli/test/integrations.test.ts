@@ -6,6 +6,8 @@ function fake(options: {
 	ghConnected?: boolean;
 	ghError?: string;
 	gwsMethod?: string;
+	/** Validity fields `gws auth status` reports for the saved login; a working login replaces them. */
+	gwsSaved?: Record<string, unknown>;
 	gwsClient?: boolean;
 	loginWorks?: boolean;
 	failCommand?: string;
@@ -16,6 +18,7 @@ function fake(options: {
 	const logs: string[] = [];
 	let ghConnected = options.ghConnected ?? false;
 	let gwsMethod = options.gwsMethod ?? "none";
+	let gwsSaved = options.gwsSaved ?? (gwsMethod === "none" ? {} : { encryption_valid: true, token_valid: true });
 	const ghHosts = () => {
 		if (ghConnected) return { "github.com": [{ active: true, state: "success" }] };
 		return options.ghError ? { "github.com": [{ active: true, state: "error", error: options.ghError }] } : {};
@@ -29,7 +32,11 @@ function fake(options: {
 				? { exitCode: 0, stdout: JSON.stringify({ hosts: ghHosts() }) }
 				: {
 						exitCode: 0,
-						stdout: JSON.stringify({ auth_method: gwsMethod, client_config_exists: options.gwsClient ?? false }),
+						stdout: JSON.stringify({
+							auth_method: gwsMethod,
+							client_config_exists: options.gwsClient ?? false,
+							...gwsSaved,
+						}),
 					},
 		interactive: async (command) => {
 			const line = command.join(" ");
@@ -39,7 +46,10 @@ function fake(options: {
 			if (line.startsWith("npm install -g @googleworkspace/cli")) installed.add("gws");
 			if (options.loginWorks !== false) {
 				if (line.startsWith("gh auth login")) ghConnected = true;
-				if (line.startsWith("gws auth login")) gwsMethod = "oauth2";
+				if (line.startsWith("gws auth login")) {
+					gwsMethod = "oauth2";
+					gwsSaved = { encryption_valid: true, token_valid: true };
+				}
 			}
 			return 0;
 		},
@@ -103,6 +113,33 @@ describe("built-in integrations", () => {
 		});
 		await runIntegration(["google"], fromEnv.deps);
 		expect(fromEnv.commands).toEqual([GOOGLE_LOGIN]);
+	});
+
+	test.each([
+		["cannot be decrypted", { encryption_valid: false }],
+		["cannot be read", { credentials_readable: false }],
+		["has no refresh token", { encryption_valid: true, has_refresh_token: false }],
+		["was revoked", { encryption_valid: true, has_refresh_token: true, token_valid: false }],
+	])("a saved google login that %s is not connected and signs in again", async (_reason, gwsSaved) => {
+		const run = fake({ installed: ["gws"], gwsMethod: "oauth2", gwsClient: true, gwsSaved });
+		await runIntegration(["status"], run.deps);
+		expect(run.logs[1]).toBe("google: not_connected (run: gajaeway connect google)");
+		await runIntegration(["google"], run.deps);
+		expect(run.commands).toEqual([GOOGLE_LOGIN]);
+		expect(run.logs.at(-1)).toBe("✓ Connected Google Workspace");
+	});
+
+	test("a google token that could not be checked is unverified and never starts a login", async () => {
+		const offline = fake({
+			installed: ["gws"],
+			gwsMethod: "oauth2",
+			gwsClient: true,
+			gwsSaved: { encryption_valid: true, has_refresh_token: true },
+		});
+		await runIntegration(["status"], offline.deps);
+		expect(offline.logs[1]).toStartWith("google: unverified");
+		await expect(runIntegration(["google"], offline.deps)).rejects.toThrow("could not verify Google Workspace");
+		expect(offline.commands).toEqual([]);
 	});
 
 	test("an explicit scope request signs in again", async () => {

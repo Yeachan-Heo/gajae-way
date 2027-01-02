@@ -61,11 +61,18 @@ function githubState(result: CommandResult): IntegrationState {
 	return /HTTP 401|bad credentials/i.test(account.error ?? "") ? "not_connected" : "unverified";
 }
 
-/** `gws auth status` exits 0 even when signed out, so the reported method decides. */
+/**
+ * `gws auth status` exits 0 even when signed out, and its `auth_method` only says a credential
+ * file exists. A saved login that is unreadable, has no refresh token or is rejected by Google
+ * needs a new login; `token_valid` is absent when Google could not be reached.
+ */
 function googleState(result: CommandResult): IntegrationState {
-	const method = jsonObject(result)?.auth_method;
-	if (typeof method !== "string") return "unverified";
-	return method === "none" ? "not_connected" : "connected";
+	const status = jsonObject(result);
+	if (typeof status?.auth_method !== "string") return "unverified";
+	if (status.auth_method === "none") return "not_connected";
+	const unusable = ["encryption_valid", "credentials_readable", "has_refresh_token", "token_valid"];
+	if (unusable.some((field) => status[field] === false)) return "not_connected";
+	return status.token_valid === true ? "connected" : "unverified";
 }
 
 const SPECS: Record<Integration, IntegrationSpec> = {
