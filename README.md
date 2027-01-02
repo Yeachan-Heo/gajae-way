@@ -49,6 +49,16 @@ bun install && sh scripts/build-macos-app.sh
 GAJAE_APP_URL="file://$PWD/dist/Gajae-macos-arm64.zip" sh scripts/install-app.sh
 ```
 
+**Connect your tools** — GitHub and Google Workspace (Gmail, Calendar, Drive, Docs, Sheets, Tasks) are built in:
+
+```sh
+gajaeway connect github
+gajaeway connect google
+gajaeway connect status
+```
+
+Each command installs the official CLI (`gh`, `gws`) if needed and opens its login. See [Built-in integrations](docs/deployment.md#built-in-integrations-github-and-google-workspace).
+
 > **Existing configuration:** `gajaeway up` forwards setup flags (`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`) to setup only when `$GAJAEWAY_HOME/config.json` is missing; with an existing configuration those flags are ignored. To change the configuration, run `gajaeway setup --engine agy --open` first, then `gajaeway up` to start or reconcile the stack.
 
 <details>

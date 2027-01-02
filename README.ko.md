@@ -49,6 +49,16 @@ bun install && sh scripts/build-macos-app.sh
 GAJAE_APP_URL="file://$PWD/dist/Gajae-macos-arm64.zip" sh scripts/install-app.sh
 ```
 
+**도구 연결** — GitHub와 Google Workspace(Gmail · Calendar · Drive · Docs · Sheets · Tasks)를 기본 지원합니다:
+
+```sh
+gajaeway connect github
+gajaeway connect google
+gajaeway connect status
+```
+
+필요하면 공식 CLI(`gh`, `gws`)를 설치하고 로그인 화면을 엽니다. 자세한 내용은 [배포 가이드](docs/deployment.md#built-in-integrations-github-and-google-workspace)를 참고하세요.
+
 > **이미 설정이 있는 경우:** `gajaeway up`의 설정 플래그(`--engine`, `--adapters`, `--owner`, `--discord-app-id`, `--from-env`, `--open`)는 `$GAJAEWAY_HOME/config.json`이 없을 때만 setup으로 전달되며, 설정이 이미 있으면 무시됩니다. 설정을 바꾸려면 먼저 `gajaeway setup --engine agy --open`을 실행한 뒤 `gajaeway up`으로 스택을 시작하거나 재조정하세요.
 
 <details>

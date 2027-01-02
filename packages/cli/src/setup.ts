@@ -1152,6 +1152,7 @@ export async function runSetup(args: readonly string[], options: RunSetupOptions
 			fetch: options.fetch ?? ((input, init) => fetch(input, init)),
 			log,
 		});
+		log("connect your tools: gajaeway connect github | gajaeway connect google");
 		log(`enabled adapters: ${(await enabledAdapters(options.home)).join(",")}`);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
