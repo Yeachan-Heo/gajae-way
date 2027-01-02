@@ -146,6 +146,8 @@ export interface GatewayStatusResult {
 	readonly readiness?: GatewayReadinessResult;
 	/** Session census (grows in later phases). */
 	readonly sessions: { readonly active: number };
+	/** Persona turns with a live lifecycle; adapters use this to retain live status messages. */
+	readonly activeTurns?: readonly { readonly turnId: string; readonly origin: OriginRef }[];
 	/** Delivery ledger health (P1+). */
 	readonly delivery?: {
 		readonly pending: number;
@@ -379,6 +381,14 @@ export interface ChatProgressPayload {
 	readonly outputTokens: number;
 	/** The current activity, when the tail has reported one. Absent before the first tool/text frame. */
 	readonly activity?: ChatProgressActivity;
+	/**
+	 * Gateway-authoritative room safety for an adapter-rendered progress status
+	 * message: false when the room's effective policy admits bot-authored
+	 * messages as turns, so another bot could treat the status message as input.
+	 * Adapters post only when this is explicitly `true`; absent (an older
+	 * gateway) or `false` suppresses and clears the status message.
+	 */
+	readonly statusMessageAllowed?: boolean;
 	/**
 	 * True on the last progress event of a turn, including a turn that ends with a
 	 * silence token and therefore delivers nothing.

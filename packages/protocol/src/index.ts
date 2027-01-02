@@ -207,9 +207,11 @@ export {
 } from "./cli-engines";
 export * from "./config-schema";
 export {
+	type ChannelBotChatterContext,
 	type ChannelEngagementDecision,
 	type ChannelEngagementInput,
 	type ChannelEngagementPolicy,
+	channelPolicyAdmitsBotChatter,
 	ENGAGEMENT_AUDIENCES,
 	ENGAGEMENT_MODES,
 	type EngagementAudience,

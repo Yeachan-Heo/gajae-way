@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { originKey } from "@gajae-gateway/protocol";
 import { LiveReplyTracker } from "../../adapter-slack/src/live-reply";
 import { ReconnectingGateway, settleSlackDelivery } from "../../adapter-slack/src/main";
 import type { GatewayConfig } from "../src/config";
@@ -615,6 +616,193 @@ test("real Slack turn deliveries share the progress turn and fold into a live re
 	} finally {
 		socket?.end();
 		adapter.stop();
+		await server.stop();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("chat.progress marks bot-admitted channel policies with statusMessageAllowed=false", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-progress-status-allowed-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home,
+		gjc: { agentDir: join(home, "agent") },
+		configPath: join(home, "config.json"),
+		socketPath: join(home, "gateway.sock"),
+		dbPath: join(home, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+		channels: { "bot-room": { engagement: "open", audience: "all" } },
+	};
+	const database = await Store.open(config.dbPath);
+	const port = new ScriptedSessionPort();
+	attachTestBrokerOwnership(database, port, join(home, "agent"));
+	const server = await startUnixServer({
+		config,
+		database,
+		sessionPort: port,
+		progress: { firstAfterMs: 0, intervalMs: 5 },
+		onStop: () => database.close(),
+	});
+	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+	const frames: any[] = [];
+	try {
+		let buffered = "";
+		socket = await Bun.connect({
+			unix: config.socketPath,
+			socket: {
+				data(_socket, data) {
+					buffered += Buffer.from(data).toString();
+					const lines = buffered.split("\n");
+					buffered = lines.pop() ?? "";
+					for (const line of lines) if (line) frames.push(JSON.parse(line));
+				},
+			},
+		});
+		socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+		await eventually(() => frames.length >= 1, "negotiation did not complete");
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id: "turn",
+				verb: "chat.send",
+				params: {
+					origin: { platform: "discord", kind: "channel", conversationId: "bot-room" },
+					text: "hello",
+					engagement: { mentioned: false, group: true, authorId: "human-1" },
+				},
+			})}\n`,
+		);
+		await eventually(() => port.sends.length === 1, "turn was not sent");
+		await eventually(
+			() => frames.some((frame) => frame.event === "chat.progress" && frame.payload.statusMessageAllowed === false),
+			"bot-admitted chat.progress did not carry statusMessageAllowed=false",
+		);
+		port.complete(port.sends[0]!.opRef, "done");
+	} finally {
+		socket?.end();
+		await server.stop();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("closed-gate allowlisted bot thread follow-ups carry statusMessageAllowed=false", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-progress-thread-status-"));
+	const threadOrigin = {
+		platform: "discord" as const,
+		kind: "thread" as const,
+		conversationId: "T1",
+		parentId: "C1",
+	};
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home,
+		gjc: { agentDir: join(home, "agent") },
+		configPath: join(home, "config.json"),
+		socketPath: join(home, "gateway.sock"),
+		dbPath: join(home, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+		mentionAllowlist: ["owner-1", "sibling-bot"],
+		channels: { C1: { engagement: "closed" } },
+	};
+	const database = await Store.open(config.dbPath);
+	const port = new ScriptedSessionPort();
+	attachTestBrokerOwnership(database, port, join(home, "agent"));
+	const server = await startUnixServer({
+		config,
+		database,
+		sessionPort: port,
+		progress: { firstAfterMs: 0, intervalMs: 5 },
+		onStop: () => database.close(),
+	});
+	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+	const frames: any[] = [];
+	try {
+		let buffered = "";
+		socket = await Bun.connect({
+			unix: config.socketPath,
+			socket: {
+				data(_socket, data) {
+					buffered += Buffer.from(data).toString();
+					const lines = buffered.split("\n");
+					buffered = lines.pop() ?? "";
+					for (const line of lines) if (line) frames.push(JSON.parse(line));
+				},
+			},
+		});
+		socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+		await eventually(() => frames.length >= 1, "negotiation did not complete");
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id: "first",
+				verb: "chat.send",
+				params: {
+					origin: threadOrigin,
+					text: "first",
+					engagement: { mentioned: true, group: true, authorId: "owner-1" },
+				},
+			})}\n`,
+		);
+		await eventually(() => port.sends.length === 1, "first turn was not sent");
+		port.complete(port.sends[0]!.opRef, "done");
+		await eventually(
+			() => database.inbox.originTriggeredTurn(originKey(threadOrigin)),
+			"thread trigger was not recorded",
+		);
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id: "second",
+				verb: "chat.send",
+				params: {
+					origin: threadOrigin,
+					text: "sibling follow-up",
+					engagement: { mentioned: false, group: true, authorId: "sibling-bot", authorIsBot: true },
+				},
+			})}\n`,
+		);
+		await eventually(() => port.sends.length === 2, "bot thread follow-up was not admitted as a turn");
+		const secondTurnId = frames.find((frame) => frame.type === "response" && frame.id === "second")?.result?.turnId;
+		await eventually(
+			() =>
+				frames.some(
+					(frame) =>
+						frame.event === "chat.progress" &&
+						frame.payload.turnId === secondTurnId &&
+						frame.payload.statusMessageAllowed === false,
+				),
+			"closed-gate thread follow-up progress did not carry statusMessageAllowed=false",
+		);
+		socket.write(
+			`${JSON.stringify({ v: "0.1", type: "request", id: "status-live", verb: "gateway.status", params: {} })}\n`,
+		);
+		await eventually(
+			() => frames.some((frame) => frame.type === "response" && frame.id === "status-live"),
+			"live gateway.status response missing",
+		);
+		const liveResult = frames.find((frame) => frame.type === "response" && frame.id === "status-live")?.result;
+		expect(liveResult?.activeTurns).toContainEqual({ turnId: secondTurnId, origin: threadOrigin });
+		port.complete(port.sends[1]!.opRef, "done");
+		let activeAfterTerminal = true;
+		for (let attempt = 0; attempt < 50 && activeAfterTerminal; attempt++) {
+			const id = `status-done-${attempt}`;
+			socket.write(`${JSON.stringify({ v: "0.1", type: "request", id, verb: "gateway.status", params: {} })}\n`);
+			await eventually(
+				() => frames.some((frame) => frame.type === "response" && frame.id === id),
+				"gateway.status after terminal missing",
+			);
+			const result = frames.find((frame) => frame.type === "response" && frame.id === id)?.result;
+			activeAfterTerminal = result?.activeTurns?.some((turn: { turnId?: string }) => turn.turnId === secondTurnId);
+			if (activeAfterTerminal) await Bun.sleep(10);
+		}
+		expect(activeAfterTerminal).toBe(false);
+	} finally {
+		socket?.end();
 		await server.stop();
 		await rm(home, { recursive: true, force: true });
 	}

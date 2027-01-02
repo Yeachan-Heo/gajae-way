@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
 import type { ChatMessagePayload, ChatProgressPayload, Frame } from "@gajae-gateway/protocol";
+import { renderStatusActivity } from "../../adapter-discord/src/status-message";
 import type { GatewayConfig } from "../src/config";
 import { SecretGuard, type SecretSources, secretSourcesFromEnv } from "../src/guard/secret-guard";
 import { mainThreadActivityBuffer, readMainThreadOperation } from "../src/main-thread-activity";
@@ -13,6 +14,8 @@ import {
 	sessionPrincipalToken,
 	verifySessionPrincipalToken,
 } from "../src/orchestrator/session-principal";
+import type { TailFrame } from "../src/orchestrator/tail-runner";
+import { deriveActivity } from "../src/server/activity";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
@@ -554,6 +557,86 @@ describe("frames", () => {
 			result: { text: fake.slackBot },
 		} as unknown as Frame;
 		expect(g.guardFrame(response)).toBe(response);
+	});
+
+	test("chat.progress short configured secrets are redacted from tool activity and never rendered in status", () => {
+		const shortSecret = "s7K2p9";
+		const logs: string[] = [];
+		const g = guard({ env: { SHORT_TOKEN: shortSecret } }, logs);
+		const origin = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
+		const activity = deriveActivity(
+			{
+				kind: "unknown",
+				rawKind: "tool_execution_start",
+				payload: { toolName: "bash", intent: `deploy ${shortSecret} now` },
+				steerEcho: false,
+				idle: false,
+			} as TailFrame,
+			undefined,
+		);
+		const progress = {
+			v: "0.1",
+			type: "event",
+			event: "chat.progress",
+			payload: {
+				turnId: "t",
+				origin,
+				elapsedMs: 1,
+				toolCalls: 1,
+				outputTokens: 1,
+				activity,
+				statusMessageAllowed: true,
+			},
+		} as Frame;
+		const guarded = g.guardFrame(progress) as Extract<Frame, { type: "event" }>;
+		const payload = guarded.payload as ChatProgressPayload;
+		const rendered = renderStatusActivity(payload.activity);
+		expect(rendered).toBe("bash");
+		expect(rendered).not.toContain(shortSecret);
+		expect(rendered).not.toContain("deploy");
+		expect(payload.activity?.detail).toContain("[REDACTED:known_secret]");
+		expect(payload.activity?.detail).not.toContain(shortSecret);
+		expect(payload.turnId).toBe("t");
+		expect(payload.statusMessageAllowed).toBe(true);
+		expect(payload.activity?.kind).toBe("tool");
+		expect(payload.activity?.label).toBe("bash");
+		expect(logs.filter((line) => line.startsWith("secret_guard_redacted"))).toEqual([
+			"secret_guard_redacted event=chat.progress kinds=known_secret:1",
+		]);
+		const cleanProgress = {
+			v: "0.1",
+			type: "event",
+			event: "chat.progress",
+			payload: {
+				turnId: "t",
+				origin,
+				elapsedMs: 1,
+				toolCalls: 1,
+				outputTokens: 1,
+				activity: { kind: "tool", label: "bash", detail: "Running tests" },
+				statusMessageAllowed: true,
+			},
+		} as Frame;
+		expect(g.guardFrame(cleanProgress)).toBe(cleanProgress);
+	});
+
+	test("a secret straddling the activity length limit is redacted before truncation", () => {
+		const shortSecret = "s7K2p9";
+		const g = guard({ env: { SHORT_TOKEN: shortSecret } }, []);
+		const activity = deriveActivity(
+			{
+				kind: "unknown",
+				rawKind: "tool_execution_start",
+				payload: { toolName: "bash", intent: `${"a ".repeat(58)}${shortSecret} now` },
+				steerEcho: false,
+				idle: false,
+			} as TailFrame,
+			undefined,
+			(text) => g.redactProgress(text).text,
+		);
+		expect(activity?.detail).toHaveLength(120);
+		expect(activity?.detail).toContain("[RE");
+		expect(activity?.detail).not.toContain("s7K");
 	});
 
 	test("askUserPanel question and options[].label are redacted", () => {

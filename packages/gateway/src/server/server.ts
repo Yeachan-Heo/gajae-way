@@ -94,6 +94,7 @@ import {
 	ownerIdMatches,
 	resolveBotAudienceLimits,
 	resolveChannelPolicy,
+	statusMessageAllowedForOrigin,
 	threadFollowUpEngaged,
 	threadMuteAddressed,
 	threadMuteKey,
@@ -662,6 +663,8 @@ interface Runtime {
 	readonly botAudienceTurns: BotAudienceTurnGuard;
 	/** Accepted-but-not-yet-dispatched inbound messages, keyed by message id. */
 	readonly inbound: Map<string, InboundContext>;
+	/** Origins of persona turns with a live lifecycle, keyed by turn id. */
+	readonly activeTurns: Map<string, { readonly turnId: string; readonly origin: OriginRef }>;
 	/** Requests stop() quiesces; shutdown and restart-drain barriers are deliberately excluded. */
 	readonly requests: Set<Promise<void>>;
 	/** Supervisor socket that owns each restart drain; disconnect cancels an uncommitted drain. */
@@ -1286,6 +1289,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const restartTerminalDeliveryIds = new Set<string>();
 	const requesterAnswerDestinations = new Map<string, Connection>();
 	const inbound = new Map<string, InboundContext>();
+	const activeTurns = new Map<string, { readonly turnId: string; readonly origin: OriginRef }>();
 	const secretGuard =
 		options.secretGuard ??
 		new SecretGuard({
@@ -1805,6 +1809,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		lanes,
 		work,
 		inbound,
+		activeTurns,
 		requests: new Set(),
 		restartDrainOwners,
 		restartTerminalDeliveryIds,
@@ -2320,6 +2325,7 @@ async function handleRequest(
 						return runtime.readiness.snapshot();
 					})(),
 					sessions: { active: options.database.bindings.activeSessionCount },
+					activeTurns: [...runtime.activeTurns.values()].sort((left, right) => left.turnId.localeCompare(right.turnId)),
 					delivery: runtime.delivery.status(),
 					contextDiff: options.database.inbox.contextDiagnostics(),
 					engagement: {
@@ -5249,6 +5255,7 @@ async function createInboundTurnLifecycle(
 	const conversationLanguage = runtime.personaSessions.conversationLocale(key);
 	const internalLanguageLine = conversationLanguageInstruction(conversationLanguage);
 	const origin = validateOriginRef(JSON.parse(row.origin_ref_json) as typeof LOOPBACK_ORIGIN);
+	const activeTurn = { turnId, origin };
 	const userText = row.body;
 	const promptImages = row.images_json === null ? [] : validatePromptImages(JSON.parse(row.images_json) as unknown);
 	const nonLoopback = origin.platform !== "loopback";
@@ -6896,6 +6903,7 @@ async function createInboundTurnLifecycle(
 			elapsedMs: now - startedAt,
 			toolCalls: progress.toolCalls,
 			outputTokens: progress.outputTokens,
+			statusMessageAllowed: statusMessageAllowedForOrigin(origin, runtime.config, connection),
 			...(activity ? { activity } : {}),
 			...(final ? { final: true } : {}),
 		};
@@ -6917,6 +6925,7 @@ async function createInboundTurnLifecycle(
 	const endProgress = () => {
 		if (ended) return;
 		ended = true;
+		if (runtime.activeTurns.get(turnId) === activeTurn) runtime.activeTurns.delete(turnId);
 		clearInterval(heartbeat);
 		emitProgress(lastKnown, true);
 	};
@@ -6969,7 +6978,7 @@ async function createInboundTurnLifecycle(
 			}
 		}
 		const previousActivity = activity;
-		activity = deriveActivity(frame, activity);
+		activity = deriveActivity(frame, activity, (text) => redactContextText(runtime.secretGuard, text, "chat.progress"));
 		const activityChanged =
 			activity !== undefined &&
 			(previousActivity === undefined ||
@@ -7280,6 +7289,7 @@ async function createInboundTurnLifecycle(
 		}
 	};
 	const onSettled = async ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
+		if (runtime.activeTurns.get(turnId) === activeTurn) runtime.activeTurns.delete(turnId);
 		if (runtime.inbound.get(row.message_id) === context) runtime.inbound.delete(row.message_id);
 		if (nonLoopback) trackRestartTerminalDelivery(runtime, terminalDeliveryId);
 		if (engagement?.authorIsBot !== true) return;
@@ -7296,6 +7306,7 @@ async function createInboundTurnLifecycle(
 		runtime.botAudienceTurns.releaseUnansweredAdmission(key, input.turn.triggerMessageId);
 	};
 
+	runtime.activeTurns.set(turnId, activeTurn);
 	return {
 		text: turnText,
 		...(promptImages.length > 0 ? { images: promptImages } : {}),
