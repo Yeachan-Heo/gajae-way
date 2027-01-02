@@ -10,8 +10,10 @@ import {
 	GATEWAY_UNIT,
 	installPinnedGjcForServices,
 	installServices,
+	removeStaleServices,
 	restartOrder,
 	restartStackCommands,
+	retireBrokerService,
 	servicePinManifest,
 	serviceSpecs,
 	systemdUnitName,
@@ -529,4 +531,146 @@ test("restart commands and order omit the broker for embedded/external agy serve
 		["systemctl", "--user", "restart", GATEWAY_UNIT],
 	]);
 	expect(restartOrder("darwin", { skipBrokerUnit: true }).map((spec) => spec.id)).not.toContain("broker");
+});
+
+test("Darwin stale cleanup fails when launchctl print fails ambiguously and bootout cannot retire an adapter", async () => {
+	const { home, cleanup } = await configuredHome();
+	const binDir = join(home, "bin");
+	const agentsDir = join(home, "agents");
+	const adapter = serviceSpecs().find((spec) => spec.id === "adapter-discord");
+	if (adapter === undefined) throw new Error("adapter service spec not found");
+	const plistPath = join(agentsDir, `dev.gajaeway.${adapter.id}.plist`);
+	const commands: string[][] = [];
+	try {
+		await mkdir(binDir);
+		await mkdir(agentsDir);
+		await writeFile(join(binDir, adapter.binary), "stub");
+		await writeFile(plistPath, "stale adapter definition");
+		await expect(
+			removeStaleServices({
+				binDir,
+				home,
+				platform: "darwin",
+				uid: 501,
+				launchAgentsDir: agentsDir,
+				env: { HOME: home, GAJAEWAY_HOME: home },
+				run: async (command) => {
+					commands.push([...command]);
+					return 1;
+				},
+			}),
+		).rejects.toThrow(`could not confirm retirement of gui/501/${adapter.label}`);
+		expect(commands).toEqual([
+			["launchctl", "print", `gui/501/${adapter.label}`],
+			["launchctl", "bootout", `gui/501/${adapter.label}`],
+		]);
+		expect(await Bun.file(plistPath).exists()).toBe(true);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("an external-server agy install fails when the stale darwin broker agent cannot be retired", async () => {
+	const { home, cleanup } = await configuredHome();
+	const binDir = join(home, "bin");
+	const agentsDir = join(home, "agents");
+	const commands: string[][] = [];
+	try {
+		await writeFile(
+			join(home, "config.json"),
+			JSON.stringify({ schemaVersion: 1, engine: "agy", agy: { attachExternalServer: true } }),
+			"utf8",
+		);
+		await mkdir(binDir);
+		await mkdir(agentsDir);
+		const brokerPath = join(agentsDir, "dev.gajaeway.broker.plist");
+		await writeFile(brokerPath, "<plist/>", "utf8");
+		await expect(
+			installServices({
+				binDir,
+				platform: "darwin",
+				launchAgentsDir: agentsDir,
+				uid: 501,
+				env: { HOME: home, GAJAEWAY_HOME: home, SHELL: "/bin/sh" },
+				loginPathRunner: () => "/usr/bin:/bin",
+				run: async (command) => {
+					commands.push([...command]);
+					return command[1] === "print" ? 1 : 3;
+				},
+			}),
+		).rejects.toThrow("could not confirm retirement of gui/501/dev.gajaeway.broker");
+		expect(commands).toEqual([
+			["launchctl", "print", "gui/501/dev.gajaeway.broker"],
+			["launchctl", "bootout", "gui/501/dev.gajaeway.broker"],
+		]);
+		expect(await Bun.file(brokerPath).exists()).toBe(true);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("Darwin broker retirement distinguishes an absent definition from an unresolved retirement", async () => {
+	const { home, cleanup } = await configuredHome();
+	const agentsDir = join(home, "agents");
+	const brokerPath = join(agentsDir, "dev.gajaeway.broker.plist");
+	const base = {
+		platform: "darwin" as const,
+		launchAgentsDir: agentsDir,
+		uid: 501,
+		env: { HOME: home },
+	};
+	try {
+		await mkdir(agentsDir);
+		const absentCommands: string[][] = [];
+		expect(
+			await retireBrokerService({
+				...base,
+				run: async (command) => {
+					absentCommands.push([...command]);
+					return 0;
+				},
+			}),
+		).toBe(false);
+		expect(absentCommands).toEqual([]);
+		await writeFile(brokerPath, "<plist/>", "utf8");
+		await expect(
+			retireBrokerService({
+				...base,
+				run: async (command) => (command[1] === "print" ? 1 : 3),
+			}),
+		).rejects.toThrow("could not confirm retirement of gui/501/dev.gajaeway.broker");
+		expect(await Bun.file(brokerPath).exists()).toBe(true);
+	} finally {
+		await cleanup();
+	}
+});
+
+test.each([
+	{ name: "the job is not loaded", print: 113, bootout: 3 },
+	{ name: "bootout succeeds after an ambiguous print", print: 1, bootout: 0 },
+])("Darwin stale cleanup unlinks an adapter plist when $name", async ({ print, bootout }) => {
+	const { home, cleanup } = await configuredHome();
+	const binDir = join(home, "bin");
+	const agentsDir = join(home, "agents");
+	const adapter = serviceSpecs().find((spec) => spec.id === "adapter-discord");
+	if (adapter === undefined) throw new Error("adapter service spec not found");
+	const plistPath = join(agentsDir, `dev.gajaeway.${adapter.id}.plist`);
+	try {
+		await mkdir(binDir);
+		await mkdir(agentsDir);
+		await writeFile(join(binDir, adapter.binary), "stub");
+		await writeFile(plistPath, "stale adapter definition");
+		await removeStaleServices({
+			binDir,
+			home,
+			platform: "darwin",
+			uid: 501,
+			launchAgentsDir: agentsDir,
+			env: { HOME: home, GAJAEWAY_HOME: home },
+			run: async (command) => (command[1] === "print" ? print : bootout),
+		});
+		expect(await Bun.file(plistPath).exists()).toBe(false);
+	} finally {
+		await cleanup();
+	}
 });

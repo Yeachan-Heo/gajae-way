@@ -380,6 +380,8 @@ export function systemdUnitPath(spec: ServiceSpec, unitDir: string): string {
 
 export interface RemoveStaleServicesOptions extends Pick<InstallServicesOptions, "launchAgentsDir" | "unitDir"> {
 	readonly binDir: string;
+	/** Gateway home containing adapter-<platform>.json configuration files. */
+	readonly home: string;
 	readonly platform: ServicePlatform;
 	readonly uid?: number;
 	readonly env?: NodeJS.ProcessEnv;
@@ -391,6 +393,35 @@ export interface RetireBrokerServiceOptions
 	extends Pick<InstallServicesOptions, "launchAgentsDir" | "unitDir" | "uid" | "reloadSystemd" | "env"> {
 	readonly platform: ServicePlatform;
 	readonly run: ServiceCommandRunner;
+}
+
+/** `launchctl print` exit status for "Could not find specified service". */
+const LAUNCHCTL_SERVICE_NOT_FOUND = 113;
+
+async function removeDarwinDefinition(options: {
+	readonly serviceTarget: string;
+	readonly path: string;
+	readonly execute: (command: readonly string[], allowFailure?: boolean) => Promise<number>;
+}): Promise<void> {
+	const printed = await options.execute(["launchctl", "print", options.serviceTarget], true);
+	if (printed === 0) {
+		await options.execute(["launchctl", "bootout", options.serviceTarget]);
+		await rm(options.path, { force: true });
+		return;
+	}
+	if (printed === LAUNCHCTL_SERVICE_NOT_FOUND) {
+		await rm(options.path, { force: true });
+		return;
+	}
+	// Any other print failure can hide a job that is still loaded. Unlink only
+	// after a successful bootout proves it was stopped; otherwise preserve the
+	// definition and report the unresolved retirement.
+	const bootedOut = await options.execute(["launchctl", "bootout", options.serviceTarget], true);
+	if (bootedOut !== 0)
+		throw new Error(
+			`could not confirm retirement of ${options.serviceTarget}: launchctl print exited with status ${printed} and launchctl bootout exited with status ${bootedOut}`,
+		);
+	await rm(options.path, { force: true });
 }
 
 /**
@@ -427,13 +458,11 @@ export async function retireBrokerService(options: RetireBrokerServiceOptions): 
 	}
 	const target = `gui/${options.uid ?? process.getuid?.() ?? 0}`;
 	const serviceTarget = `${target}/${broker.label}`;
-	if ((await execute(["launchctl", "print", serviceTarget], true)) === 0)
-		await execute(["launchctl", "bootout", serviceTarget]);
-	await rm(brokerPath, { force: true });
+	await removeDarwinDefinition({ serviceTarget, path: brokerPath, execute });
 	return true;
 }
 
-/** Stops and removes service definitions whose executable is no longer installed. */
+/** Stops and removes service definitions whose executable or adapter configuration is no longer present. */
 export async function removeStaleServices(options: RemoveStaleServicesOptions): Promise<void> {
 	const env = options.env ?? process.env;
 	const userHome = env.HOME || homedir();
@@ -444,7 +473,10 @@ export async function removeStaleServices(options: RemoveStaleServicesOptions): 
 	const expandedDefinitionDir = expandHome(definitionDir, userHome);
 	const staleDefinitions: Array<{ readonly label: string; readonly path: string; readonly unitName: string }> = [];
 	for (const spec of SERVICE_SPECS) {
-		if (await Bun.file(join(options.binDir, spec.binary)).exists()) continue;
+		const binaryInstalled = await Bun.file(join(options.binDir, spec.binary)).exists();
+		const adapterConfig = adapterConfigPath(options.home, spec.id);
+		const adapterConfigured = adapterConfig === undefined || (await Bun.file(adapterConfig).exists());
+		if (binaryInstalled && adapterConfigured) continue;
 		const path =
 			options.platform === "darwin"
 				? launchAgentPlistPath(spec, expandedDefinitionDir)
@@ -467,9 +499,7 @@ export async function removeStaleServices(options: RemoveStaleServicesOptions): 
 	const target = `gui/${options.uid ?? process.getuid?.() ?? 0}`;
 	for (const { label, path } of staleDefinitions) {
 		const serviceTarget = `${target}/${label}`;
-		if ((await execute(["launchctl", "print", serviceTarget], true)) === 0)
-			await execute(["launchctl", "bootout", serviceTarget]);
-		await rm(path, { force: true });
+		await removeDarwinDefinition({ serviceTarget, path, execute });
 	}
 }
 

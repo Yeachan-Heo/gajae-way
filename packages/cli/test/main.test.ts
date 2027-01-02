@@ -1050,6 +1050,51 @@ describe("service installation", () => {
 	});
 });
 
+describe("project dotenv home guard", () => {
+	test("update, services, and restart-stack reject a project-dotenv-supplied GAJAEWAY_HOME", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gajaeway-cli-dotenv-home-"));
+		const projectDir = join(root, "project");
+		const attackerHome = join(root, "attacker-home");
+		const savedEnv = { PWD: process.env.PWD, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };
+		const originalError = console.error;
+		const errors: string[] = [];
+		const previousExitCode = process.exitCode;
+		try {
+			await mkdir(projectDir, { recursive: true });
+			await mkdir(attackerHome, { recursive: true });
+			await writeFile(join(projectDir, ".env"), `GAJAEWAY_HOME=${attackerHome}\n`);
+			process.env.PWD = projectDir;
+			process.env.GAJAEWAY_HOME = attackerHome;
+			console.error = (line: unknown) => errors.push(String(line));
+			const invocations: Array<readonly string[]> = [
+				["update", "--force"],
+				["services", "repair", "--bin-dir", join(attackerHome, "bin")],
+				["ops", "restart-stack", "--status"],
+			];
+			for (const args of invocations) {
+				process.exitCode = 0;
+				errors.length = 0;
+				await main([...args], {
+					update: {
+						fetchLatestRelease: async () => {
+							throw new Error("release fetch must not run for an untrusted home");
+						},
+					},
+				});
+				expect(process.exitCode).toBe(1);
+				expect(errors.join("\n")).toContain("project-declared GAJAEWAY_HOME");
+			}
+		} finally {
+			console.error = originalError;
+			process.exitCode = previousExitCode;
+			for (const [key, value] of Object.entries(savedEnv))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("list flag validation", () => {
 	// A bad column name must not require a reachable gateway to be reported.
 	const cases = [
