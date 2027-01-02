@@ -91,7 +91,7 @@ The server listens on `127.0.0.1` only, and every API call needs the random toke
 
 ### Releasing the app and image
 
-A release tag builds `Gajae-macos-arm64.zip` and publishes the versioned multi-arch image before the GitHub release and app asset become public. After the first image is pushed, set the `gajae` package to public in its GitHub package settings, or clusters cannot pull it. For a Developer ID signed and notarized app, and the `Gajae-macos-arm64.dmg` that is released only with one, add the repository secrets `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_PASSWORD`.
+A release tag builds `Gajae-macos-arm64.zip` and publishes the versioned multi-arch image before the GitHub release and app asset become public. After the first image is pushed, set the `gajae` package to public in its GitHub package settings, or clusters cannot pull it. For a Developer ID signed and notarized app, and the `Gajae-macos-arm64.dmg` that is released only with one, add the secrets `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_PASSWORD` to the `release` environment, not to the repository: a repository secret can be read by a workflow on any branch. First limit that environment to `v*` tags and add a required reviewer in its settings.
 
 ## Agent-to-Employee onboarding
 

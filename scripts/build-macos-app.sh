@@ -10,6 +10,9 @@
 set -eu
 
 LIMA_VERSION=2.2.0
+# Pinned here, so a replaced release asset is refused. For a new version, check the download with
+# `gh attestation verify <archive> --repo lima-vm/lima` before changing this.
+LIMA_SHA256=bbdef91774885a0d05f7b048c4eb89ae2bcf3a0c252ae7ca7934e63df76d93c3
 IDENTITY="${CODESIGN_IDENTITY:--}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/dist/Gajae.app"
@@ -26,8 +29,7 @@ mkdir -p "$APP/Contents/MacOS" "$RESOURCES/lima"
 LIMA="lima-${LIMA_VERSION}-Darwin-arm64.tar.gz"
 RELEASE="https://github.com/lima-vm/lima/releases/download/v${LIMA_VERSION}"
 curl -fsSL --retry 3 -o "$TMP/$LIMA" "$RELEASE/$LIMA"
-curl -fsSL --retry 3 -o "$TMP/SHA256SUMS" "$RELEASE/SHA256SUMS"
-(cd "$TMP" && grep " \*\{0,1\}${LIMA}\$" SHA256SUMS | shasum -a 256 -c -)
+echo "$LIMA_SHA256  $TMP/$LIMA" | shasum -a 256 -c -
 tar -xzf "$TMP/$LIMA" -C "$RESOURCES/lima"
 # Optional helpers the app never runs (krunkit driver, MCP server). Notarization rejects
 # a bundle that contains executables without a Developer ID signature.

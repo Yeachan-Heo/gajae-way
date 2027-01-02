@@ -32,6 +32,12 @@ fi
 
 if [ -n "${GAJAE_APP_DIR:-}" ]; then
 	DIR="$GAJAE_APP_DIR"
+elif [ -e /Applications/Gajae.app ]; then
+	# Updates the copy that is already there; a second one elsewhere would leave it outdated.
+	DIR=/Applications
+	[ -w "$DIR" ] || { echo "/Applications/Gajae.app cannot be updated without write access; run this from an administrator account" >&2; exit 1; }
+elif [ -e "$HOME/Applications/Gajae.app" ]; then
+	DIR="$HOME/Applications"
 elif [ -w /Applications ]; then
 	DIR=/Applications
 else

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -38,6 +38,24 @@ esac`,
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
+
+test.if(process.platform === "darwin" && process.arch === "arm64" && !existsSync("/Applications/Gajae.app"))(
+	"an app in the user's own Applications folder is updated there",
+	async () => {
+		const home = mkdtempSync(join(tmpdir(), "install-app-home-"));
+		try {
+			const app = join(home, "Applications", "Gajae.app");
+			mkdirSync(app, { recursive: true });
+			writeFileSync(join(app, "version"), "old");
+			await install(true, { HOME: home, GAJAE_APP_DIR: "" });
+			expect(existsSync(app)).toBe(true);
+			expect(existsSync(join(app, "version"))).toBe(false);
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	},
+	30_000,
+);
 
 test.if(process.platform === "darwin" && process.arch === "arm64")(
 	"the installer prefers a stable app, falls back to the newest beta, and obeys a chosen version",

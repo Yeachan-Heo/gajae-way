@@ -96,6 +96,18 @@ test("release publishes the versioned image before the GitHub release and keeps 
 	for (const name of Object.keys(jobs)) visit(name);
 });
 
+test("only a release tag on main reaches the signing secrets", () => {
+	const job = workflow("release").jobs["build-app"] as unknown as {
+		environment: string;
+		steps: { if?: string; run?: string; env?: Record<string, string> }[];
+	};
+	expect(job.environment).toContain("github.ref_type == 'tag' && 'release' || 'build'");
+	const secret = job.steps.filter((step) => JSON.stringify(step).includes("secrets."));
+	expect(secret).toHaveLength(1);
+	expect(secret[0]?.if).toBe("github.ref_type == 'tag'");
+	expect(secret[0]?.run).toContain('git merge-base --is-ancestor "$GITHUB_SHA" origin/main');
+});
+
 test("READMEs link the active CI workflows and document their branch coverage", () => {
 	for (const file of ["README.md", "README.ko.md"]) {
 		const readme = read(file);
