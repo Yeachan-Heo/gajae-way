@@ -257,9 +257,14 @@ export function startFleetServer(options: FleetServerOptions) {
 				return {};
 			}
 			case "models":
-				return { models: await listModels(fleet.runtime, name) };
+				return { models: await listModels(fleet.runtime, name, (await fleet.inspect(name)).engine) };
 			case "model":
-				await setModel(fleet.runtime, name, text(body, "model"));
+				await setModel(
+					fleet.runtime,
+					name,
+					(await fleet.inspect(name)).engine,
+					body.model === "" ? undefined : text(body, "model"),
+				);
 				return {};
 			case "chat": {
 				const chat = await openChat(fleet.runtime, name);

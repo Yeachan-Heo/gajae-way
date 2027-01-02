@@ -265,12 +265,12 @@ function brain(path, detail) {
 	const { engine, loggedIn, model, logins } = detail;
 	const custom = engine === "gjc";
 	const connected = (method) => custom ? logins.some((login) => login.startsWith({ "gjc-codex": "openai-codex", "gjc-claude": "anthropic", api: "custom" }[method])) : loggedIn;
-	const status = !loggedIn ? "하나만 연결하면 돼요" : custom ? model ?? "모델을 골라 주세요" : "로그인됨";
+	const status = !loggedIn ? "하나만 연결하면 돼요" : model ?? (custom ? "모델을 골라 주세요" : "로그인됨 · 기본 모델");
 	return [heading("AI", status),
 		el("div", { className: "pills" },
 			...LOGINS[engine].map(([method, label]) => pill(`ai:${method}`, label, connected(method), again(connected(method), `${label}에 로그인돼 있어요.`, "다시 로그인", (node) => login(node, path, method, label, detail)))),
 			custom && pill("ai:api", "내 API", connected("api"), again(connected("api"), "내 API가 연결돼 있어요.", "다른 API로 바꾸기", (node) => connectApi(node, path))),
-			custom && loggedIn && pill("ai:model", "모델", Boolean(model), (node) => chooseModel(node, path, model))),
+			loggedIn && pill("ai:model", "모델", Boolean(model), (node) => chooseModel(node, path, model, !custom))),
 		...[opened("ai:")].filter(Boolean)];
 }
 
@@ -357,11 +357,11 @@ function connectApi(node, path) {
 	node.replaceChildren(form("연결", [choice("저장된 API", "credential", saved.map((entry) => [entry.id, entry.label]))], ({ credential }) => use(credential)), el("div", { className: "actions" }, button("다른 API 추가", add, "quiet")));
 }
 
-async function chooseModel(node, path, current) {
+async function chooseModel(node, path, current, optional) {
 	wait(node, "모델 목록을 불러오는 중…");
 	const { models } = await api(`${path}/models`, {});
 	if (!models.length) throw new Error("쓸 수 있는 모델이 없어요. 로그인이나 API 설정을 확인하세요.");
-	node.replaceChildren(form("사용", [choice("모델", "model", models.map((model) => [model, model]), models.includes(current) ? current : models[0])], async (values) => { await api(`${path}/model`, values); await done(node); }));
+	node.replaceChildren(form("사용", [choice("모델", "model", [...(optional ? [["", "기본 모델 (자동)"]] : []), ...models.map((model) => [model, model])], models.includes(current) ? current : optional ? "" : models[0])], async (values) => { await api(`${path}/model`, values); await done(node); }));
 }
 
 // Slack and Discord open in the person's own browser. The app notices when the value this

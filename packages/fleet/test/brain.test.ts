@@ -71,6 +71,19 @@ test("models are listed as provider/model and only such a selector can be chosen
 	const { runtime } = recorder(
 		"Provider models\nprovider  model  context\ncustom    big    128K\nanthropic opus   1M\n\nx\n",
 	);
-	expect(await listModels(runtime, "red")).toEqual(["custom/big", "anthropic/opus"]);
-	await expect(setModel(runtime, "red", "big")).rejects.toThrow("provider/model");
+	expect(await listModels(runtime, "red", "gjc")).toEqual(["custom/big", "anthropic/opus"]);
+	await expect(setModel(runtime, "red", "gjc", "big")).rejects.toThrow("provider/model");
+	await expect(setModel(runtime, "red", "gjc")).rejects.toThrow("provider/model");
+});
+
+test("the other engines list their own models and can go back to their default", async () => {
+	const codex = recorder('{"models":[{"slug":"gpt-a","visibility":"list"},{"slug":"old","visibility":"hide"}]}');
+	expect(await listModels(codex.runtime, "red", "codex")).toEqual(["gpt-a"]);
+	const agy = recorder("Fetching available models...\ngemini-x-high\tGemini X (High)\n");
+	expect(await listModels(agy.runtime, "red", "agy")).toEqual(["gemini-x-high"]);
+	expect(await listModels(agy.runtime, "red", "claude")).toContain("opus");
+	await setModel(codex.runtime, "red", "codex", "gpt-a");
+	await setModel(codex.runtime, "red", "codex");
+	expect(codex.calls.slice(-2).map(({ command }) => command.at(-1))).toEqual(["gpt-a", ""]);
+	await expect(setModel(codex.runtime, "red", "codex", "anthropic/opus")).rejects.toThrow("another provider");
 });
