@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { openBrowserUrl } from "../../cli/src/browser";
 import { discoverLoginPath } from "../../cli/src/services";
+import { AsideBridge } from "./bridge";
 import { LimaRuntime } from "./lima";
 import { FileOwnership } from "./ownership";
 import { Places } from "./places";
@@ -35,11 +37,23 @@ const local = Bun.which("limactl", { PATH: process.env.PATH })
 			join(home, "lima-build.lock"),
 		)
 	: undefined;
+const aside = Bun.which("aside", { PATH: `${process.env.PATH}:${join(homedir(), ".local", "bin")}` });
+const bridge = local && aside ? new AsideBridge(local, aside, home) : undefined;
 const server = startFleetServer({
+	...(bridge ? { bridge } : {}),
+	onError: (path, message) =>
+		appendFileSync(join(home, "errors.log"), `${new Date().toISOString()} ${path} ${message}\n`, { mode: 0o600 }),
+	colorsPath: join(home, "colors.json"),
 	places: new Places(placesPath, local),
 	vault: new Vault(join(home, "vault.json")),
 });
 console.log(server.url);
 if (args.length === 0) await openBrowserUrl(server.url);
+if (bridge) {
+	const reconcile = () =>
+		void bridge.reconcile().catch((error: Error) => console.error(`aside bridge: ${error.message}`));
+	reconcile();
+	setInterval(reconcile, 5_000);
+}
 for (const signal of ["SIGINT", "SIGTERM"] as const)
-	process.once(signal, () => void server.stop().then(() => process.exit(0)));
+	process.once(signal, () => void Promise.all([server.stop(), bridge?.stop()]).then(() => process.exit(0)));

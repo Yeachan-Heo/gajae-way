@@ -42,6 +42,13 @@ Antigravity CLI(`agy` ≥ 1.6.0) 로그인(`agy models`)만 되어 있으면, �
 curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
 ```
 
+최신 릴리스를 `/Applications`에 설치하고 바로 엽니다(macOS 14 이상). 업데이트할 때도 같은 명령을 다시 실행하면 됩니다. 소스 체크아웃에서 설치하려면(Bun과 Xcode Command Line Tools 필요):
+
+```sh
+bun install && sh scripts/build-macos-app.sh
+GAJAE_APP_URL="file://$PWD/dist/Gajae-macos-arm64.zip" sh scripts/install-app.sh
+```
+
 **도구 연결** — GitHub와 Google Workspace(Gmail · Calendar · Drive · Docs · Sheets · Tasks)를 기본 지원합니다:
 
 ```sh

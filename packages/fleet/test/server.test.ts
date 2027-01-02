@@ -77,7 +77,7 @@ test("a gajae is issued, listed and deleted", async () => {
 	const { call, machines } = start();
 	expect((await call("gajaes/local", { name: "red", engine: "codex" })).status).toBe(200);
 	await Bun.sleep(10);
-	expect((await call("gajaes/local")).body.gajaes).toEqual([{ name: "red", state: "running" }]);
+	expect((await call("gajaes/local")).body.gajaes).toEqual([{ name: "red", state: "running", color: "coral" }]);
 	expect((await call("gajaes/local/red/delete", {})).status).toBe(200);
 	expect(machines.size).toBe(0);
 });
@@ -90,7 +90,9 @@ test("a failed issue stays visible with its reason until it is dismissed", async
 	});
 	await call("gajaes/local", { name: "red", engine: "codex" });
 	await Bun.sleep(10);
-	expect((await call("gajaes/local")).body.gajaes).toEqual([{ name: "red", state: "failed", error: "no disk space" }]);
+	expect((await call("gajaes/local")).body.gajaes).toEqual([
+		{ name: "red", state: "failed", error: "no disk space", color: "coral" },
+	]);
 	await call("gajaes/local/red/delete", {});
 	expect((await call("gajaes/local")).body.gajaes).toEqual([]);
 });

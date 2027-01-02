@@ -42,6 +42,13 @@ Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy mod
 curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
 ```
 
+It installs the latest release into `/Applications` and opens it (macOS 14+). Run the same line again to update. To install from a source checkout (needs Bun and the Xcode Command Line Tools):
+
+```sh
+bun install && sh scripts/build-macos-app.sh
+GAJAE_APP_URL="file://$PWD/dist/Gajae-macos-arm64.zip" sh scripts/install-app.sh
+```
+
 **Connect your tools** — GitHub and Google Workspace (Gmail, Calendar, Drive, Docs, Sheets, Tasks) are built in:
 
 ```sh
