@@ -111,7 +111,7 @@ if [ "$stops" != "$RECORDED" ]; then
 	echo gajae-screen:cancelled
 	exit 0
 fi
-# The marker is from the old stop protocol; a new start must not be blocked by it.
+# Only older fleet processes read this marker. The screen is being opened, so it no longer applies.
 rm -f "$HOME/.gajaeway-screen.off"
 
 if ! running Xvnc && ! running Xtigervnc; then

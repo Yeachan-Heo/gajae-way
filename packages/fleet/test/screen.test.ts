@@ -59,7 +59,13 @@ fi
 exit 0
 `,
 	);
-	executable(join(bin, "pgrep"), "#!/bin/sh\nexit 1\n");
+	executable(
+		join(bin, "pgrep"),
+		`#!/bin/sh
+for name; do :; done
+[ "$name" = Xvnc ] && [ -f "$SCREEN_TEST/xvnc.pid" ] && kill -0 "$(cat "$SCREEN_TEST/xvnc.pid")" 2>/dev/null
+`,
+	);
 	executable(join(bin, "xset"), "#!/bin/sh\nexit 0\n");
 	executable(join(bin, "feh"), "#!/bin/sh\nexit 0\n");
 	executable(join(bin, "openbox"), "#!/bin/sh\nexit 0\n");
@@ -78,7 +84,7 @@ SCREEN_SOCK="$path" exec ${process.execPath} -e '
 import net from "node:net";
 const server = net.createServer();
 server.listen(process.env.SCREEN_SOCK);
-setTimeout(() => process.exit(0), 1500);
+setTimeout(() => process.exit(0), 30000);
 '
 `,
 	);
@@ -283,13 +289,23 @@ guestTest("the screen starts again after it was switched off", async () => {
 	expect(launched()).toContain("Xvnc");
 });
 
-guestTest("two opens at once from separate processes both complete", async () => {
+guestTest("a stop also leaves the marker that a pending start of an older fleet process checks", async () => {
+	const { home, browsers, runtime } = setup();
+	writeFileSync(join(browsers, ".complete"), "");
+	const marker = join(home, ".gajaeway-screen.off");
+	await stopScreen(runtime, "red");
+	expect(existsSync(marker)).toBe(true);
+	expect(await startScreen(runtime, "red")).toBe(true);
+	expect(existsSync(marker)).toBe(false);
+});
+
+guestTest("two opens at once from separate processes start one display", async () => {
 	const { browsers, exec, launched } = setup();
 	writeFileSync(join(browsers, ".complete"), "");
 	const runtimeA = { exec } as unknown as GajaeRuntime;
 	const runtimeB = { exec } as unknown as GajaeRuntime;
 	expect(await Promise.all([startScreen(runtimeA, "red"), startScreen(runtimeB, "red")])).toEqual([true, true]);
-	expect(launched()).toContain("Xvnc");
+	expect(launched().match(/^Xvnc /gm)).toHaveLength(1);
 });
 
 test("the viewer stays when turning the screen off fails and can try again", async () => {

@@ -13,6 +13,6 @@ stops=$((stops + 1))
 tmp="$HOME/.gajaeway-screen.stops.$$"
 printf '%s\n' "$stops" > "$tmp"
 mv -f "$tmp" "$HOME/.gajaeway-screen.stops"
-# The marker is from the old stop protocol; a new start must not be blocked by it.
-rm -f "$HOME/.gajaeway-screen.off"
+# A start from an older fleet process knows only this marker, not the counter.
+: > "$HOME/.gajaeway-screen.off"
 pkill -u "$(id -u)" -x "Xvnc|Xtigervnc" || true
