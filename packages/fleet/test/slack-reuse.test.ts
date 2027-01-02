@@ -74,6 +74,13 @@ test("connecting again uses the app the gajae already has", async () => {
 	expect(made()).toBe(0);
 });
 
+test("the window can tell which workspace and app a gajae belongs to, but gets no token", async () => {
+	const { call, connected } = start("xoxb-old\nxapp-1-A0OLD-22-secret\n");
+	expect((await call("slack-info")).body).toEqual({ team: "Lab", appId: "A0OLD" });
+	expect(connected).toEqual([]);
+	expect((await start("").call("slack-info")).body).toEqual({});
+});
+
 test("an outage is an error and never leads to a new app; a deleted app does", async () => {
 	const outage = start("xoxb-old\nxapp-old\n", { "auth.test": { ok: false, error: "service_unavailable" } });
 	expect((await outage.call("slack-reuse")).status).toBe(500);

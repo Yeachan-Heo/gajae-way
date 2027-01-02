@@ -35,9 +35,10 @@ p { margin: 0; } .dim { color: var(--dim); } .error { color: var(--accent); over
 /* The renders have their own grey backdrop; lifting and fading it leaves only the figure. */
 .mascot { flex: none; display: inline-flex; mix-blend-mode: multiply; } .mascot img { filter: brightness(1.09); mask-image: radial-gradient(closest-side, #000 82%, transparent); }
 .hero { display: flex; align-items: center; gap: 12px; margin-top: 14px; } .hero > div { flex: 1; min-width: 0; }
-.pills { display: flex; gap: 9px; }
+.pills { display: flex; gap: 9px; } .pills + .pills { margin-top: 9px; }
 .pill { flex: 1; display: flex; align-items: center; justify-content: center; gap: 9px; min-height: 54px; border: 1.5px solid transparent; box-shadow: var(--lift); font-size: 15px; font-weight: 700; }
 .pill img, .row img { width: 24px; height: 24px; flex: none; }
+.pill > span:not(.check) { min-width: 0; text-align: left; } .pill small { display: block; max-width: 86px; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 400; color: var(--dim); text-align: left; line-height: 1.3; }
 .pill[aria-expanded=true] { border-color: var(--accent); } .pill .check { color: var(--ok); }
 .panel, .row { background: var(--card); border-radius: 20px; box-shadow: var(--lift); }
 .panel { margin-top: 10px; padding: 18px 20px; display: grid; gap: 13px; }
@@ -85,6 +86,8 @@ const asking = new Set();
 /** The engine each gajae was asked for, to make a failed one again, and since when one is not ready. */
 const engines = new Map();
 const waitingSince = new Map();
+/** The Slack workspace and app of each connected gajae. */
+const teams = new Map();
 /** Why a running gajae could not be asked how it is. */
 const failures = new Map();
 const pathOf = (gajae) => `gajaes/${gajae.place}/${gajae.name}`;
@@ -201,8 +204,8 @@ async function done(node) {
 	await refresh();
 	render();
 }
-const pill = (key, label, connected, build) => {
-	const node = el("button", { type: "button", className: "pill", onclick: () => toggle(key, build) }, MARKS[label] && mark(label), label, connected && el("span", { className: "check", textContent: "✓", ariaLabel: "연결됨" }));
+const pill = (key, label, connected, build, note) => {
+	const node = el("button", { type: "button", className: "pill", onclick: () => toggle(key, build) }, MARKS[label] && mark(label), note ? el("span", {}, label, text("small", note)) : label, connected && el("span", { className: "check", textContent: "✓", ariaLabel: "연결됨" }));
 	node.setAttribute("aria-expanded", String(panel?.key === key));
 	return node;
 };
@@ -277,13 +280,17 @@ function brain(path, detail) {
 	const custom = engine === "gjc";
 	const connected = (method) => custom ? logins.some((login) => login.startsWith({ "gjc-codex": "openai-codex", "gjc-claude": "anthropic", api: "custom" }[method])) : loggedIn;
 	const status = !loggedIn ? "하나만 연결하면 돼요" : model ?? (custom ? "모델을 골라 주세요" : "로그인됨 · 기본 모델");
+	const settings = [
+		loggedIn && pill("ai:model", "모델", Boolean(model), (node) => chooseModel(node, path, model, !custom)),
+		path.startsWith("gajaes/local/") && pill("ai:engine", "엔진 바꾸기", false, (node) => chooseEngine(node, path, engine))];
 	return [heading("AI", status),
 		el("div", { className: "pills" },
 			...LOGINS[engine].map(([method, label]) => pill(`ai:${method}`, label, connected(method), again(connected(method), `${label}에 로그인돼 있어요.`, "다시 로그인", (node) => login(node, path, method, label, detail)))),
 			custom && pill("ai:api", "내 API", connected("api"), again(connected("api"), "내 API가 연결돼 있어요.", "다른 API로 바꾸기", (node) => connectApi(node, path))),
-			loggedIn && pill("ai:model", "모델", Boolean(model), (node) => chooseModel(node, path, model, !custom)),
-			path.startsWith("gajaes/local/") && pill("ai:engine", "엔진 바꾸기", false, (node) => chooseEngine(node, path, engine))),
-		...[opened("ai:")].filter(Boolean)];
+			...(custom ? [] : settings)),
+		// gjc has three accounts to choose from, which fill a row of their own.
+		custom && settings.some(Boolean) && el("div", { className: "pills" }, ...settings),
+		opened("ai:")].filter(Boolean);
 }
 
 function messengers(path, name, { platforms }) {
@@ -291,7 +298,13 @@ function messengers(path, name, { platforms }) {
 		wait(node, "초대 링크를 불러오는 중…");
 		discordNext(node, await api(`${path}/discord-links`, {}), "Discord에 연결돼 있어요.", () => discord(node, path, name).catch((error) => retry(node, error.message, () => done(node))));
 	};
-	const step = (kind, label, connect) => kind === "discord" && platforms.includes(kind) ? pill("chat:discord", label, true, invites) : pill(`chat:${kind}`, label, platforms.includes(kind), again(platforms.includes(kind), `${label}에 연결돼 있어요.`, "다시 연결", (node) => connect(node, path, name)));
+	if (platforms.includes("slack") && !teams.has(path)) {
+		// Asked once; the name only helps, so a failure is not worth a message.
+		teams.set(path, {});
+		api(`${path}/slack-info`, {}).then((info) => { teams.set(path, info); if (!panel) render(); }, () => {});
+	}
+	const step = (kind, label, connect) => platforms.includes(kind) && kind === "discord" ? pill("chat:discord", label, true, invites)
+		: platforms.includes(kind) && kind === "slack" ? pill("chat:slack", label, true, (node) => slackHome(node, path, name), teams.get(path)?.team) : pill(`chat:${kind}`, label, platforms.includes(kind), again(platforms.includes(kind), `${label}에 연결돼 있어요.`, "다시 연결", (node) => connect(node, path, name)));
 	return [heading("메신저", platforms.length ? "연결됨" : "하나만 연결하면 돼요"),
 		el("div", { className: "pills" },
 			step("slack", "Slack", slack), step("discord", "Discord", discord), step("telegram", "Telegram", telegram)),
@@ -424,24 +437,41 @@ function guide(node, { url, open, steps, kind, label, placeholder }) {
 }
 const finished = (node, message, ...actions) => node.replaceChildren(text("p", message), el("div", { className: "actions" }, ...actions, button("완료", () => done(node))));
 
+/** One gajae belongs to one workspace: its memory is one, and would mix what two companies say. */
+function slackHome(node, path, name) {
+	const { team } = teams.get(path) ?? {};
+	const step = (label, action, style) => button(label, () => action().catch((error) => retry(node, error.message, () => slackHome(node, path, name))), style);
+	node.replaceChildren(text("b", team ? `${team}에 연결돼 있어요.` : "Slack에 연결돼 있어요."),
+		el("div", { className: "actions" }, step("다시 연결", () => slack(node, path, name)), button("다른 워크스페이스로 옮기기", () => moveSlack(node, path, name, step))),
+		text("p", "다른 회사에서도 쓰려면 새 가재를 만드세요. 가재의 기억은 하나라서, 따로 두어야 이야기가 섞이지 않아요.", "dim"),
+		el("div", { className: "actions" }, button("＋ 새 가재", () => toggle("new", create))));
+}
+function moveSlack(node, path, name, step) {
+	const { team } = teams.get(path) ?? {};
+	node.replaceChildren(text("b", "다른 워크스페이스로 옮길까요?"),
+		text("p", `${team ?? "지금 워크스페이스"}에서는 더 이상 답하지 않아요. 가재의 기억은 그대로 따라가요.`, "dim"),
+		el("div", { className: "actions" }, step("옮기기", () => newSlack(node, path, name, true), "primary"), button("취소", () => slackHome(node, path, name))));
+}
 /** Goes on with the app this gajae already has; a new one is made only when there is none. */
 async function slack(node, path, name) {
 	wait(node, "Slack 앱을 확인하는 중…");
 	const next = await api(`${path}/slack-reuse`, {});
-	if (next.step === "connected") return finished(node, `같은 앱으로 다시 연결했어요. ${next.team}에서 ${name}에게 DM을 보내 보세요.`, replaceSlack(node, path, name));
+	if (next.step === "connected") return finished(node, `같은 앱으로 다시 연결했어요. ${next.team}에서 ${name}에게 DM을 보내 보세요.`);
 	if (next.step !== "approve") return await newSlack(node, path, name);
 	const approving = approveSlack(node, path, name, next.url);
 	// The app may have been deleted in Slack meanwhile; then its approval can never succeed.
 	node.append(el("div", { className: "actions" }, replaceSlack(node, path, name)));
 	await approving;
 }
-const replaceSlack = (node, path, name) => button("새 앱으로 바꾸기", () => newSlack(node, path, name).catch((error) => retry(node, error.message, () => done(node))), "quiet");
-async function newSlack(node, path, name) {
+const replaceSlack = (node, path, name) => button("새 앱으로 만들기", () => newSlack(node, path, name).catch((error) => retry(node, error.message, () => done(node))), "quiet");
+/** The saved permission makes apps in one workspace only, so another one needs its own. */
+async function newSlack(node, path, name, elsewhere = false) {
 	let copied;
 	// Creating an app is visible in the workspace, so it starts from a button, not from opening this step.
-	if (state.vault.some((entry) => entry.kind === "slack-setup"))
-		await new Promise((resolve) => node.replaceChildren(text("p", `${name} 전용 Slack 앱을 만들고 연결해요. 마지막에 허용만 누르면 돼요.`), el("div", { className: "actions" }, button("Slack에 연결", resolve, "primary"))));
-	else copied = await slackToken(node);
+	if (!elsewhere && state.vault.some((entry) => entry.kind === "slack-setup"))
+		elsewhere = await new Promise((resolve) => node.replaceChildren(text("p", `${name} 전용 Slack 앱을 만들고 연결해요. 마지막에 허용만 누르면 돼요.`), el("div", { className: "actions" }, button("Slack에 연결", () => resolve(false), "primary"), button("다른 워크스페이스에 연결", () => resolve(true), "quiet"))));
+	else elsewhere = true;
+	if (elsewhere) copied = await slackToken(node);
 	wait(node, `${name} 앱을 만드는 중…`);
 	let next = await api(`${path}/slack`, copied ? { token: copied } : {});
 	if (next.step === "token") {
@@ -452,6 +482,7 @@ async function newSlack(node, path, name) {
 	await approveSlack(node, path, name, next.url);
 }
 async function approveSlack(node, path, name, url) {
+	const before = teams.get(path)?.appId;
 	const approved = await guide(node, { url, open: "Slack에서 허용하기 ↗", kind: "slack-code", label: "허용한 뒤 열린 페이지 주소", placeholder: "https://localhost/gajae/slack?code=…", steps: [`${name} 앱이 만들어졌어요. Slack에서 허용을 누르세요.`, "연결할 수 없다는 페이지가 나오면 정상이에요. 그 페이지의 주소를 복사하세요."] });
 	if (!URL.canParse(approved.value)) throw new Error("허용한 뒤 열린 페이지의 주소 전체를 복사해 주세요.");
 	const query = new URL(approved.value).searchParams;
@@ -460,7 +491,8 @@ async function approveSlack(node, path, name, url) {
 		wait(node, "가재를 Slack에 연결하는 중…");
 		try {
 			const { team } = await api(`${path}/slack-approved`, { code: query.get("code"), state: query.get("state") });
-			finished(node, `연결됐어요. ${team}에서 ${name}에게 DM을 보내 보세요.`);
+			teams.delete(path);
+			finished(node, `연결됐어요. ${team}에서 ${name}에게 DM을 보내 보세요.${before ? " 전에 쓰던 Slack 앱은 이제 쓰지 않으니 지워도 돼요." : ""}`, before && link(`https://api.slack.com/apps/${before}/general`, "이전 앱 지우기 ↗", "button"));
 		} catch (error) { retry(node, error.message, connect); }
 	};
 	await connect();
@@ -484,6 +516,8 @@ function discordNext(node, links, message, reconnect) {
 		text("p", "서버가 없어도 돼요. 내 계정에 추가한 뒤 DM을 열고 메시지를 보내세요.", "dim"),
 		el("div", { className: "actions" }, link(links.addToAccount, "내 계정에 추가 ↗", "button primary"), link(links.openChat, "DM 열기 ↗", "button")),
 		text("b", "2. 서버에 초대하기"),
+		links.servers?.length > 0 && text("p", `들어가 있는 서버: ${links.servers.join(", ")}`),
+		text("p", "여러 서버에 초대할 수 있어요. 모든 서버가 이 가재의 기억을 함께 써요.", "dim"),
 		text("p", "서버 관리 권한이 있는 사람만 초대할 수 있어요. 잘 모르겠으면 일반 참여자로 초대하세요.", "dim"),
 		el("div", { className: "actions" }, link(links.inviteMember, "일반 참여자로 초대 (추천) ↗", "button"), link(links.inviteAdmin, "관리자로 초대 ↗", "button")),
 		text("small", "관리자는 채널과 멤버까지 바꿀 수 있어요. 가재와 대화하는 사람이 그 일을 시킬 수 있으니, 서버 관리를 맡길 때만 고르세요."),

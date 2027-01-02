@@ -137,7 +137,15 @@ export function startFleetServer(options: FleetServerOptions) {
 		{ readonly key: string; readonly app: SlackApp; finished?: Awaited<ReturnType<typeof finishSlackApp>> }
 	>();
 
-	/** Without a token from this person, now or earlier, the answer says where to get one. */
+	async function slackTokens(fleet: Fleet, name: string) {
+		const script =
+			'cd "$HOME/.gajaeway/secrets" 2>/dev/null && cat slack-bot-token slack-app-token 2>/dev/null || true';
+		const { exitCode, stdout } = await fleet.runtime.exec(name, ["sh", "-c", script]);
+		if (exitCode !== 0) throw new Error(`${name}: could not look for its Slack app`);
+		const [botToken, appToken] = stdout.split("\n");
+		return botToken && appToken ? { botToken, appToken } : undefined;
+	}
+
 	/** Connects with the app this gajae already has, so that connecting again never makes another one. */
 	async function reuseSlack(key: string, fleet: Fleet, name: string): Promise<object> {
 		const waiting = [...approvals].findLast(([, approval]) => approval.key === key);
@@ -148,20 +156,17 @@ export function startFleetServer(options: FleetServerOptions) {
 			approvals.delete(state);
 			return { step: "connected", team };
 		}
-		const script =
-			'cd "$HOME/.gajaeway/secrets" 2>/dev/null && cat slack-bot-token slack-app-token 2>/dev/null || true';
-		const { exitCode, stdout } = await fleet.runtime.exec(name, ["sh", "-c", script]);
-		if (exitCode !== 0) throw new Error(`${name}: could not look for its Slack app`);
-		const [botToken, appToken] = stdout.split("\n");
-		const team = botToken && appToken ? await slackTeam(fetcher, botToken, appToken) : undefined;
+		const tokens = await slackTokens(fleet, name);
+		const team = tokens && (await slackTeam(fetcher, tokens.botToken, tokens.appToken));
 		// Without a working app, one that was made but not approved yet is next in line.
-		if (!botToken || !appToken || team === undefined)
+		if (!tokens || team === undefined)
 			return waiting ? { step: "approve", url: waiting[1].app.approveUrl } : { step: "none" };
 		// Its owner is already recorded in the gajae and stays.
-		await fleet.connect(name, { platform: "slack", botToken, appToken });
+		await fleet.connect(name, { platform: "slack", ...tokens });
 		return { step: "connected", team };
 	}
 
+	/** Without a token from this person, now or earlier, the answer says where to get one. */
 	async function startSlack(key: string, fleet: Fleet, name: string, copied: string | undefined): Promise<object> {
 		const saved = (await vault.list()).find((entry) => entry.kind === "slack-setup");
 		const source = copied ?? (saved && (await vault.reveal(saved.id)).secret);
@@ -378,6 +383,12 @@ export function startFleetServer(options: FleetServerOptions) {
 					await chat.close();
 				}
 			}
+			case "slack-info": {
+				const tokens = await slackTokens(fleet, name);
+				const team = tokens && (await slackTeam(fetcher, tokens.botToken, tokens.appToken));
+				// An app-level token carries the id of its app, which is public.
+				return { ...(team ? { team } : {}), ...(tokens ? { appId: tokens.appToken.split("-")[2] } : {}) };
+			}
 			case "slack-reuse":
 				return await reuseSlack(key, fleet, name);
 			case "slack": {
@@ -410,7 +421,11 @@ export function startFleetServer(options: FleetServerOptions) {
 				// Only the first part of the token leaves the gajae; it is the bot's public id.
 				const script = 'cut -d. -f1 "$HOME/.gajaeway/secrets/discord-token"';
 				const { stdout } = await fleet.runtime.exec(name, ["sh", "-c", script]);
-				return discordLinks(discordIdOf(stdout.trim()));
+				// Asked from inside the gajae, so its token stays there. Without an answer the links still work.
+				const ask = `printf 'header = "Authorization: Bot %s"\\n' "$(cat "$HOME/.gajaeway/secrets/discord-token")" | curl -sf -m 10 -K - https://discord.com/api/v10/users/@me/guilds | jq -c '[.[].name]'`;
+				const guilds = await fleet.runtime.exec(name, ["sh", "-c", ask]);
+				const servers = guilds.exitCode === 0 && guilds.stdout.trim() ? { servers: JSON.parse(guilds.stdout) } : {};
+				return { ...discordLinks(discordIdOf(stdout.trim())), ...servers };
 			}
 			case "discord": {
 				const token = text(body, "token");
@@ -505,7 +520,7 @@ export function startFleetServer(options: FleetServerOptions) {
 						"cache-control": "no-store",
 						"referrer-policy": "no-referrer",
 						"content-security-policy":
-							"default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+							"default-src 'none'; img-src 'self' data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 					},
 				});
 			// Brand artwork, the same pictures the bots wear; nothing here is private.
