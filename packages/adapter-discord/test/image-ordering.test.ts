@@ -3293,7 +3293,9 @@ test("a preflight-declined image records context without preparing and retries a
 		await writeFile(outboxPath, "[]\n");
 		const adapter = gateway(
 			cursorPath,
-			async () => ({ messages: { fetch: async () => [] } }),
+			async () => ({
+				messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) },
+			}),
 			requests,
 			{},
 			async (verb, params) => {
@@ -3529,7 +3531,9 @@ test("a first-seen preflight-declined image is not acknowledged until its fence 
 		await writeFile(outboxPath, "[]\n");
 		const adapter = gateway(
 			cursorPath,
-			async () => ({ messages: { fetch: async () => [] } }),
+			async () => ({
+				messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) },
+			}),
 			requests,
 			{},
 			async (verb) => {
@@ -4019,7 +4023,9 @@ test("a context-only send that reports accepted identity replaces the declined f
 		await writeFile(outboxPath, "[]\n");
 		const adapter = gateway(
 			cursorPath,
-			async () => ({ messages: { fetch: async () => [] } }),
+			async () => ({
+				messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) },
+			}),
 			requests,
 			{},
 			async (verb) => {
@@ -4253,7 +4259,9 @@ test("a failed final declined-fence write keeps policy-change retries context-re
 		await writeFile(outboxPath, "[]\n");
 		const adapter = gateway(
 			cursorPath,
-			async () => ({ messages: { fetch: async () => [] } }),
+			async () => ({
+				messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) },
+			}),
 			requests,
 			{ [channelId]: { engagement: "open" } },
 			async (verb, params) => {
@@ -4940,7 +4948,9 @@ test("both declined dispositions full keeps retryable intent when cursor flush f
 		});
 		const adapter = gateway(
 			cursorPath,
-			async () => ({ messages: { fetch: async () => [] } }),
+			async () => ({
+				messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) },
+			}),
 			requests,
 			{ [channelId]: { engagement: "open" } },
 			async () => ({ engaged: false, turnId: null }),
@@ -5352,7 +5362,9 @@ for (const { name, error, advanceMs } of [
 			await writeFile(outboxPath, "[]\n");
 			const adapter = gateway(
 				cursorPath,
-				async () => ({ messages: { fetch: async () => [] } }),
+				async () => ({
+					messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? message : []) },
+				}),
 				requests,
 				{},
 				async (verb) => {
@@ -10392,6 +10404,295 @@ test("a first-seen preflight-declined DM persists its fence before awaiting orde
 		await rm(home, { recursive: true, force: true });
 	}
 }, 12_000);
+
+test("a delete during a declined-pending context repair suppresses stale context persistence", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-pending-delete-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-pending-delete-dm";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await writeFile(outboxPath, "[]\n");
+		await saveRecoveryCursors(cursorPath, emptyCursors());
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async () => {
+						throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+					},
+				},
+			}),
+			requests,
+			{},
+			undefined,
+			undefined,
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		const turn = deferred();
+		const live = adapter.processImage(message as never, engagement!, undefined, turn.promise);
+		await eventuallyAsync(async () => {
+			try {
+				const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+				return rows.some((row) => row.messageId === id && row.declinedPending === true);
+			} catch {
+				return false;
+			}
+		}, 4_000);
+		await bounded(adapter.invalidateImageSource(id, "image source message was deleted"));
+		turn.release();
+		expect(await bounded(live)).toBe("skip");
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(0);
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ messageId: id, channelId, completed: true, declined: true, dm: true });
+		expect(rows[0]?.declinedPending).toBeUndefined();
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("an image edit during a declined-pending context repair persists the current source instead of the stale snapshot", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-pending-edit-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-pending-edit-dm";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const stale = dmMessage(id, channelId, true);
+	const edited = { ...dmMessage(id, channelId, true), content: "fresh caption" };
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await writeFile(outboxPath, "[]\n");
+		await saveRecoveryCursors(cursorPath, emptyCursors());
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						if (singleFetchId(query) !== id) throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+						return edited;
+					},
+				},
+			}),
+			requests,
+			{},
+			undefined,
+			undefined,
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(stale as never, bot, {});
+		expect(engagement).toBeDefined();
+		const turn = deferred();
+		const live = adapter.processImage(stale as never, engagement!, undefined, turn.promise);
+		await eventuallyAsync(async () => {
+			try {
+				const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+				return rows.some((row) => row.messageId === id && row.declinedPending === true);
+			} catch {
+				return false;
+			}
+		}, 4_000);
+		await bounded(adapter.invalidateImageSource(id, "image source message was edited"));
+		turn.release();
+		expect(await bounded(live)).toBe("acked");
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		expect(sends[0]?.params.text).toContain("fresh caption");
+		expect(sends[0]?.params.text).not.toContain("describe this");
+		expect(sends[0]?.params.images).toBeUndefined();
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows[0]).toMatchObject({ messageId: id, completed: true, declined: true });
+		expect(rows[0]?.declinedPending).toBeUndefined();
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("an image removal during a declined-pending context repair does not persist the stale snapshot", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-declined-pending-removal-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-pending-removal-dm";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const stale = dmMessage(id, channelId, true);
+	const edited = { ...dmMessage(id, channelId, false), content: "fresh caption" };
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await writeFile(outboxPath, "[]\n");
+		await saveRecoveryCursors(cursorPath, emptyCursors());
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						if (singleFetchId(query) !== id) throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+						return edited;
+					},
+				},
+			}),
+			requests,
+			{},
+			undefined,
+			undefined,
+			true,
+			"unused-socket",
+			async () => {},
+			async () => ({ engaged: false }),
+		);
+		const engagement = decideInbound(stale as never, bot, {});
+		expect(engagement).toBeDefined();
+		const turn = deferred();
+		const live = adapter.processImage(stale as never, engagement!, undefined, turn.promise);
+		await eventuallyAsync(async () => {
+			try {
+				const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+				return rows.some((row) => row.messageId === id && row.declinedPending === true);
+			} catch {
+				return false;
+			}
+		}, 4_000);
+		expect(await bounded(adapter.reconcileImageSourceUpdate(edited as never))).toBe(true);
+		turn.release();
+		expect(await bounded(live)).toBe("acked");
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+		expect(sends[0]?.params.text).toContain("fresh caption");
+		expect(sends[0]?.params.text).not.toContain("describe this");
+		const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+		expect(rows[0]).toMatchObject({ messageId: id, completed: true, declined: true });
+		expect(rows[0]?.declinedPending).toBeUndefined();
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+for (const scenario of [
+	{
+		label: "delete",
+		summary: "image source message was deleted",
+		forcedDelete: true,
+	},
+	{
+		label: "edit",
+		summary: "image source message was edited",
+		forcedDelete: false,
+	},
+] as const) {
+	test(`recovery revalidates a declined context source on ${scenario.label} during history delivery`, async () => {
+		const home = await mkdtemp(join(tmpdir(), `discord-declined-recovery-${scenario.label}-`));
+		const cleanupTimers = trackTimers();
+		const cursorPath = join(home, "recovery-cursor.json");
+		const outboxPath = join(home, "image-outbox.json");
+		const channelId = `declined-recovery-${scenario.label}-guild`;
+		const now = Date.now();
+		const id = snowflakeFromTimestamp(now - 60_000);
+		const watermark = snowflakeFromTimestamp(now - 120_000);
+		const stale = {
+			id,
+			content: "stale caption",
+			author: { id: "human", username: "human", bot: false },
+			channel: { id: channelId, name: "general", isDMBased: () => false },
+			mentions: { has: () => false },
+			attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+		};
+		const edited = { ...stale, content: "fresh caption" };
+		const requests: Array<{ verb: string; params: any }> = [];
+		let adapter: ReconnectingGateway | undefined;
+		let invalidated = false;
+		const channel = {
+			messages: {
+				fetch: async (query: unknown) => {
+					const single = singleFetchId(query);
+					if (single !== undefined) {
+						if (single !== id || scenario.forcedDelete)
+							throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+						return edited;
+					}
+					const after = historyAfter(query);
+					if (after === undefined || BigInt(after) < BigInt(id)) {
+						if (!invalidated) {
+							invalidated = true;
+							await adapter!.invalidateImageSource(id, scenario.summary);
+						}
+						return [stale];
+					}
+					return [];
+				},
+			},
+		};
+		try {
+			await writeFile(
+				outboxPath,
+				JSON.stringify([
+					{
+						messageId: id,
+						channelId,
+						completed: true,
+						completedAt: now - 50_000,
+						declined: true,
+						origin: { platform: "discord", kind: "channel", conversationId: channelId },
+					},
+				]),
+			);
+			await saveRecoveryCursors(cursorPath, {
+				...emptyCursors(),
+				recoveredThrough: { [channelId]: watermark },
+				gatewayDbIdentity: "test-db",
+			});
+			adapter = gateway(
+				cursorPath,
+				async () => channel,
+				requests,
+				{ [channelId]: { engagement: "open" } },
+				async (verb) => {
+					if (verb === "gateway.status") return { database: { identity: "test-db" } };
+					return { engaged: false, turnId: null };
+				},
+				undefined,
+				true,
+				"unused-socket",
+				async () => {},
+				async () => ({ engaged: false }),
+			);
+			await bounded(adapter.recoverMissedMessages());
+			await adapter.cursorsFlushed;
+			const sends = requests.filter((entry) => entry.verb === "chat.send");
+			if (scenario.forcedDelete) {
+				expect(sends).toHaveLength(0);
+			} else {
+				expect(sends).toHaveLength(1);
+				expect(sends[0]?.params).toMatchObject({ messageId: id, engagement: { contextOnly: true } });
+				expect(sends[0]?.params.text).toContain("fresh caption");
+				expect(sends[0]?.params.text).not.toContain("stale caption");
+			}
+			const rows = JSON.parse(await readFile(outboxPath, "utf8")) as Array<Record<string, unknown>>;
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({ messageId: id, channelId, completed: true, declined: true });
+			expect(rows[0]?.declinedPending).toBeUndefined();
+		} finally {
+			cleanupTimers();
+			await rm(home, { recursive: true, force: true });
+		}
+	}, 12_000);
+}
 
 test("a first-seen DM image intent and registration survive a preflight interruption", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-preflight-persist-"));

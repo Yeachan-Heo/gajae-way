@@ -1912,7 +1912,7 @@ async function startDiscordAdapterSession(
 	// [MESSAGE POINTER] update. Partial (uncached) messages carry no author or
 	// content until fetched; fetching is what makes the edit describable.
 	discord.on("messageDelete", (message) => {
-		if (message?.id) void gateway.invalidateImageSource(message.id, "image source message was deleted");
+		if (message?.id) void gateway.invalidateImageSource(message.id, DELETED_IMAGE_SOURCE_SUMMARY);
 	});
 	discord.on("messageUpdate", (before, after) => {
 		void (async () => {
@@ -2258,6 +2258,7 @@ export type ImageOutcome = "acked" | "skip" | "unavailable";
 const IMAGE_INTENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /** Bounded pre-intent admission attempts before releasing ordered ingress. */
 const MAX_IMAGE_ADMISSION_FAILURES = 3;
+const DELETED_IMAGE_SOURCE_SUMMARY = "image source message was deleted";
 const RESOLVED_TURN: Promise<void> = Promise.resolve();
 
 function isValidChatHistorySnapshot(value: unknown): value is readonly ChatHistoryEntry[] {
@@ -2450,9 +2451,10 @@ export class ReconnectingGateway {
 	readonly #liveImageIds = new Set<string>();
 	/**
 	 * Synchronous delete/edit fence for an owner that is still admitting its first
-	 * intent. The journal cannot hold the fence (the row may not exist yet), so it
-	 * lives in memory until the terminal row is durable; it never creates state for
-	 * an unrelated non-image message because only an active image owner is fenced.
+	 * intent or awaiting a declined-context repair. The journal cannot hold the
+	 * fence (the row may not exist yet or is already a completed pending row), so it
+	 * lives in memory until the terminal or finalized row is durable; it never creates
+	 * state for an unrelated non-image message because only an active image owner is fenced.
 	 */
 	readonly #imageSourceFences = new Map<string, string>();
 	readonly #blockedRecoveryChannels = new Set<string>();
@@ -3443,7 +3445,10 @@ export class ReconnectingGateway {
 			// Load the cursor store before recording the context failure so its firstAt
 			// attempt clock is durable even while outbox marker writes keep failing.
 			await this.ensureCursors();
-			const recorded = await this.recordDeclinedImageContext(message, origin, engagement);
+			const source = await this.resolveDeclinedContextSource(message, entry.channelId ?? origin.conversationId);
+			if (source.status === "unavailable") return undefined;
+			if (source.status === "deleted") return marked;
+			const recorded = await this.recordDeclinedImageContext(source.message, origin, engagement);
 			if (recorded === "accepted") return "accepted";
 			if (recorded === "recorded") {
 				await this.ensureCursors();
@@ -3551,9 +3556,40 @@ export class ReconnectingGateway {
 					return "unavailable";
 				}
 				if (marked === "expired") await this.cursorsFlushed;
-				const recorded = await this.recordDeclinedImageContext(message, fallbackOrigin, engagement);
+				const source = await this.resolveDeclinedContextSource(message, channelId);
+				if (source.status === "unavailable" && !(await this.declinedRevalidationExpired(message.id, channelId)))
+					return "unavailable";
+				if (source.status !== "current") {
+					// The source was deleted or could not be revalidated before its deadline;
+					// never persist the captured snapshot. Settle local evidence so ingress can move on.
+					if (disposition?.completed === true) {
+						await this.#imageOutbox.put(this.declinedImageFence(disposition, message, sourceOrigin, channelId, false));
+					}
+					this.forgetAttempts(message.id);
+					this.#preflightDeclinedIds.delete(message.id);
+					this.#imageSourceFences.delete(message.id);
+					this.#acceptThreadRoot(message.id);
+					this.#joinedThreadHistory.delete(message.id);
+					this.releaseImageWaiters(message.id);
+					if (
+						entry !== undefined &&
+						entry.completed !== true &&
+						entry.terminal !== true &&
+						entry.preflight !== undefined
+					) {
+						try {
+							await this.#imageOutbox.remove(message.id);
+						} catch {
+							console.error(
+								`Discord declined image placeholder cleanup failed message=${message.id}; keeping it for retry.`,
+							);
+						}
+					}
+					return "skip";
+				}
+				const recorded = await this.recordDeclinedImageContext(source.message, fallbackOrigin, engagement);
 				if (recorded === "accepted") {
-					return await this.completeAcceptedImage(entry ?? disposition, message, sourceOrigin, channelId);
+					return await this.completeAcceptedImage(entry ?? disposition, source.message, sourceOrigin, channelId);
 				}
 				if (recorded === "unavailable") {
 					const ledger = this.#cursors?.attempts[message.id];
@@ -3591,9 +3627,24 @@ export class ReconnectingGateway {
 			}
 			if (!disposition) return "unavailable";
 			const declinedOrigin = disposition.origin ?? sourceOrigin;
-			const recorded = await this.recordDeclinedImageContext(message, declinedOrigin, engagement);
+			const source = await this.resolveDeclinedContextSource(message, channelId);
+			if (source.status === "unavailable" && !(await this.declinedRevalidationExpired(message.id, channelId)))
+				return "unavailable";
+			if (source.status !== "current") {
+				// Keep the completed declined fence so recovery still dedupes the id, but drop
+				// the pending marker without persisting context for the deleted or unrevalidated source.
+				await this.#imageOutbox.put(this.declinedImageFence(disposition, message, sourceOrigin, channelId, false));
+				this.forgetAttempts(message.id);
+				this.#preflightDeclinedIds.delete(message.id);
+				this.#imageSourceFences.delete(message.id);
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				this.releaseImageWaiters(message.id);
+				return "skip";
+			}
+			const recorded = await this.recordDeclinedImageContext(source.message, declinedOrigin, engagement);
 			if (recorded === "accepted") {
-				return await this.completeAcceptedImage(disposition, message, sourceOrigin, channelId);
+				return await this.completeAcceptedImage(disposition, source.message, sourceOrigin, channelId);
 			}
 			if (recorded === "unavailable") {
 				// Bounded like any other image send (definitive refusals, then 24 hours);
@@ -3602,13 +3653,13 @@ export class ReconnectingGateway {
 				const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
 				if ((ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS) {
 					const summary = `declined image context refused: ${ledger?.summary ?? "terminal rejection"}`;
-					if (!(await this.abandonDeclinedImageContext(disposition, message, sourceOrigin, channelId, summary)))
+					if (!(await this.abandonDeclinedImageContext(disposition, source.message, sourceOrigin, channelId, summary)))
 						return "unavailable";
 					return "skip";
 				}
 				return "unavailable";
 			}
-			await this.#imageOutbox.put(this.declinedImageFence(disposition, message, sourceOrigin, channelId, false));
+			await this.#imageOutbox.put(this.declinedImageFence(disposition, source.message, sourceOrigin, channelId, false));
 		} catch (error) {
 			if (error instanceof ImageOutboxClosedError) return "unavailable";
 			console.error(
@@ -3628,6 +3679,36 @@ export class ReconnectingGateway {
 		this.#acceptThreadRoot(message.id);
 		this.#joinedThreadHistory.delete(message.id);
 		return "acked";
+	}
+
+	/**
+	 * Revalidate a pending declined-context source immediately before persisting its
+	 * body. A delete/edit delivered while ordering or cursor work waited is preserved
+	 * in the source fence: a deleted source must not persist the captured snapshot, and
+	 * an edited source contributes its current body rather than the stale capture.
+	 */
+	private async resolveDeclinedContextSource(
+		message: DiscordInboundMessage,
+		channelId: string,
+	): Promise<
+		| { readonly status: "current"; readonly message: DiscordInboundMessage }
+		| { readonly status: "deleted" }
+		| { readonly status: "unavailable" }
+	> {
+		if (this.#imageSourceFences.get(message.id) === DELETED_IMAGE_SOURCE_SUMMARY) return { status: "deleted" };
+		const fetched = await this.fetchImageSource(channelId, message.id, true);
+		if (!("message" in fetched)) return fetched.outcome === "gone" ? { status: "deleted" } : { status: "unavailable" };
+		if (this.#imageSourceFences.get(message.id) === DELETED_IMAGE_SOURCE_SUMMARY) return { status: "deleted" };
+		return { status: "current", message: fetched.message };
+	}
+
+	/** Bound repeated source-revalidation failures on a pending declined-context repair. */
+	private async declinedRevalidationExpired(messageId: string, channelId: string): Promise<boolean> {
+		this.noteAttempt(messageId, channelId, "retryable", "declined image source revalidation unavailable");
+		this.flushCursors();
+		const ledger = this.#cursors?.attempts[messageId];
+		const failingForMs = ledger?.firstAt === undefined ? 0 : Date.now() - ledger.firstAt;
+		return (ledger?.terminalAttempts ?? 0) >= RECOVERY_MAX_ATTEMPTS || failingForMs >= IMAGE_INTENT_MAX_AGE_MS;
 	}
 
 	/**
@@ -3724,6 +3805,7 @@ export class ReconnectingGateway {
 		if (entry.declinedPending !== true && entry.restoredContextPending !== true) return true;
 		try {
 			await this.#imageOutbox.put(this.declinedImageFence(entry, message, fallbackOrigin, fallbackChannelId, false));
+			this.#imageSourceFences.delete(entry.messageId);
 			this.releaseImageWaiters(entry.messageId);
 			return true;
 		} catch (error) {
@@ -3981,10 +4063,14 @@ export class ReconnectingGateway {
 		// terminal row stops every later replay and no bytes have been downloaded yet.
 		const admissionFence = this.#imageSourceFences.get(message.id);
 		if (admissionFence) {
-			// Final evidence already means no send is possible; never rewrite it into a
-			// terminal row merely because the fence's own lookup failed transiently.
-			if (entry.completed || entry.terminal) this.#imageSourceFences.delete(message.id);
-			else return this.terminateImage(entry, admissionFence);
+			// A pending declined fence is already completed evidence whose context repair
+			// still owes revalidation; keep its invalidation through to that repair.
+			if (!isDeclinedContextPendingImage(entry)) {
+				// Final evidence already means no send is possible; never rewrite it into a
+				// terminal row merely because the fence's own lookup failed transiently.
+				if (entry.completed || entry.terminal) this.#imageSourceFences.delete(message.id);
+				else return this.terminateImage(entry, admissionFence);
+			}
 		}
 		// A pending declined disposition is authoritative even if policy now engages or
 		// the source was edited: finish its context repair before any image work.
@@ -4674,6 +4760,7 @@ export class ReconnectingGateway {
 
 	private resolveDeclinedPendingFence(messageId: string): void {
 		this.forgetAttempts(messageId);
+		this.#imageSourceFences.delete(messageId);
 		this.#acceptThreadRoot(messageId);
 		this.#joinedThreadHistory.delete(messageId);
 		this.releaseImageWaiters(messageId);
@@ -4824,6 +4911,10 @@ export class ReconnectingGateway {
 			return true;
 		}
 		if (entry.completed || entry.terminal) {
+			if (isDeclinedContextPendingImage(entry)) {
+				this.#imageSourceFences.set(message.id, summary);
+				return true;
+			}
 			this.#imageSourceFences.delete(message.id);
 			return false;
 		}
@@ -4849,6 +4940,7 @@ export class ReconnectingGateway {
 		try {
 			const entry = await this.#imageOutbox.get(messageId);
 			if (entry && !entry.completed && !entry.terminal) await this.terminateImage(entry, summary);
+			else if (entry && isDeclinedContextPendingImage(entry)) this.#imageSourceFences.set(messageId, summary);
 			else if (entry?.completed || entry?.terminal) this.#imageSourceFences.delete(messageId);
 		} catch {
 			// A store failure is retried by recovery; the synchronous fence stays so an
@@ -4860,6 +4952,7 @@ export class ReconnectingGateway {
 	private cleanupImageState(id: string): void {
 		this.#imageAdmissionFailures.delete(id);
 		this.#preflightDeclinedIds.delete(id);
+		this.#imageSourceFences.delete(id);
 		this.#liveImageIds.delete(id);
 		const timer = this.#imageRetries.get(id);
 		if (timer) clearTimeout(timer);
@@ -6285,10 +6378,33 @@ export class ReconnectingGateway {
 				this.#joinedThreadHistory.delete(message.id);
 				return "skip";
 			}
-			const declinedText = describeInboundBody(message);
-			if (declinedText === "") {
+			const source = await this.resolveDeclinedContextSource(message, channelId);
+			if (
+				source.status === "unavailable" &&
+				!(await this.declinedRevalidationExpired(message.id, pendingImage.channelId))
+			)
+				return "unavailable";
+			if (source.status !== "current") {
 				if (!(await this.finalizeDeclinedImageFence(pendingImage, message, pendingImage.origin ?? origin, channelId)))
 					return "unavailable";
+				this.forgetAttempts(message.id);
+				this.#acceptThreadRoot(message.id);
+				this.#joinedThreadHistory.delete(message.id);
+				return "skip";
+			}
+			const currentMessage = source.message;
+			const declinedText = describeInboundBody(currentMessage);
+			if (declinedText === "") {
+				if (
+					!(await this.finalizeDeclinedImageFence(
+						pendingImage,
+						currentMessage,
+						pendingImage.origin ?? origin,
+						channelId,
+					))
+				)
+					return "unavailable";
+				this.forgetAttempts(message.id);
 				this.#acceptThreadRoot(message.id);
 				this.#joinedThreadHistory.delete(message.id);
 				return "skip";
@@ -6300,7 +6416,7 @@ export class ReconnectingGateway {
 				if (
 					!(await this.abandonDeclinedImageContext(
 						pendingImage,
-						message,
+						currentMessage,
 						pendingImage.origin ?? origin,
 						channelId,
 						summary,
@@ -6313,7 +6429,7 @@ export class ReconnectingGateway {
 			// gateway wrote before returning engaged=false. Rebuild that ledger through
 			// the idempotent context-only ingestion path, never as an engaged turn.
 			const result = await this.requestRecovered(
-				message.id,
+				currentMessage.id,
 				pendingImage.origin ?? origin,
 				declinedText,
 				{
@@ -6333,7 +6449,7 @@ export class ReconnectingGateway {
 					if (
 						await this.abandonDeclinedImageContext(
 							pendingImage,
-							message,
+							currentMessage,
 							pendingImage.origin ?? origin,
 							channelId,
 							summary,
@@ -6347,7 +6463,7 @@ export class ReconnectingGateway {
 			if (result.verdict === "acked" && result.duplicate === true) {
 				const accepted = await this.completeAcceptedImage(
 					pendingImage,
-					message,
+					currentMessage,
 					pendingImage.origin ?? origin,
 					channelId,
 				);
@@ -6360,7 +6476,9 @@ export class ReconnectingGateway {
 				this.#joinedThreadHistory.delete(message.id);
 				return "skip";
 			}
-			if (!(await this.finalizeDeclinedImageFence(pendingImage, message, pendingImage.origin ?? origin, channelId))) {
+			if (
+				!(await this.finalizeDeclinedImageFence(pendingImage, currentMessage, pendingImage.origin ?? origin, channelId))
+			) {
 				this.#releaseUnrecoverableThreadRoot(message.id, "retryable");
 				return "unavailable";
 			}
