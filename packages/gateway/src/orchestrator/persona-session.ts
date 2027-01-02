@@ -298,6 +298,9 @@ const MAX_PRESET_FAILURE_ATTEMPTS = 3;
 
 class SendTurnNoLongerBoundError extends Error {}
 
+/** A scheduled usage-limit resume was cancelled because human input arrived before send. */
+class ScheduledResumeCancelledError extends Error {}
+
 /** The steer row or its source lane was fenced before the transport write. */
 class SteerEffectFencedError extends Error {}
 
@@ -2555,8 +2558,9 @@ export class PersonaSessionManager {
 		if (!this.port.stopTurn) return "unsupported";
 		const actor = this.#actor(originKey);
 		// Taken now, not when the mailbox gets to it: a message sent after `/stop` is not what it stops.
-		const requestedAt = new Date(this.#now()).toISOString();
-		return (await actor.enqueue(async () => await actor.stopTurn(requestedAt))) ?? "not_running";
+		// Rowid is strictly ordered ingress; a wall-clock timestamp can collide with a later message.
+		const ingressBoundary = this.#database.inbox.ingressPosition(originKey);
+		return (await actor.enqueue(async () => await actor.stopTurn(ingressBoundary))) ?? "not_running";
 	}
 
 	/** Publish the default for future binds and resume inherited model-refusal holds. */
@@ -3865,7 +3869,7 @@ class OriginActor {
 		for (const retired of [...this.#retired.values()]) await this.#reconcileBound(retired);
 	}
 
-	async stopTurn(requestedAt: string): Promise<StopTurnOutcome | "dropped" | "resume_cancelled"> {
+	async stopTurn(ingressBoundary: number): Promise<StopTurnOutcome | "dropped" | "resume_cancelled"> {
 		const resumeCancelled = this.#cancelLimitResume("stop");
 		let outcome: StopTurnOutcome = "not_running";
 		// A turn `/new` retired can still be working, and it is just as much what the person means.
@@ -3892,7 +3896,7 @@ class OriginActor {
 			if (result === "stopping" || (result === "stopped" && outcome === "not_running")) outcome = result;
 		}
 		if (outcome !== "not_running") return outcome;
-		if (!this.#current && (await this.#dropWaiting(requestedAt))) return "dropped";
+		if (!this.#current && (await this.#dropWaiting(ingressBoundary))) return "dropped";
 		return resumeCancelled ? "resume_cancelled" : outcome;
 	}
 
@@ -3901,10 +3905,10 @@ class OriginActor {
 	 * slot or a breaker pause. It would start after the person was told that
 	 * nothing is running, so it is discarded as `/new` would discard it.
 	 */
-	async #dropWaiting(requestedAt: string): Promise<boolean> {
+	async #dropWaiting(ingressBoundary: number): Promise<boolean> {
 		const { database } = this.#manager;
 		const dropped = database.transaction((tx) => {
-			const ids = database.inbox.discardBefore(tx, this.originKey, requestedAt);
+			const ids = database.inbox.discardBeforeIngress(tx, this.originKey, ingressBoundary);
 			for (const messageId of ids) clearSubmissionRetryMeta(database, this.originKey, messageId);
 			// Consumed, so the next prompt does not offer the stopped request as unread.
 			database.inbox.contextConsume(tx, ids);
@@ -3946,6 +3950,30 @@ class OriginActor {
 			`limit_resume_scheduled origin=${this.originKey} opRef=${resume.opRef} attempt=${resume.attempt}/${MAX_LIMIT_RESUMES} dueAt=${new Date(dueAtMs).toISOString()}`,
 		);
 		return dueAtMs;
+	}
+
+	/**
+	 * Cancels a queued due resume when the opt-in is disabled. The row can exist
+	 * after a crash between converting the schedule and sending it, when no
+	 * schedule metadata remains for the disabled check to find.
+	 */
+	#cancelDisabledLimitResumes(): void {
+		if (this.#manager.resumeAfterLimit) return;
+		const { database } = this.#manager;
+		const key = limitResumeKey(this.originKey);
+		if (database.core.metaGet(key) !== undefined) {
+			this.#cancelLimitResume("disabled");
+			return;
+		}
+		if (database.inbox.queuedLimitResumes(this.originKey).length === 0) return;
+		const ids = database.transaction((tx) => {
+			const queued = database.inbox.discardQueuedLimitResumes(tx, this.originKey);
+			for (const messageId of queued) clearSubmissionRetryMeta(database, this.originKey, messageId);
+			return queued;
+		});
+		if (ids.length === 0) return;
+		this.#manager.log(`limit_resume_cancelled origin=${this.originKey} reason=disabled queued=${ids.length}`);
+		void this.#manager.discardInbound(ids).catch(() => {});
 	}
 
 	/** Cancels a resume that is scheduled, or due and queued but not started. */
@@ -4181,6 +4209,7 @@ class OriginActor {
 	async recover(sourcesAlreadyReconciled = false): Promise<void> {
 		this.#recoveryScanned = true;
 		if (!sourcesAlreadyReconciled) this.#manager.database.reconcileLaneReportSources();
+		this.#cancelDisabledLimitResumes();
 		await this.#replayPendingAutonomousCompletion();
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
@@ -5621,6 +5650,7 @@ class OriginActor {
 		)
 			return;
 		if (this.#manager.deferLegacyDiscordRootAdmission(this.originKey)) return;
+		this.#cancelDisabledLimitResumes();
 		if (this.#modelRefusalPaused) {
 			const pending = this.#manager.database.inbox.pendingOldest(this.originKey);
 			if (pending) {
@@ -5673,6 +5703,8 @@ class OriginActor {
 			if (!refreshed) return;
 			trigger = refreshed;
 		}
+		const scheduledLimitResume = trigger.source === "lane_report" && limitResumeAttempt(trigger.message_id) > 0;
+		let cancelledResumeIds: readonly string[] = [];
 		const breakerUntil = this.#turnFailureBreakerUntilMs;
 		if (breakerUntil !== undefined) {
 			const remaining = breakerUntil - this.#manager.now();
@@ -6097,9 +6129,32 @@ class OriginActor {
 				...(lifecycle.sendModelFallback ? { model: lifecycle.sendModelFallback } : {}),
 				beforeWrite: () => {
 					// The exact frame is already validated; persist intent and context before it can land.
+					const contextMessageIds = [...(lifecycle.contextMessageIds ?? [])];
+					if (scheduledLimitResume) {
+						const outcome = this.#manager.database.transaction((tx) => {
+							// Human input committed before this boundary cancels the unsubmitted resume.
+							if (this.#manager.database.inbox.pendingPlatform(this.originKey).some(isHumanSteer)) {
+								this.#manager.database.inbox.turnRequeue(tx, opRef);
+								const ids = this.#manager.database.inbox.discardQueuedLimitResumes(tx, this.originKey);
+								for (const messageId of ids)
+									clearSubmissionRetryMeta(this.#manager.database, this.originKey, messageId);
+								this.#manager.database.core.metaDelete(limitResumeKey(this.originKey));
+								return { kind: "human" as const, ids };
+							}
+							return this.#manager.database.markSendAttempted(tx, opRef, contextMessageIds)
+								? { kind: "sent" as const }
+								: { kind: "unbound" as const };
+						});
+						if (outcome.kind === "unbound") throw new SendTurnNoLongerBoundError();
+						if (outcome.kind === "human") {
+							cancelledResumeIds = outcome.ids;
+							throw new ScheduledResumeCancelledError();
+						}
+						return;
+					}
 					if (
 						!this.#manager.database.transaction((tx) =>
-							this.#manager.database.markSendAttempted(tx, opRef, [...(lifecycle.contextMessageIds ?? [])]),
+							this.#manager.database.markSendAttempted(tx, opRef, contextMessageIds),
 						)
 					)
 						throw new SendTurnNoLongerBoundError();
@@ -6136,6 +6191,16 @@ class OriginActor {
 			this.#bindEpochPoisoned = false;
 			this.#clearBindWedgeProbe();
 		} catch (error) {
+			if (error instanceof ScheduledResumeCancelledError) {
+				this.#current = undefined;
+				this.#state = "idle";
+				await tail.close();
+				if (cancelledResumeIds.length > 0) await this.#manager.discardInbound(cancelledResumeIds);
+				await this.#notifyReleased(current);
+				this.#manager.log(`limit_resume_cancelled origin=${this.originKey} opRef=${opRef} reason=new_message`);
+				await this.#dispatchNext();
+				return;
+			}
 			if (error instanceof SendTurnNoLongerBoundError) {
 				this.#current = undefined;
 				this.#state = "idle";

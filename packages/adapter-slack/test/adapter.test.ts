@@ -3365,3 +3365,59 @@ test("Slack saves opted-in files only for messages the gateway would answer", as
 		await rm(inboundFilesDir, { recursive: true, force: true });
 	}
 });
+
+test("Slack removes newly saved files when the authoritative send declines admission", async () => {
+	const { readdir, rm } = await import("node:fs/promises");
+	const inboundFilesDir = join(tmpdir(), `slack-files-declined-${crypto.randomUUID()}`);
+	let downloads = 0;
+	let engaged = true;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			inboundFilesDir,
+			fileFetch: (async () => {
+				downloads++;
+				return new Response("hello");
+			}) as unknown as typeof fetch,
+		},
+	);
+	f.client.request = (async <T>(verb: string, params?: unknown): Promise<T> => {
+		f.client.requests.push({ verb, params });
+		if (verb === "chat.send") return { engaged, turnId: engaged ? "turn" : null } as T;
+		return { engaged: true, turnId: "turn" } as T;
+	}) as typeof f.client.request;
+	const first = {
+		id: "F0000001",
+		name: "one.txt",
+		mimetype: "text/plain",
+		size: 5,
+		url_private: "https://files.slack.com/one.txt",
+	};
+	const second = {
+		id: "F0000002",
+		name: "two.txt",
+		mimetype: "text/plain",
+		size: 5,
+		url_private: "https://files.slack.com/two.txt",
+	};
+	try {
+		await f.event({ ...inbound({ ts: "1700000100.000001", text: "keep", files: [first] }) });
+		await flush();
+		expect(await readdir(join(inboundFilesDir, "F0000001"))).toEqual(["one.txt"]);
+
+		engaged = false;
+		await f.event({ ...inbound({ ts: "1700000101.000001", text: "reuse", files: [first] }) });
+		await flush();
+		expect(downloads).toBe(1);
+		expect(await readdir(join(inboundFilesDir, "F0000001"))).toEqual(["one.txt"]);
+
+		await f.event({ ...inbound({ ts: "1700000102.000001", text: "declined", files: [second] }) });
+		await flush();
+		expect(downloads).toBe(2);
+		expect(await readdir(inboundFilesDir)).toEqual(["F0000001"]);
+	} finally {
+		f.socket.stop();
+		await rm(inboundFilesDir, { recursive: true, force: true });
+	}
+});

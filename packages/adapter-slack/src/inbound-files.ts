@@ -77,8 +77,20 @@ export class SlackInboundFiles {
 		files: readonly SlackFileLike[] | null | undefined,
 		options: { readonly retryBudget?: boolean } = {},
 	): Promise<string[]> {
+		return (await this.saveDetailed(files, options)).lines;
+	}
+
+	/**
+	 * Saves files and reports which ids this call actually wrote, so a send the
+	 * gateway declines can remove only files that no accepted message owns.
+	 */
+	async saveDetailed(
+		files: readonly SlackFileLike[] | null | undefined,
+		options: { readonly retryBudget?: boolean } = {},
+	): Promise<{ readonly lines: string[]; readonly savedIds: readonly string[] }> {
 		const selected = selectFiles(files);
 		const lines = new Map<SlackFileLike, string>();
+		const savedIds = new Set<string>();
 		const missing: SlackFileLike[] = [];
 		for (const file of selected) {
 			const existing = await this.#existing(file);
@@ -91,7 +103,11 @@ export class SlackInboundFiles {
 				await this.#budget.run(async () => {
 					const signal = AbortSignal.timeout(this.options.timeoutMs ?? DOWNLOAD_TIMEOUT_MS);
 					// One at a time: ten parallel 50 MB downloads are not worth the seconds saved.
-					for (const file of missing) lines.set(file, await this.#saveOne(file, signal));
+					for (const file of missing) {
+						const outcome = await this.#saveOne(file, signal);
+						lines.set(file, outcome.line);
+						if (outcome.saved && typeof file.id === "string") savedIds.add(file.id);
+					}
 				});
 			} catch (error) {
 				if (!(error instanceof ImagePreparationBudgetError) || options.retryBudget) throw error;
@@ -99,7 +115,15 @@ export class SlackInboundFiles {
 				for (const file of missing) lines.set(file, refusedLine(file, "too many downloads, send it again in a minute"));
 			}
 		}
-		return selected.map((file) => lines.get(file) as string);
+		return { lines: selected.map((file) => lines.get(file) as string), savedIds: [...savedIds] };
+	}
+
+	/** Removes files this send newly wrote after the gateway declined admission. */
+	async discardSaved(fileIds: readonly string[]): Promise<void> {
+		for (const id of new Set(fileIds)) {
+			if (!FILE_ID.test(id)) continue;
+			await rm(join(this.options.directory, id), { recursive: true, force: true }).catch(() => {});
+		}
 	}
 
 	/**
@@ -181,7 +205,10 @@ export class SlackInboundFiles {
 		return join(this.options.directory, file.id as string, safeName(file));
 	}
 
-	async #saveOne(file: SlackFileLike, signal: AbortSignal): Promise<string> {
+	async #saveOne(
+		file: SlackFileLike,
+		signal: AbortSignal,
+	): Promise<{ readonly line: string; readonly saved: boolean }> {
 		let release: (() => void) | undefined;
 		try {
 			if (typeof file.size === "number" && file.size > this.#maxFileBytes) throw this.#tooLarge();
@@ -204,7 +231,7 @@ export class SlackInboundFiles {
 				await rmdir(directory).catch(() => {});
 				throw error;
 			}
-			return savedLine(file, path);
+			return { line: savedLine(file, path), saved: true };
 		} catch (error) {
 			const reason =
 				error instanceof IntakeRefusal
@@ -213,7 +240,7 @@ export class SlackInboundFiles {
 						? "the download timed out"
 						: "the download failed";
 			this.options.log?.(`Slack inbound file ${file.id} not saved: ${reason}`);
-			return refusedLine(file, reason);
+			return { line: refusedLine(file, reason), saved: false };
 		} finally {
 			release?.();
 		}

@@ -1344,16 +1344,24 @@ export async function startSlackAdapter(
 		// Retention must also hold for an adapter that receives no further files.
 		setInterval(() => void inboundFiles.sweep(), INBOUND_FILE_SWEEP_INTERVAL_MS).unref();
 	}
+	type SavedInboundFiles = { readonly lines: readonly string[]; readonly newlySavedIds: readonly string[] };
+	const noSavedFiles: SavedInboundFiles = { lines: [], newlySavedIds: [] };
 	/** Lines naming the saved files, or none when the gateway would not answer this message anyway. */
 	const saveInboundFiles = async (
 		message: SlackInboundMessage,
 		origin: OriginRef,
 		engagement: EngagementContext,
 		retryBudget: boolean,
-	): Promise<readonly string[]> => {
-		if (!inboundFiles || !SlackInboundFiles.wants(message.files)) return [];
-		if (!(await gateway.wouldEngage(origin, engagement))) return [];
-		return inboundFiles.save(message.files, { retryBudget });
+	): Promise<SavedInboundFiles> => {
+		if (!inboundFiles || !SlackInboundFiles.wants(message.files)) return noSavedFiles;
+		if (!(await gateway.wouldEngage(origin, engagement))) return noSavedFiles;
+		const saved = await inboundFiles.saveDetailed(message.files, { retryBudget });
+		return { lines: saved.lines, newlySavedIds: saved.savedIds };
+	};
+	/** A declined authoritative send must not leave files this message newly wrote. */
+	const discardDeclinedSaved = async (result: RecoveredSend, saved: SavedInboundFiles): Promise<void> => {
+		if (result.verdict !== "acked" || result.result?.engaged === true || saved.newlySavedIds.length === 0) return;
+		await inboundFiles?.discardSaved(saved.newlySavedIds);
 	};
 	const prepareVoiceInbound = async (
 		message: SlackInboundMessage,
@@ -1669,15 +1677,17 @@ export async function startSlackAdapter(
 							prepared = await prepareImages(message.files);
 							const spoken = await prepareVoiceInbound(message, rendered, command, origin, engagement);
 							voice = spoken.voice;
-							return gateway.requestRecovered(
+							const result = await gateway.requestRecovered(
 								messageId,
 								origin,
-								[spoken.text, ...saved].join("\n"),
+								[spoken.text, ...saved.lines].join("\n"),
 								engagement,
 								timestamp(message.ts),
 								prepared.images,
 								voice,
 							);
+							await discardDeclinedSaved(result, saved);
+							return result;
 						},
 						true,
 					);
@@ -1834,7 +1844,7 @@ export async function startSlackAdapter(
 			// watched get answered hours ago (live, 2026-09-17).
 			try {
 				sent = await gateway.requestPrepared(messageId, async () => {
-					const saved = stale ? [] : await saveInboundFiles(message, origin, engagement, true);
+					const saved = stale ? noSavedFiles : await saveInboundFiles(message, origin, engagement, true);
 					prepared = await prepareImages(message.files);
 					let outbound = text;
 					if (mayStillArriveLive) {
@@ -1842,15 +1852,17 @@ export async function startSlackAdapter(
 						outbound = spoken.text;
 						voice = spoken.voice;
 					}
-					return gateway.requestRecovered(
+					const result = await gateway.requestRecovered(
 						messageId,
 						origin,
-						[outbound, ...saved].join("\n"),
+						[outbound, ...saved.lines].join("\n"),
 						stale ? { ...engagement, contextOnly: true } : engagement,
 						timestamp(message.ts),
 						prepared.images,
 						voice,
 					);
+					await discardDeclinedSaved(result, saved);
+					return result;
 				});
 			} catch (error) {
 				log.error("Slack recovery image input preparation failed; chat.send was not dispatched.");

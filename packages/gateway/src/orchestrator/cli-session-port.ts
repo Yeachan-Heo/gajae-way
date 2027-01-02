@@ -68,6 +68,13 @@ import type {
 	TailHandle,
 	TurnCorrelation,
 } from "./tail-runner";
+import {
+	type DescendantControl,
+	systemDescendantControl,
+	TURN_MARK_ENV,
+	TurnDescendants,
+	turnMark,
+} from "./turn-descendants";
 
 export type CliProducerEnvValue =
 	| { readonly outcome: "found"; readonly value: string }
@@ -99,6 +106,8 @@ export interface CliProcessControl {
 	 * unresolved instead of signalling by PID.
 	 */
 	openOwnershipHandle(pid: number): CliProcessHandle | undefined;
+	/** Finds and ends what a stopped turn started. Without it only the CLI process itself is ended. */
+	readonly descendants?: DescendantControl;
 }
 
 /**
@@ -175,6 +184,8 @@ interface CliOperationRecord {
 	errorPhase?: string;
 	/** A person stopped this turn: however its process ends short of a reply, that is why. */
 	stopRequested?: boolean;
+	/** Set with `stopRequested`: the turn has not stopped while any of these still runs. */
+	descendants?: TurnDescendants;
 	usageLimit?: UsageLimit;
 	contextUsage?: SessionContextUsage;
 	readonly completion: Promise<void>;
@@ -277,6 +288,8 @@ interface ProducerFence {
 	/** Live child handle whose `exited` promise confirms its own exit. */
 	readonly child?: CliSpawnedProcess;
 	childExited?: boolean;
+	/** Set for a stopped turn: the fence holds until these have ended as well. */
+	descendants?: TurnDescendants;
 	identity?: string;
 	command?: string;
 	unresolvedReason?: string;
@@ -375,7 +388,21 @@ const defaultCliProcessControl: CliProcessControl = {
 	openOwnershipHandle(pid) {
 		return openProcessOwnershipHandle(pid);
 	},
+	descendants: systemDescendantControl,
 };
+
+/**
+ * Ends what a turn stopped before this gateway started has left behind. Only a
+ * stopped turn: a server that an agent started on purpose outlives its turn.
+ */
+async function endPersistedDescendants(
+	record: PersistedCliOperation,
+	context: PersistedProducerFenceContext,
+): Promise<boolean> {
+	const control = context.processControl.descendants;
+	if (!record.stopRequested || record.producerToken === undefined || !control) return true;
+	return await new TurnDescendants(control, turnMark(record.producerToken), context.now, context.sleep).end();
+}
 
 async function signalProducerThroughHandle(
 	handle: CliProcessHandle,
@@ -568,7 +595,9 @@ export async function fencePriorCliProducers(
 			if (!record || !persistedOperationNeedsProducerFence(record)) continue;
 			if (record.pid === undefined) continue;
 			inspected += 1;
-			const result = await fencePersistedCliProducer(engine, record, context);
+			let result = await fencePersistedCliProducer(engine, record, context);
+			if (result.outcome !== "unresolved" && !(await endPersistedDescendants(record, context)))
+				result = { outcome: "unresolved", reason: "descendants_running" };
 			if (result.outcome === "terminated" || result.outcome === "gone") {
 				if (result.outcome === "terminated") stopped += 1;
 				continue;
@@ -1419,6 +1448,8 @@ export class CliSessionPort implements SessionPort {
 			record.stopRequested = previous;
 			throw error;
 		}
+		const child = this.#activeTurns.get(input.sessionId)?.child;
+		await this.#holdDescendants(record, child);
 		// The session runs one turn at a time, so its process is this turn's. The
 		// guard covers a turn that ended while recovery or ownership was checked.
 		const result = await this.terminateHost({
@@ -1428,7 +1459,8 @@ export class CliSessionPort implements SessionPort {
 		});
 		if (result.outcome === "refused" || (result.outcome === "already_gone" && record.status === "terminal_ok"))
 			return "not_running";
-		return result.outcome === "terminating" ? "stopping" : "stopped";
+		if (result.outcome === "terminating") return "stopping";
+		return (await this.#endDescendants(record, child)) ? "stopped" : "stopping";
 	}
 
 	async setModel(input: {
@@ -2418,6 +2450,7 @@ export class CliSessionPort implements SessionPort {
 		}
 		if (fence.child) {
 			if (fence.childExited === true) {
+				if (fence.descendants && !(await fence.descendants.end())) return "unresolved";
 				this.#completeProducerFenceResolution(key, fence, record);
 				return "terminated";
 			}
@@ -2499,6 +2532,20 @@ export class CliSessionPort implements SessionPort {
 		this.#armUnconfirmedProducerFence(record, child);
 	}
 
+	async #holdDescendants(record: CliOperationRecord, child: CliSpawnedProcess | undefined): Promise<void> {
+		const control = this.#processControl.descendants;
+		if (!control || !child || record.producerToken === undefined) return;
+		record.descendants ??= new TurnDescendants(control, turnMark(record.producerToken), this.#now, this.#sleep);
+		await record.descendants.hold(child.pid);
+	}
+
+	/** Ends what a stopped turn started. What cannot be ended keeps the session fenced. */
+	async #endDescendants(record: CliOperationRecord, child: CliSpawnedProcess | undefined): Promise<boolean> {
+		if (!record.descendants || !child || (await record.descendants.end())) return true;
+		this.#markUnconfirmedProducer(record, child);
+		return false;
+	}
+
 	#armUnconfirmedProducerFence(record: CliOperationRecord, child: CliSpawnedProcess): void {
 		const metaKey = this.#operationMetaKey(record.sessionId, record.opRef);
 		const existing = this.#producerFences.get(metaKey);
@@ -2513,6 +2560,7 @@ export class CliSessionPort implements SessionPort {
 			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
 			child,
 			childExited: false,
+			...(record.descendants === undefined ? {} : { descendants: record.descendants }),
 		};
 		this.#producerFences.set(metaKey, fence);
 		const resolve = () => this.#resolveLiveChildFence(metaKey, fence);
@@ -2538,6 +2586,8 @@ export class CliSessionPort implements SessionPort {
 	#resolveLiveChildFence(key: string, fence: ProducerFence): void {
 		if (this.#producerFences.get(key) !== fence) return;
 		fence.childExited = true;
+		// The next settlement attempt ends these and then clears the fence.
+		if (fence.descendants) return;
 		const persisted = fence.metaKey === undefined ? undefined : this.#readPersistedOperationAtKey(fence.metaKey);
 		this.#completeProducerFenceResolution(key, fence, persisted);
 	}
@@ -2607,6 +2657,16 @@ export class CliSessionPort implements SessionPort {
 	}
 
 	async #fenceProducer(
+		record: PersistedCliOperation,
+		fence: ProducerFence,
+	): Promise<"terminated" | "gone" | "unresolved"> {
+		const outcome = await this.#fenceProducerProcess(record, fence);
+		if (outcome === "unresolved") return outcome;
+		const context = { processControl: this.#processControl, now: this.#now, sleep: this.#sleep };
+		return (await endPersistedDescendants(record, context)) ? outcome : "unresolved";
+	}
+
+	async #fenceProducerProcess(
 		record: PersistedCliOperation,
 		fence: ProducerFence,
 	): Promise<"terminated" | "gone" | "unresolved"> {
@@ -2936,7 +2996,11 @@ export class CliSessionPort implements SessionPort {
 			try {
 				child = await this.#client.spawnTurn(this.#buildArgs({ conversationId, model, effort, staged: turn.staged }), {
 					cwd: record.repo,
-					env: { ...(turn.env?.env ?? {}), [this.#producerTokenEnv]: producerToken },
+					env: {
+						...(turn.env?.env ?? {}),
+						[this.#producerTokenEnv]: producerToken,
+						[TURN_MARK_ENV]: turnMark(producerToken),
+					},
 					unsetEnv: turn.env?.unsetEnv,
 					priority: record.priority,
 					signal: launch.signal,
@@ -3037,6 +3101,8 @@ export class CliSessionPort implements SessionPort {
 
 	async #settleRun(run: ActiveRun, end: RunEnd, child: CliSpawnedProcess, resident: boolean): Promise<void> {
 		const { record } = run;
+		// The session takes its next turn once this one is settled.
+		await this.#endDescendants(record, child);
 		switch (end.kind) {
 			case "result":
 				if (!resident && end.processAlive) await this.#endProcess(record, child);
