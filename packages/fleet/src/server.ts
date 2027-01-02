@@ -37,6 +37,8 @@ export interface FleetServerOptions {
 	/** 0 picks a free port. */
 	readonly port?: number;
 	readonly fetcher?: Fetcher;
+	/** Told about every failed call, because the window shows only a short explanation. */
+	readonly onError?: (path: string, message: string) => void;
 	readonly readLocal?: (engine: CopyEngine) => Promise<string | undefined>;
 }
 
@@ -115,7 +117,10 @@ export function startFleetServer(options: FleetServerOptions) {
 	const signIns = new Map<string, "done" | "failed">();
 	const fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
 	/** Slack apps waiting for their workspace's approval, by OAuth state. */
-	const approvals = new Map<string, { readonly key: string; readonly app: SlackApp }>();
+	const approvals = new Map<
+		string,
+		{ readonly key: string; readonly app: SlackApp; finished?: Awaited<ReturnType<typeof finishSlackApp>> }
+	>();
 
 	/** Without a token from this person, now or earlier, the answer says where to get one. */
 	async function startSlack(key: string, name: string, copied: string | undefined): Promise<object> {
@@ -273,13 +278,17 @@ export function startFleetServer(options: FleetServerOptions) {
 				const state = text(body, "state");
 				const approval = approvals.get(state);
 				if (approval?.key !== key) throw new BadRequest("this approval was not started here; connect Slack again");
-				approvals.delete(state);
 				const { app } = approval;
-				const { botToken, owner, team } = await finishSlackApp(fetcher, app, text(body, "code"));
-				const secret = { botToken, appToken: app.appToken };
-				// Kept even if connecting fails, so the approval does not have to be repeated.
-				await vault.add("slack", `${team.slice(0, 40)} · ${app.appId}`, JSON.stringify(secret));
-				await fleet.connect(name, { platform: "slack", ...secret }, owner);
+				// Slack accepts a code once. Keeping the result lets a failed connection be tried
+				// again with the same app instead of creating another one.
+				if (!approval.finished) {
+					approval.finished = await finishSlackApp(fetcher, app, text(body, "code"));
+					const stored = { botToken: approval.finished.botToken, appToken: app.appToken };
+					await vault.add("slack", `${approval.finished.team.slice(0, 40)} · ${app.appId}`, JSON.stringify(stored));
+				}
+				const { botToken, owner, team } = approval.finished;
+				await fleet.connect(name, { platform: "slack", botToken, appToken: app.appToken }, owner);
+				approvals.delete(state);
 				return { team };
 			}
 			case "discord": {
@@ -388,6 +397,7 @@ export function startFleetServer(options: FleetServerOptions) {
 				return result ? Response.json(result) : new Response(null, { status: 404 });
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
+				options.onError?.(url.pathname, message);
 				return Response.json({ error: message }, { status: error instanceof BadRequest ? 400 : 500 });
 			}
 		},

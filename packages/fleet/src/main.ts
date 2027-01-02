@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -29,6 +30,8 @@ const aside = Bun.which("aside", { PATH: `${process.env.PATH}:${join(homedir(), 
 const bridge = local && aside ? new AsideBridge(local, aside, home) : undefined;
 const server = startFleetServer({
 	...(bridge ? { bridge } : {}),
+	onError: (path, message) =>
+		appendFileSync(join(home, "errors.log"), `${new Date().toISOString()} ${path} ${message}\n`, { mode: 0o600 }),
 	places: new Places(join(home, "places.json"), local),
 	vault: new Vault(join(home, "vault.json")),
 });

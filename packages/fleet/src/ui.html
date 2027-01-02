@@ -130,6 +130,7 @@ const PROBLEMS = [
 	[/already added/, "이미 추가한 곳이에요."],
 	[/ssh-copy-id (\S+)/, (found) => `서버가 이 컴퓨터의 SSH 키를 받지 않았어요. 터미널에서 ssh-copy-id ${found[1]} 를 실행한 뒤 다시 추가해 주세요.`],
 	[/passwordless sudo/, "서버 계정이 비밀번호 없이 sudo를 쓸 수 있어야 해요."],
+	[/connect failed/, "앱은 만들어졌지만 가재에 연결하지 못했어요. 다시 시도하면 같은 앱으로 이어서 연결해요."],
 	[/never finished/, "만드는 도중에 멈췄어요. 다시 만들어 주세요."],
 	[/inspect failed/, "가재의 상태를 확인하지 못했어요. 계속 이러면 껐다 켜 보세요."],
 	[/limactl/, "가재의 VM을 시작하지 못했어요. 잠시 뒤 다시 시도해 주세요."],
@@ -395,9 +396,15 @@ async function slack(node, path, name) {
 	const approved = await guide(node, { url: next.url, open: "Slack에서 허용하기 ↗", kind: "slack-code", label: "허용한 뒤 열린 페이지 주소", placeholder: "https://localhost/gajae/slack?code=…", steps: [`${name} 앱이 만들어졌어요. Slack에서 허용을 누르세요.`, "연결할 수 없다는 페이지가 나오면 정상이에요. 그 페이지의 주소를 복사하세요."] });
 	if (!URL.canParse(approved.value)) throw new Error("허용한 뒤 열린 페이지의 주소 전체를 복사해 주세요.");
 	const query = new URL(approved.value).searchParams;
-	wait(node, "가재를 Slack에 연결하는 중…");
-	const { team } = await api(`${path}/slack-approved`, { code: query.get("code"), state: query.get("state") });
-	finished(node, `연결됐어요. ${team}에서 ${name}에게 DM을 보내 보세요.`);
+	// Trying again continues with the app that already exists.
+	const connect = async () => {
+		wait(node, "가재를 Slack에 연결하는 중…");
+		try {
+			const { team } = await api(`${path}/slack-approved`, { code: query.get("code"), state: query.get("state") });
+			finished(node, `연결됐어요. ${team}에서 ${name}에게 DM을 보내 보세요.`);
+		} catch (error) { retry(node, error.message, connect); }
+	};
+	await connect();
 }
 async function slackToken(node) {
 	const got = await guide(node, { url: "https://api.slack.com/apps", open: "Slack 열기 ↗", kind: "slack-token", label: "Refresh Token", placeholder: "xoxe-…", steps: ["Slack에 로그인하세요.", "페이지 아래 Your App Configuration Tokens에서 Generate Token을 누르고 워크스페이스를 고르세요.", "Refresh Token을 복사하세요. 처음 한 번만 하면 돼요."] });
