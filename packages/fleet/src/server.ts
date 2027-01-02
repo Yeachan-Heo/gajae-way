@@ -318,6 +318,9 @@ export function startFleetServer(options: FleetServerOptions) {
 				logins.get(key)?.cancel();
 				signIns.delete(key);
 				await fleet.changeEngine(name, oneOf(ENGINES, body, "engine"));
+				// The engine did change, so a browser that is not back yet must not report a failure.
+				if (place === "local")
+					await bridge?.reconnect(name).catch((error: Error) => options.onError?.(`${key} aside`, error.message));
 				return {};
 			case "models":
 				return { models: await listModels(fleet.runtime, name, (await fleet.inspect(name)).engine) };
