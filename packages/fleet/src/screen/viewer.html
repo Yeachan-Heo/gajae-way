@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>가재 화면</title>
+<style>
+:root { --bg: #f4f2ec; --text: #14171c; --dim: #6c6f75; --line: #e6e3dc; --accent: #e5503a; }
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, system-ui, sans-serif; }
+header { display: flex; align-items: center; gap: 8px; padding: 8px 12px 8px 84px; min-height: 46px; box-sizing: border-box; }
+#name { font-weight: 750; } #status { flex: 1; color: var(--dim); }
+button { font: inherit; font-weight: 600; border: 1px solid var(--line); background: #fff; border-radius: 99px; padding: 5px 13px; cursor: pointer; }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#screen { flex: 1; min-height: 0; }
+</style>
+</head>
+<body>
+<header><button type="button" id="back">← 가재</button><span id="name"></span><span id="status" role="status">연결하는 중…</span><button type="button" id="paste">붙여넣기</button><button type="button" id="off">화면 끄기</button></header>
+<div id="screen"></div>
+<script type="module" src="./viewer.js"></script>
+</body>
+</html>
