@@ -114,6 +114,17 @@ export class AsideBridge {
 		return this.#tunnels.get(name)?.exitCode === null;
 	}
 
+	/** Registers again, for a gajae whose engine was only just installed. If it fails, the next pass retries. */
+	async reconnect(name: string): Promise<void> {
+		// A pass that began before the change would otherwise count as the new registration.
+		await this.#reconciling?.catch(() => undefined);
+		const tunnel = this.#tunnels.get(name);
+		this.#tunnels.delete(name);
+		tunnel?.kill();
+		await tunnel?.exited;
+		await this.reconcile();
+	}
+
 	/** Connects running gajaes that are not connected yet and drops the ones that went away. */
 	reconcile(): Promise<void> {
 		this.#reconciling ??= this.#reconcile().finally(() => {

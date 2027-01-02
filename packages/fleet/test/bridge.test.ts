@@ -51,6 +51,17 @@ test("a tunnel that died, as after a VM restart, is opened again", async () => {
 	expect(prepared).toEqual(["red", "red"]);
 });
 
+test("a changed engine is registered again although the tunnel was alive", async () => {
+	const { bridge, prepared } = fixture({ red: "running", blue: "running" });
+	await bridge.reconcile();
+	await bridge.reconnect("red");
+	expect(prepared).toEqual(["red", "blue", "red"]);
+	expect(bridge.connected("red")).toBe(true);
+	await bridge.setEnabled(false);
+	await bridge.reconnect("red");
+	expect(bridge.connected("red")).toBe(false);
+});
+
 test("a message larger than the socket buffer arrives intact", async () => {
 	const { bridge, dir } = fixture({});
 	await bridge.reconcile();
