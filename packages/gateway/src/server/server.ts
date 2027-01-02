@@ -2220,9 +2220,9 @@ function scheduleProjection(monitor: MonitorRecord, now: Date): MonitorScheduleP
 	};
 }
 
-function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): MonitorRecord {
+function monitorForReader(monitor: MonitorRecord, localPathAuthority: boolean): MonitorRecord {
 	if (
-		operatorAuthority ||
+		localPathAuthority ||
 		monitor.canonicalRepository === undefined ||
 		!monitor.canonicalRepository.startsWith(":local:")
 	)
@@ -2231,27 +2231,59 @@ function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): M
 	return redacted;
 }
 
-function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
+function sessionPrincipalCurrent(principal: SessionPrincipal, database: Store): boolean {
+	const current = database.bindings.getSessionRecord(principal.originKey);
+	return (
+		current !== undefined &&
+		current.sessionId !== "" &&
+		current.sessionId === principal.sessionId &&
+		current.epoch === principal.epoch
+	);
+}
+
+function monitorOperatorAuthority(connection: Connection, database: Store): boolean {
+	if (connection.adapterDeclared === true) return false;
 	const principal = connection.sessionPrincipal;
 	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
-	if (principal !== undefined) {
-		const current = database.bindings.getSessionRecord(principal.originKey);
-		if (
-			!current ||
-			!current.sessionId ||
-			current.sessionId !== principal.sessionId ||
-			current.epoch !== principal.epoch
-		)
-			return false;
-		const owner = runtime.config.ownerTarget?.origin;
-		return owner !== undefined && principal.originKey === originKey(owner);
-	}
+	if (principal !== undefined) return sessionPrincipalCurrent(principal, database);
 	// A connection without a session principal receives operator authority only
 	// from a server-verified operator credential on hello. Neither an omitted
 	// session token nor an omitted adapter declaration proves local-operator
 	// identity: a hosted session process can open a token-less connection.
-	if (connection.adapterDeclared === true) return false;
 	return connection.operatorAuthenticated === true;
+}
+
+function monitorDirectOperatorAuthority(connection: Connection): boolean {
+	if (connection.adapterDeclared === true) return false;
+	if (connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) return false;
+	return connection.operatorAuthenticated === true;
+}
+
+// Authority for host-local disclosures and repository-disposal operations: the
+// configured owner session (matched by originKey) or a verified direct local operator.
+function monitorOwnerOrDirectOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
+	if (connection.adapterDeclared === true) return false;
+	const principal = connection.sessionPrincipal;
+	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
+	if (principal !== undefined) {
+		if (!sessionPrincipalCurrent(principal, database)) return false;
+		const owner = runtime.config.ownerTarget?.origin;
+		return owner !== undefined && principal.originKey === originKey(owner);
+	}
+	return monitorDirectOperatorAuthority(connection);
+}
+
+// Hosted sessions other than the owner must not choose where monitor output or reports go. A plain
+// local socket client (the `gajaeway monitors` CLI in a host shell) declares no session or adapter
+// and keeps the same access to routing that it has to the other ordinary monitor fields.
+function monitorRoutingAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
+	if (
+		connection.adapterDeclared !== true &&
+		connection.sessionPrincipal === undefined &&
+		connection.sessionTokenDeclared !== true
+	)
+		return true;
+	return monitorOwnerOrDirectOperatorAuthority(connection, database, runtime);
 }
 
 function workDisposeConnection(connection: Connection): WorkDisposeConnection {
@@ -2269,12 +2301,36 @@ function monitorRepoFollowupParams(name: unknown, eventTypes: unknown): boolean 
 	return monitorRepoFollowupTokens(specName, types).length > 0;
 }
 
-function assertMonitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime, verb: string): void {
+function monitorDisposalAuthorityForUpdate(
+	target:
+		| {
+				readonly name: string;
+				readonly eventTypes: readonly string[];
+				readonly canonicalRepository?: string;
+		  }
+		| undefined,
+	prospectiveName: unknown,
+	prospectiveEventTypes: unknown,
+): boolean {
+	if (target === undefined) return false;
+	if (monitorHasRepositoryDisposalAuthority(target)) return true;
+	const specName = typeof prospectiveName === "string" ? prospectiveName : "";
+	const types = Array.isArray(prospectiveEventTypes)
+		? prospectiveEventTypes.filter((item): item is string => typeof item === "string")
+		: [];
+	return monitorHasRepositoryDisposalAuthority({
+		name: specName,
+		eventTypes: types,
+		canonicalRepository: target.canonicalRepository,
+	});
+}
+
+function assertMonitorOperatorAuthority(connection: Connection, database: Store, verb: string): void {
 	if (
 		(connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true) &&
-		!monitorOperatorAuthority(connection, database, runtime)
+		!monitorOperatorAuthority(connection, database)
 	)
-		throw new ProtocolError("unauthorized", `${verb} requires the owner operator`);
+		throw new ProtocolError("unauthorized", `${verb} requires a current session token`);
 }
 
 async function handleRequest(
@@ -3231,7 +3287,7 @@ async function handleRequest(
 		}
 		case "monitor.add": {
 			await runtime.monitorStartup;
-			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.add");
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.add");
 			const params = request.params as
 				| {
 						name?: unknown;
@@ -3240,17 +3296,17 @@ async function handleRequest(
 						canonicalRepository?: unknown;
 				  }
 				| undefined;
-			if (connection.adapterDeclared && params?.continuousCoverage === true)
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
+			const directOperatorAuthority = monitorDirectOperatorAuthority(connection);
+			if (params?.continuousCoverage === true && !directOperatorAuthority)
 				throw new ProtocolError(
 					"unauthorized",
-					"monitor.add with continuousCoverage is not available to adapter connections",
+					"monitor.add with continuousCoverage requires direct local operator authority",
 				);
-			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
 			// Repository binding is stricter than ordinary operator verbs: a hosted
-			// session principal (even the configured owner's session) can never bind
+			// session principal (even a current hosted session) can never bind
 			// canonicalRepository; only a server-verified direct local operator can.
-			const sessionPrincipal = connection.sessionPrincipal !== undefined || connection.sessionTokenDeclared === true;
-			const canonicalAuthority = operatorAuthority && !sessionPrincipal;
+			const canonicalAuthority = directOperatorAuthority;
 			if (!operatorAuthority && monitorRepoFollowupParams(params?.name, params?.eventTypes))
 				throw new ProtocolError("unauthorized", "repo-followup monitor.add requires operator authority");
 			if (
@@ -3261,6 +3317,14 @@ async function handleRequest(
 				params.canonicalRepository !== undefined
 			)
 				throw new ProtocolError("unauthorized", "monitor canonicalRepository requires direct local operator authority");
+			if (
+				runtime.registry.addChangesRouting(request.params as never) &&
+				!monitorRoutingAuthority(connection, options.database, runtime)
+			)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.add supplying monitor routing requires the owner session or a local connection outside hosted sessions",
+				);
 			try {
 				const monitor = runtime.registry.add(request.params as never, {
 					canonicalRepositoryAuthority: canonicalAuthority,
@@ -3279,7 +3343,7 @@ async function handleRequest(
 		}
 		case "monitor.update": {
 			await runtime.monitorStartup;
-			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.update");
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.update");
 			const params = request.params as
 				| {
 						monitorId?: unknown;
@@ -3291,25 +3355,41 @@ async function handleRequest(
 				  }
 				| undefined;
 			const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
-			const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
-			if (connection.adapterDeclared) {
-				const mutatesContinuous =
-					target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule"));
-				if (params?.continuousCoverage === true || mutatesContinuous)
-					throw new ProtocolError(
-						"unauthorized",
-						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
-					);
-			}
-			const canonicalAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const target =
+				typeof params?.monitorId === "string" ? runtime.registry.updateAuthority(params.monitorId) : undefined;
+			const mutatesContinuous =
+				params?.continuousCoverage === true ||
+				(target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule")));
+			if (mutatesContinuous && !monitorDirectOperatorAuthority(connection))
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.update enabling continuous coverage or altering a continuous-coverage trigger requires direct local operator authority",
+				);
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
+			const changesRouting =
+				typeof params?.monitorId === "string" &&
+				runtime.registry.updateChangesRouting(params.monitorId, request.params as never);
+			if (changesRouting && !monitorRoutingAuthority(connection, options.database, runtime))
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.update changing monitor routing requires the owner session or a local connection outside hosted sessions",
+				);
 			const prospectiveName = has("name") ? params?.name : target?.name;
 			const prospectiveEventTypes = has("eventTypes") ? params?.eventTypes : target?.eventTypes;
 			if (
-				!canonicalAuthority &&
+				!operatorAuthority &&
 				(monitorRepoFollowupParams(target?.name, target?.eventTypes) ||
 					monitorRepoFollowupParams(prospectiveName, prospectiveEventTypes))
 			)
 				throw new ProtocolError("unauthorized", "repo-followup monitor.update requires operator authority");
+			if (
+				monitorDisposalAuthorityForUpdate(target, prospectiveName, prospectiveEventTypes) &&
+				!monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime)
+			)
+				throw new ProtocolError(
+					"unauthorized",
+					"repository-disposal monitor.update requires the owner operator or direct local operator authority",
+				);
 			try {
 				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");
@@ -3327,9 +3407,10 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.list": {
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.list");
 			const now = new Date();
-			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
-			const monitors = runtime.registry.list().map((monitor) => monitorForReader(monitor, operatorAuthority));
+			const localPathAuthority = monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime);
+			const monitors = runtime.registry.list().map((monitor) => monitorForReader(monitor, localPathAuthority));
 			const schedules = Object.fromEntries(
 				monitors.map((monitor) => [monitor.monitorId, scheduleProjection(monitor, now)] as const),
 			);
@@ -3342,6 +3423,7 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.inspect": {
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.inspect");
 			const offset = (request.params as { coverageOffset?: unknown } | undefined)?.coverageOffset ?? 0;
 			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
 				throw new ProtocolError("invalid_params", "invalid coverageOffset");
@@ -3349,7 +3431,7 @@ async function handleRequest(
 			if (typeof monitorId !== "string") throw new ProtocolError("invalid_params", "unknown monitorId");
 			const monitor = runtime.registry.get(monitorId);
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
-			const operatorAuthority = monitorOperatorAuthority(connection, options.database, runtime);
+			const operatorAuthority = monitorOperatorAuthority(connection, options.database);
 			const recentEvents = options.database.monitors.eventRows(monitorId, "newest", true, 100).map((row) => {
 				const recovery = options.database.monitors.eventRecovery(row.event_id);
 				const settlement = options.database.monitors.eventSettlement(row.event_id);
@@ -3370,12 +3452,13 @@ async function handleRequest(
 			});
 			const catchUp = runtime.registry.cronState(monitorId);
 			const preAuthor = operatorAuthority ? options.database.monitors.preAuthorDiagnostic(monitorId) : undefined;
+			const localPathAuthority = monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
 				result: {
-					monitor: monitorForReader(monitor, operatorAuthority),
+					monitor: monitorForReader(monitor, localPathAuthority),
 					schedule: scheduleProjection(monitor, new Date()),
 					recentEvents,
 					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
@@ -3398,6 +3481,7 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.test": {
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.test");
 			const params = request.params as { monitorId?: unknown; eventType?: unknown; payload?: unknown } | undefined;
 			if (!params || typeof params.monitorId !== "string")
 				throw new ProtocolError("invalid_params", "monitor.test requires monitorId");
@@ -3412,11 +3496,11 @@ async function handleRequest(
 				);
 			if (
 				monitorHasRepositoryDisposalAuthority(monitor) &&
-				!monitorOperatorAuthority(connection, options.database, runtime)
+				!monitorOwnerOrDirectOperatorAuthority(connection, options.database, runtime)
 			)
 				throw new ProtocolError(
 					"unauthorized",
-					"monitor.test for a repository-disposal monitor requires the owner operator",
+					"monitor.test for a repository-disposal monitor requires the owner operator or direct local operator authority",
 				);
 			if (
 				typeof params.payload === "object" &&
@@ -3468,6 +3552,7 @@ async function handleRequest(
 		}
 		case "monitor.remove": {
 			await runtime.monitorStartup;
+			assertMonitorOperatorAuthority(connection, options.database, "monitor.remove");
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string" || !runtime.registry.remove(monitorId))
 				throw new ProtocolError("invalid_params", "unknown monitorId");
@@ -8092,7 +8177,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 				]
 			: []),
 		"## Creating monitors",
-		'For `gajaeway monitors add`, omit `reportTo` to follow the delivery channel when people may reply or act on posts. For one-way notifications or frequent heartbeats, set `"reportTo": null` to avoid waking the session. Check the effective destination in the result.',
+		'For `gajaeway monitors add`, omit `reportTo` to follow the delivery channel when people may reply or act on posts. For one-way notifications or frequent heartbeats, set `"reportTo": null` to avoid waking the session; supplying non-default routing on add or changing routing on update requires the configured owner session or a verified direct local operator connection. Check the effective destination in the result.',
 		// Live 2026-09-25: the persona held turns open for 13 minutes in a
 		// foreground `gh run watch`, and answered 22 owner steers with a bare
 		// [REACT:👀] while it kept polling lanes with `sleep N; gajaeway work jobs`.

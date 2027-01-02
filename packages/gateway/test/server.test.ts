@@ -33,10 +33,11 @@ import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { SecretGuard } from "../src/guard/secret-guard";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
+import { MONITOR_AUTHORING_HEADER } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { laneJobIdentity } from "../src/orchestrator/lane-governor";
 import { PersonaSessionManager, STALLED_TURN_TERMINAL_TIMEOUT_MS } from "../src/orchestrator/persona-session";
-import { ModelNotSelectedError } from "../src/orchestrator/session-port";
+import { ModelNotSelectedError, type SessionSendInput } from "../src/orchestrator/session-port";
 import { sessionPrincipalToken } from "../src/orchestrator/session-principal";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { recordGatewayStart, recordGatewayStop } from "../src/restart-history";
@@ -6410,7 +6411,13 @@ test("control tokens never leak: a silence token inside a preamble silences, and
 	expect(messages.map((m: any) => m.text)).toEqual(["This is a real bug report. 알겠고 인정"]);
 	expect(messages[0].replyToMessageId).toBe("1544704223634260038");
 });
-async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
+async function workSocketFixture(
+	options: {
+		secretGuard?: SecretGuard;
+		onSend?: (input: SessionSendInput, port: ScriptedSessionPort) => void | Promise<void>;
+		omitOwnerTarget?: boolean;
+	} = {},
+) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-async-socket-"));
 	const target = { platform: "discord" as const, kind: "channel" as const, conversationId: "results" };
 	const config: GatewayConfig = {
@@ -6422,10 +6429,13 @@ async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
 		dbPath: join(directory, "gateway.db"),
 		logVerbosity: "info",
 		work: { maxLanes: 2 },
-		ownerTarget: { origin: target },
+		...(options.omitOwnerTarget ? {} : { ownerTarget: { origin: target } }),
 	};
 	const database = await Store.open(config.dbPath);
-	const port = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	const port = new ScriptedSessionPort({
+		onBind: (input) => bindWorkFixture(input.originKey, input.epoch),
+		...(options.onSend ? { onSend: options.onSend } : {}),
+	});
 	attachTestBrokerOwnership(database, port, join(directory, "agent"));
 	let openAtShutdown = -1;
 	server = await startUnixServer({
@@ -6632,8 +6642,31 @@ test("socket work.reports authenticates hosted session principal from the connec
 	f.client.close();
 });
 
-test("monitor.add and monitor.update require owner operator authority for hosted sessions", async () => {
-	const f = await workSocketFixture();
+test("monitor verbs admit any current hosted session while enforcing token validity, adapter, and direct-operator boundaries", async () => {
+	const authoringPrompts: string[] = [];
+	const f = await workSocketFixture({
+		onSend: (input, scripted) => {
+			authoringPrompts.push(input.text);
+			if (!input.text.startsWith(MONITOR_AUTHORING_HEADER)) {
+				scripted.fail(input.opRef, "unexpected scripted send in monitor authority test");
+				return;
+			}
+			const match = input.text.match(/\[.*\]$/s);
+			if (!match) {
+				scripted.fail(input.opRef, "synthetic monitor test prompt has no event array");
+				return;
+			}
+			const events = JSON.parse(match[0]) as Array<{ eventId?: unknown }>;
+			scripted.complete(
+				input.opRef,
+				JSON.stringify(
+					events
+						.filter((event): event is { eventId: string } => typeof event.eventId === "string")
+						.map(({ eventId }) => ({ eventId, note: "synthetic monitor test", deliver: false })),
+				),
+			);
+		},
+	});
 	const operatorToken = "ab".repeat(32);
 	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
 	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
@@ -6667,27 +6700,75 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 		await waitFor(client.frames, 1);
 		return client;
 	};
+	const ordinarySpec = {
+		name: "pr-watcher-ordinary",
+		trigger: { kind: "cron", schedule: "0 0 1 1 *", timezone: "UTC" },
+		eventTypes: ["github.pr.opened"],
+	};
 	const spec = {
 		name: "repo-followup-clawhip",
-		trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+		trigger: { kind: "cron", schedule: "0 0 1 1 *", timezone: "UTC" },
 		eventTypes: ["repo-followup.clawhip.hourly"],
 		canonicalRepository: "acme/clawhip",
 	};
-	const connectAdapter = async () => {
+	const continuousTrigger = {
+		kind: "cron",
+		schedule: "0 0 1 1 *",
+		timezone: "UTC",
+		coverageCheckpoints: [
+			{
+				source: "2030-01-01T00:00:00.000Z",
+				from: "2029-12-31T23:00:00.000Z",
+				to: "2030-01-01T00:00:00.000Z",
+			},
+		],
+	};
+	const continuousSpec = (name: string) => ({
+		name,
+		trigger: continuousTrigger,
+		eventTypes: ["audit.complete"],
+		continuousCoverage: true,
+	});
+	const connectAdapter = async (extra: Record<string, unknown> = {}) => {
 		const client = await connect(f.config.socketPath);
 		client.send({
 			v: "0.1",
 			type: "hello",
-			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" }, ...extra },
 		});
 		await waitFor(client.frames, 1);
 		return client;
 	};
-	const other = await connectSession(sessionPrincipalToken(f.database, otherKey, 0));
+	const otherToken = sessionPrincipalToken(f.database, otherKey, 0);
+	const other = await connectSession(otherToken);
 	const invalid = await connectSession("gwp1.invalid.token");
 	const adapter = await connectAdapter();
+	const adapterWithSession = await connectAdapter({ sessionToken: otherToken });
 	const badOperator = await connectOperator("cd".repeat(32));
 	const operator = await connectOperator(operatorToken);
+	const overwriteStoredTrigger = (monitorId: string, triggerJson: string) => {
+		const row = f.database.monitors.row(monitorId);
+		if (!row) throw new Error(`missing monitor ${monitorId}`);
+		f.database.transaction((tx) => {
+			f.database.monitors.update(tx, {
+				id: row.monitor_id,
+				name: row.name,
+				triggerJson,
+				eventTypesJson: row.event_types_json,
+				burstPolicy: row.burst_policy,
+				channelTargetJson: row.channel_target_json,
+				enabled: row.enabled === 1,
+				instruction: row.instruction,
+				modelJson: row.model_json,
+				serviceTier: row.service_tier,
+				procedureFilesJson: row.procedure_files_json,
+				contextRollTokens: row.context_roll_tokens,
+				publicationJson: row.publication_json,
+				changeOnlyPolicy: row.change_only_policy === 1,
+				canonicalRepository: row.canonical_repository,
+			});
+		});
+	};
 	try {
 		// Omitted hello identity fields (no session token, no adapter, no verified
 		// operator credential) must never be treated as local-operator authority.
@@ -6699,65 +6780,338 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 			eventTypes: ["repo-followup.tokenless.hourly"],
 		});
 		expect(tokenlessUnscopedAdd).toMatchObject({ error: { code: "unauthorized" } });
+		expect(await request(f.client, "monitor.add", continuousSpec("tokenless-continuous"))).toMatchObject({
+			error: { code: "unauthorized" },
+		});
 		const badOperatorAdd = await request(badOperator, "monitor.add", spec);
 		expect(badOperatorAdd).toMatchObject({ error: { code: "unauthorized" } });
-		const deniedAdd = await request(other, "monitor.add", spec);
-		expect(deniedAdd).toMatchObject({ error: { code: "unauthorized" } });
-		const invalidAdd = await request(invalid, "monitor.add", spec);
-		expect(invalidAdd).toMatchObject({ error: { code: "unauthorized" } });
-		const adapterUnscopedAdd = await request(adapter, "monitor.add", {
-			name: "repo-followup-unscoped",
-			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
-			eventTypes: ["repo-followup.unscoped.hourly"],
+		expect(await request(badOperator, "monitor.add", continuousSpec("bad-operator-continuous"))).toMatchObject({
+			error: { code: "unauthorized" },
 		});
-		expect(adapterUnscopedAdd).toMatchObject({ error: { code: "unauthorized" } });
+		// Hosted sessions (owner and non-owner) cannot bind canonicalRepository or configure continuousCoverage.
+		expect(await request(other, "monitor.add", spec)).toMatchObject({ error: { code: "unauthorized" } });
+		expect(await request(other, "monitor.add", continuousSpec("other-continuous"))).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(await request(invalid, "monitor.add", ordinarySpec)).toMatchObject({ error: { code: "unauthorized" } });
+		expect(await request(invalid, "monitor.add", spec)).toMatchObject({ error: { code: "unauthorized" } });
+		expect(await request(invalid, "monitor.add", continuousSpec("invalid-continuous"))).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		// Adapter restrictions still hold for continuousCoverage, repo-followup, and combined credentials.
+		expect(
+			await request(adapter, "monitor.add", {
+				name: "repo-followup-unscoped",
+				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+				eventTypes: ["repo-followup.unscoped.hourly"],
+			}),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(await request(adapter, "monitor.add", continuousSpec("adapter-continuous"))).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(await request(adapterWithSession, "monitor.add", ordinarySpec)).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+
+		// Any valid current non-owner hosted session succeeds on ordinary and repo-followup monitor.add/update/list/inspect/test.
+		const otherOrdinaryAdded = await request(other, "monitor.add", ordinarySpec);
+		expect(otherOrdinaryAdded?.error).toBeUndefined();
+		const ordinaryMonitorId = otherOrdinaryAdded?.result?.monitorId as string;
+		expect(typeof ordinaryMonitorId).toBe("string");
+		const otherRepoFollowupAdded = await request(other, "monitor.add", {
+			name: "repo-followup-unscoped-other",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["repo-followup.unscoped-other.hourly"],
+		});
+		expect(otherRepoFollowupAdded?.error).toBeUndefined();
+		const otherRepoFollowupId = otherRepoFollowupAdded?.result?.monitorId as string;
+		expect(await request(other, "monitor.test", { monitorId: ordinaryMonitorId })).toMatchObject({
+			result: { eventId: expect.any(String) },
+		});
+		expect(await request(other, "monitor.update", { monitorId: ordinaryMonitorId, enabled: false })).toMatchObject({
+			result: { monitorId: ordinaryMonitorId },
+		});
+		expect(await request(other, "monitor.update", { monitorId: otherRepoFollowupId, enabled: false })).toMatchObject({
+			result: { monitorId: otherRepoFollowupId },
+		});
+		expect(await request(other, "monitor.list", {})).toMatchObject({
+			result: { monitors: expect.any(Array) },
+		});
+		expect(await request(other, "monitor.inspect", { monitorId: ordinaryMonitorId })).toMatchObject({
+			result: { monitor: { monitorId: ordinaryMonitorId } },
+		});
+		// Invalid and session-bearing adapter connections cannot remove monitors.
+		expect(await request(invalid, "monitor.remove", { monitorId: ordinaryMonitorId })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(await request(adapterWithSession, "monitor.remove", { monitorId: ordinaryMonitorId })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(f.database.monitors.row(ordinaryMonitorId)).toBeDefined();
+		// A current non-owner session can still remove an ordinary monitor without routing authority.
+		const otherRemovableAdded = await request(other, "monitor.add", {
+			...ordinarySpec,
+			name: "pr-watcher-removable",
+		});
+		const otherRemovableId = otherRemovableAdded?.result?.monitorId as string;
+		expect(await request(other, "monitor.remove", { monitorId: otherRemovableId })).toMatchObject({
+			result: { removed: true },
+		});
+		// Non-owner sessions cannot configure continuous coverage on add or update.
+		expect(
+			await request(other, "monitor.update", { monitorId: ordinaryMonitorId, continuousCoverage: true }),
+		).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		const continuousAdded = await request(operator, "monitor.add", continuousSpec("operator-continuous"));
+		expect(continuousAdded?.error).toBeUndefined();
+		const continuousId = continuousAdded?.result?.monitorId as string;
+		expect(typeof continuousId).toBe("string");
+		expect(
+			await request(operator, "monitor.update", { monitorId: continuousId, trigger: continuousTrigger }),
+		).toMatchObject({ result: { monitorId: continuousId } });
+		const continuousRow = f.database.monitors.row(continuousId);
+		expect(
+			await request(other, "monitor.update", { monitorId: continuousId, trigger: continuousTrigger }),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(await request(other, "monitor.update", { monitorId: continuousId, schedule: "0 * * * *" })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(await request(other, "monitor.update", { monitorId: continuousId, continuousCoverage: true })).toMatchObject(
+			{ error: { code: "unauthorized" } },
+		);
+		expect(
+			await request(other, "monitor.update", { monitorId: continuousId, continuousCoverage: false }),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(f.database.monitors.row(continuousId)).toEqual(continuousRow);
+		// A stored-but-unloadable continuous row remains gated for non-owners when repaired in one update.
+		overwriteStoredTrigger(continuousId, JSON.stringify({ kind: "cron", schedule: "0 0 1 1 *", timezone: "UTC" }));
+		expect(
+			await request(other, "monitor.update", { monitorId: continuousId, trigger: continuousTrigger }),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(
+			await request(operator, "monitor.update", { monitorId: continuousId, trigger: continuousTrigger }),
+		).toMatchObject({ result: { monitorId: continuousId } });
+		const repairedContinuousRow = f.database.monitors.row(continuousId);
+
 		const owner = await connectSession(sessionPrincipalToken(f.database, ownerKey, 0));
 		try {
 			const ownerCanonicalAdd = await request(owner, "monitor.add", spec);
 			expect(ownerCanonicalAdd).toMatchObject({ error: { code: "unauthorized" } });
+			expect(await request(owner, "monitor.add", continuousSpec("owner-continuous"))).toMatchObject({
+				error: { code: "unauthorized" },
+			});
 			const ownerUnscopedAdd = await request(owner, "monitor.add", {
 				name: "repo-followup-unscoped-owner",
 				trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
 				eventTypes: ["repo-followup.unscoped-owner.hourly"],
 			});
 			expect(ownerUnscopedAdd?.error).toBeUndefined();
+			const ownerOrdinaryAdded = await request(owner, "monitor.add", {
+				...ordinarySpec,
+				name: "pr-watcher-owner",
+			});
+			expect(ownerOrdinaryAdded?.error).toBeUndefined();
+			const ownerOrdinaryId = ownerOrdinaryAdded?.result?.monitorId as string;
+			const ownerOrdinaryTest = await request(owner, "monitor.test", { monitorId: ownerOrdinaryId });
+			expect(ownerOrdinaryTest?.error).toBeUndefined();
+			expect(ownerOrdinaryTest?.result).toMatchObject({ eventId: expect.any(String) });
+			expect(await request(owner, "monitor.update", { monitorId: ownerOrdinaryId, enabled: false })).toMatchObject({
+				result: { monitorId: ownerOrdinaryId },
+			});
+			expect(
+				await request(owner, "monitor.update", { monitorId: ownerOrdinaryId, continuousCoverage: true }),
+			).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(
+				await request(owner, "monitor.update", { monitorId: continuousId, trigger: continuousTrigger }),
+			).toMatchObject({ error: { code: "unauthorized" } });
+			expect(await request(owner, "monitor.update", { monitorId: continuousId, schedule: "0 * * * *" })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(
+				await request(owner, "monitor.update", { monitorId: continuousId, continuousCoverage: false }),
+			).toMatchObject({ error: { code: "unauthorized" } });
+			expect(f.database.monitors.row(continuousId)).toEqual(repairedContinuousRow);
+			expect(
+				await request(operator, "monitor.update", {
+					monitorId: ownerOrdinaryId,
+					continuousCoverage: true,
+					trigger: continuousTrigger,
+				}),
+			).toMatchObject({ result: { monitorId: ownerOrdinaryId } });
 			const operatorAdded = await request(operator, "monitor.add", spec);
 			expect(operatorAdded?.error).toBeUndefined();
 			const monitorId = operatorAdded?.result?.monitorId as string;
 			expect(typeof monitorId).toBe("string");
 			expect(f.database.monitors.row(monitorId)?.canonical_repository).toBe(":remote:/acme/clawhip");
-			const tokenlessTest = await request(f.client, "monitor.test", {
+			overwriteStoredTrigger(
 				monitorId,
-				eventType: spec.eventTypes[0],
-				payload: {},
+				JSON.stringify({
+					kind: "cron",
+					schedule: "0 0 1 1 *",
+					timezone: "UTC",
+					coverageCheckpoints: [],
+				}),
+			);
+			const corruptedDisposalRow = f.database.monitors.row(monitorId);
+			// A stored-but-unloadable disposal row remains gated for non-owner updates that repair it.
+			expect(await request(f.client, "monitor.update", { monitorId, enabled: false })).toMatchObject({
+				error: { code: "unauthorized" },
 			});
-			expect(tokenlessTest).toMatchObject({ error: { code: "unauthorized" } });
-			const deniedTest = await request(other, "monitor.test", {
-				monitorId,
-				eventType: spec.eventTypes[0],
-				payload: {},
+			expect(await request(adapter, "monitor.update", { monitorId, enabled: false })).toMatchObject({
+				error: { code: "unauthorized" },
 			});
-			expect(deniedTest).toMatchObject({ error: { code: "unauthorized" } });
-			const invalidTest = await request(invalid, "monitor.test", { monitorId });
-			expect(invalidTest).toMatchObject({ error: { code: "unauthorized" } });
-			const adapterTest = await request(adapter, "monitor.test", { monitorId });
-			expect(adapterTest).toMatchObject({ error: { code: "unauthorized" } });
+			expect(
+				await request(other, "monitor.update", {
+					monitorId,
+					trigger: spec.trigger,
+					instruction: "Hijacked instruction.",
+				}),
+			).toMatchObject({ error: { code: "unauthorized" } });
+			expect(f.database.monitors.row(monitorId)).toEqual(corruptedDisposalRow);
+			expect(
+				await request(owner, "monitor.update", {
+					monitorId,
+					trigger: spec.trigger,
+					instruction: "Review disposal recovery.",
+				}),
+			).toMatchObject({ result: { monitorId } });
+			const disposalRowBeforeUnauthorized = f.database.monitors.row(monitorId);
+			const disposalEventsBeforeUnauthorized = f.database.monitors.eventRows(monitorId, "newest", true, 100).length;
+			// Non-operator / invalid / adapter connections are still rejected for disposal monitor.test and repo-followup monitor.update.
+			expect(
+				await request(f.client, "monitor.test", {
+					monitorId,
+					eventType: spec.eventTypes[0],
+					payload: {},
+				}),
+			).toMatchObject({ error: { code: "unauthorized" } });
+			expect(await request(invalid, "monitor.test", { monitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(invalid, "monitor.test", { monitorId: ordinaryMonitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(invalid, "monitor.update", { monitorId: ordinaryMonitorId, enabled: true })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(invalid, "monitor.list", {})).toMatchObject({ error: { code: "unauthorized" } });
+			expect(await request(invalid, "monitor.inspect", { monitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(adapter, "monitor.test", { monitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(adapterWithSession, "monitor.test", { monitorId: ordinaryMonitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(adapterWithSession, "monitor.list", {})).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(adapterWithSession, "monitor.inspect", { monitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(adapterWithSession, "monitor.update", { monitorId, enabled: false })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			// Current non-owner hosted sessions can read a disposal monitor but cannot update or test it.
+			expect(await request(other, "monitor.list", {})).toMatchObject({
+				result: { monitors: expect.any(Array) },
+			});
+			expect(await request(other, "monitor.inspect", { monitorId })).toMatchObject({
+				result: { monitor: { monitorId } },
+			});
+			expect(
+				await request(other, "monitor.test", { monitorId, eventType: spec.eventTypes[0], payload: {} }),
+			).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(other, "monitor.update", { monitorId, enabled: false })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(
+				await request(other, "monitor.update", { monitorId, instruction: "Review disposal evidence." }),
+			).toMatchObject({ error: { code: "unauthorized" } });
+			expect(await request(other, "monitor.update", { monitorId, schedule: "0 * * * *" })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(other, "monitor.update", { monitorId, canonicalRepository: "acme/other" })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(f.client, "monitor.update", { monitorId, enabled: false })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(adapter, "monitor.update", { monitorId, enabled: false })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(f.database.monitors.row(monitorId)).toEqual(disposalRowBeforeUnauthorized);
+			expect(f.database.monitors.eventRows(monitorId, "newest", true, 100).length).toBe(
+				disposalEventsBeforeUnauthorized,
+			);
+			// Current owner hosted sessions and direct local operators can update and test disposal monitors.
 			const ownerTest = await request(owner, "monitor.test", { monitorId });
 			expect(ownerTest?.error).toBeUndefined();
 			expect(ownerTest?.result).toMatchObject({ eventId: expect.any(String) });
-			const tokenlessUpdate = await request(f.client, "monitor.update", { monitorId, enabled: false });
-			expect(tokenlessUpdate).toMatchObject({ error: { code: "unauthorized" } });
-			const deniedUpdate = await request(other, "monitor.update", { monitorId, enabled: false });
-			expect(deniedUpdate).toMatchObject({ error: { code: "unauthorized" } });
-			const adapterUpdate = await request(adapter, "monitor.update", { monitorId, enabled: false });
-			expect(adapterUpdate).toMatchObject({ error: { code: "unauthorized" } });
-			const ownerUpdate = await request(owner, "monitor.update", { monitorId, enabled: false });
+			const operatorTest = await request(operator, "monitor.test", { monitorId });
+			expect(operatorTest?.error).toBeUndefined();
+			expect(operatorTest?.result).toMatchObject({ eventId: expect.any(String) });
+			const ownerUpdate = await request(owner, "monitor.update", { monitorId, enabled: true });
 			expect(ownerUpdate?.error).toBeUndefined();
+			expect(
+				await request(owner, "monitor.update", { monitorId, instruction: "Review disposal evidence." }),
+			).toMatchObject({ result: { monitorId } });
+			expect(
+				await request(operator, "monitor.update", { monitorId, instruction: "Review disposal evidence (operator)." }),
+			).toMatchObject({ result: { monitorId } });
 			const ownerCanonicalUpdate = await request(owner, "monitor.update", {
 				monitorId,
 				canonicalRepository: "acme/other",
 			});
 			expect(ownerCanonicalUpdate).toMatchObject({ error: { code: "invalid_params" } });
+
+			// Epoch rotation revokes authority on both the already-open connection and any new connection with the stale token.
+			f.database.transaction((tx) => f.database.bindings.rotateEpoch(tx, otherKey));
+			expect(await request(other, "monitor.add", { ...ordinarySpec, name: "rotated-add" })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(other, "monitor.update", { monitorId: ordinaryMonitorId, enabled: true })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(other, "monitor.list", {})).toMatchObject({ error: { code: "unauthorized" } });
+			expect(await request(other, "monitor.inspect", { monitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(other, "monitor.test", { monitorId: ordinaryMonitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			expect(await request(other, "monitor.remove", { monitorId: ordinaryMonitorId })).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+			const staleAfterRotation = await connectSession(otherToken);
+			try {
+				expect(await request(staleAfterRotation, "monitor.add", { ...ordinarySpec, name: "stale-add" })).toMatchObject({
+					error: { code: "unauthorized" },
+				});
+				expect(
+					await request(staleAfterRotation, "monitor.update", { monitorId: ordinaryMonitorId, enabled: true }),
+				).toMatchObject({ error: { code: "unauthorized" } });
+				expect(await request(staleAfterRotation, "monitor.list", {})).toMatchObject({
+					error: { code: "unauthorized" },
+				});
+				expect(await request(staleAfterRotation, "monitor.inspect", { monitorId })).toMatchObject({
+					error: { code: "unauthorized" },
+				});
+				expect(await request(staleAfterRotation, "monitor.test", { monitorId: ordinaryMonitorId })).toMatchObject({
+					error: { code: "unauthorized" },
+				});
+				expect(await request(staleAfterRotation, "monitor.remove", { monitorId: ordinaryMonitorId })).toMatchObject({
+					error: { code: "unauthorized" },
+				});
+			} finally {
+				staleAfterRotation.close();
+			}
 		} finally {
 			owner.close();
 		}
@@ -6768,10 +7122,14 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 			canonicalRepository: "acme/other",
 		});
 		expect(operatorAdded?.error).toBeUndefined();
+		for (let attempt = 0; attempt < 400 && authoringPrompts.length === 0; attempt++) await Bun.sleep(5);
+		expect(authoringPrompts.length).toBeGreaterThan(0);
+		expect(authoringPrompts.every((text) => text.startsWith(MONITOR_AUTHORING_HEADER))).toBe(true);
 	} finally {
 		other.close();
 		invalid.close();
 		adapter.close();
+		adapterWithSession.close();
 		badOperator.close();
 		operator.close();
 		f.client.close();
@@ -6780,7 +7138,198 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 	}
 });
 
-test("monitor.list and monitor.inspect redact local canonical repository identities from non-operators", async () => {
+test("non-owner hosted sessions cannot change monitor routing to redirect reports or published output", async () => {
+	const f = await workSocketFixture();
+	const operatorToken = "ac".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	const ownerOrigin = { platform: "discord", kind: "channel", conversationId: "results" } as const;
+	const ownerReportOrigin = { platform: "discord", kind: "channel", conversationId: "owner-report-target" } as const;
+	const otherOrigin = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "other-hosted-session",
+		peerId: "other",
+	} as const;
+	const ownerKey = originKey(ownerOrigin);
+	const otherKey = originKey(otherOrigin);
+	await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+	await f.port.bind({ originKey: otherKey, epoch: 0, repo: directory });
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `monitor-routing-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectSession = async (sessionToken: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], sessionToken } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const connectOperator = async (token: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], operatorToken: token } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const other = await connectSession(sessionPrincipalToken(f.database, otherKey, 0));
+	const owner = await connectSession(sessionPrincipalToken(f.database, ownerKey, 0));
+	const operator = await connectOperator(operatorToken);
+	const registry = new MonitorRegistry(f.database);
+	const trigger = { kind: "cron" as const, schedule: "0 0 1 1 *", timezone: "UTC" };
+	try {
+		const pinnedAdded = await request(owner, "monitor.add", {
+			name: "private-report-monitor",
+			trigger,
+			eventTypes: ["private.report"],
+			reportTo: ownerOrigin,
+		});
+		expect(pinnedAdded?.error).toBeUndefined();
+		const pinnedId = pinnedAdded?.result?.monitorId as string;
+		const followAdded = await request(owner, "monitor.add", {
+			name: "follow-channel-monitor",
+			trigger,
+			eventTypes: ["follow.report"],
+			channelTarget: { origin: ownerOrigin },
+		});
+		expect(followAdded?.error).toBeUndefined();
+		expect(followAdded?.result?.reportTo).toEqual(ownerOrigin);
+		const followId = followAdded?.result?.monitorId as string;
+		// A non-owner hosted session may add an ordinary monitor with default/omitted routing,
+		// including explicit forms that resolve to the same owner baseline.
+		const otherOrdinaryAdded = await request(other, "monitor.add", {
+			name: "non-owner-ordinary-add",
+			trigger,
+			eventTypes: ["other.ordinary.add"],
+		});
+		expect(otherOrdinaryAdded?.error).toBeUndefined();
+		const otherOrdinaryId = otherOrdinaryAdded?.result?.monitorId as string;
+		expect(typeof otherOrdinaryId).toBe("string");
+		expect(registry.get(otherOrdinaryId)?.channelTarget).toBeNull();
+		expect(registry.get(otherOrdinaryId)?.publication).toEqual({ kind: "owner" });
+		expect(registry.get(otherOrdinaryId)?.reportTo).toBeUndefined();
+		const otherDefaultEquivalentAdded = await request(other, "monitor.add", {
+			name: "non-owner-default-equivalent-add",
+			trigger,
+			eventTypes: ["other.default.equivalent.add"],
+			channelTarget: null,
+			publication: { kind: "owner" },
+		});
+		expect(otherDefaultEquivalentAdded?.error).toBeUndefined();
+		// Any caller-selected route on add requires owner or direct local operator authority,
+		// including routing to the caller's own conversation.
+		const rejectedRoutingAdds = [
+			{ reportTo: otherOrigin },
+			{ reportTo: ownerReportOrigin },
+			{ reportTo: null },
+			{ channelTarget: { origin: otherOrigin } },
+			{ channelTarget: { origin: ownerReportOrigin } },
+			{ publication: { kind: "target" as const, target: { origin: otherOrigin } } },
+			{ publication: { kind: "target" as const, target: { origin: ownerReportOrigin } } },
+			{ publication: { kind: "none" as const } },
+		] as const;
+		for (const [index, routing] of rejectedRoutingAdds.entries()) {
+			expect(
+				await request(other, "monitor.add", {
+					name: `other-routed-add-${index}`,
+					trigger,
+					eventTypes: [`other.routed.add.${index}`],
+					...routing,
+				}),
+			).toMatchObject({ error: { code: "unauthorized" } });
+		}
+		expect(
+			registry.list().filter((monitor) => monitor.eventTypes.some((type) => type.startsWith("other.routed.add."))),
+		).toEqual([]);
+		// The configured owner session and a direct local operator may add monitors with routing.
+		const allowedRoutingAdds = [
+			{ reportTo: ownerReportOrigin },
+			{ reportTo: null },
+			{ channelTarget: { origin: ownerReportOrigin } },
+			{ publication: { kind: "target" as const, target: { origin: ownerReportOrigin } } },
+			{ publication: { kind: "none" as const } },
+		] as const;
+		for (const [actor, client] of [
+			["owner", owner],
+			["operator", operator],
+		] as const) {
+			for (const [index, routing] of allowedRoutingAdds.entries()) {
+				const added = await request(client, "monitor.add", {
+					name: `${actor}-routed-add-${index}`,
+					trigger,
+					eventTypes: [`${actor}.routed.add.${index}`],
+					...routing,
+				});
+				expect(added?.error).toBeUndefined();
+			}
+		}
+		// A plain local CLI connection declares no session and keeps routed creation and edits.
+		const plainAdded = await request(f.client, "monitor.add", {
+			name: "plain-cli-routed-add",
+			trigger,
+			eventTypes: ["plain.cli.routed"],
+			channelTarget: { origin: ownerOrigin },
+		});
+		expect(plainAdded?.error).toBeUndefined();
+		const plainId = plainAdded?.result?.monitorId as string;
+		const plainUpdated = await request(f.client, "monitor.update", {
+			monitorId: plainId,
+			channelTarget: { origin: ownerReportOrigin },
+		});
+		expect(plainUpdated?.error).toBeUndefined();
+		expect(registry.get(plainId)?.channelTarget).toEqual({ origin: ownerReportOrigin });
+		// A non-owner hosted session may operate an ordinary monitor, but must not redirect where its reports or output go.
+		expect(await request(other, "monitor.update", { monitorId: pinnedId, reportTo: otherOrigin })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(await request(other, "monitor.update", { monitorId: pinnedId, reportTo: null })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(
+			await request(other, "monitor.update", {
+				monitorId: pinnedId,
+				publication: { kind: "target", target: { origin: otherOrigin } },
+			}),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(
+			await request(other, "monitor.update", {
+				monitorId: followId,
+				channelTarget: { origin: otherOrigin },
+			}),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(registry.get(pinnedId)?.reportTo).toEqual(ownerOrigin);
+		expect(registry.get(followId)?.channelTarget).toEqual({ origin: ownerOrigin });
+		expect(registry.get(followId)?.reportTo).toEqual(ownerOrigin);
+		// Non-routing edits remain available to a current non-owner hosted session.
+		expect(await request(other, "monitor.update", { monitorId: pinnedId, enabled: false })).toMatchObject({
+			result: { monitorId: pinnedId },
+		});
+		// The configured owner session and a direct local operator may change routing.
+		expect(await request(owner, "monitor.update", { monitorId: pinnedId, reportTo: ownerReportOrigin })).toMatchObject({
+			result: { monitorId: pinnedId },
+		});
+		expect(registry.get(pinnedId)?.reportTo).toEqual(ownerReportOrigin);
+		expect(
+			await request(operator, "monitor.update", {
+				monitorId: followId,
+				channelTarget: { origin: ownerReportOrigin },
+			}),
+		).toMatchObject({ result: { monitorId: followId } });
+		expect(registry.get(followId)?.channelTarget).toEqual({ origin: ownerReportOrigin });
+		expect(registry.get(followId)?.reportTo).toEqual(ownerReportOrigin);
+	} finally {
+		other.close();
+		owner.close();
+		operator.close();
+		f.client.close();
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
+});
+
+test("monitor.list and monitor.inspect redact local canonical repository identities from tokenless, adapter, and non-owner session callers while revealing them to the owner and direct operators", async () => {
 	const f = await workSocketFixture();
 	const operatorToken = "ef".repeat(32);
 	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
@@ -6816,6 +7365,13 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 		return client;
 	};
 	const operator = await connectOperator(operatorToken);
+	const adapterWithOperator = await connect(f.config.socketPath);
+	adapterWithOperator.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" }, operatorToken },
+	});
+	await waitFor(adapterWithOperator.frames, 1);
 	const localAdded = await request(operator, "monitor.add", {
 		name: "repo-followup-repo",
 		trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
@@ -6835,12 +7391,26 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 	const operatorList = await request(operator, "monitor.list", {});
 	const operatorLocal = operatorList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
 	expect(operatorLocal?.canonicalRepository).toBe(":local:srv/private/repo");
+	const operatorInspectLocal = await request(operator, "monitor.inspect", { monitorId: localId });
+	expect(operatorInspectLocal?.error).toBeUndefined();
+	expect(operatorInspectLocal?.result?.monitor?.canonicalRepository).toBe(":local:srv/private/repo");
 	const tokenlessList = await request(f.client, "monitor.list", {});
 	const tokenlessLocal = tokenlessList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
 	expect(tokenlessLocal).toBeDefined();
 	expect(tokenlessLocal?.canonicalRepository).toBeUndefined();
+	const tokenlessInspectLocal = await request(f.client, "monitor.inspect", { monitorId: localId });
+	expect(tokenlessInspectLocal?.error).toBeUndefined();
+	expect(tokenlessInspectLocal?.result?.monitor?.canonicalRepository).toBeUndefined();
+	const adapterList = await request(adapterWithOperator, "monitor.list", {});
+	const adapterLocal = adapterList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
+	expect(adapterLocal).toBeDefined();
+	expect(adapterLocal?.canonicalRepository).toBeUndefined();
+	const adapterInspectLocal = await request(adapterWithOperator, "monitor.inspect", { monitorId: localId });
+	expect(adapterInspectLocal?.error).toBeUndefined();
+	expect(adapterInspectLocal?.result?.monitor?.canonicalRepository).toBeUndefined();
 	const other = await connectSession(sessionPrincipalToken(f.database, otherKey, 0));
 	const owner = await connectSession(sessionPrincipalToken(f.database, ownerKey, 0));
+	const invalid = await connectSession("gwp1.invalid.token");
 	try {
 		const otherList = await request(other, "monitor.list", {});
 		const otherLocal = otherList?.result?.monitors?.find((monitor: any) => monitor.monitorId === localId);
@@ -6858,9 +7428,79 @@ test("monitor.list and monitor.inspect redact local canonical repository identit
 		expect(ownerLocal?.canonicalRepository).toBe(":local:srv/private/repo");
 		const ownerInspectLocal = await request(owner, "monitor.inspect", { monitorId: localId });
 		expect(ownerInspectLocal?.result?.monitor?.canonicalRepository).toBe(":local:srv/private/repo");
+		expect(await request(invalid, "monitor.list", {})).toMatchObject({ error: { code: "unauthorized" } });
+		expect(await request(invalid, "monitor.inspect", { monitorId: localId })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
 	} finally {
 		other.close();
 		owner.close();
+		invalid.close();
+		adapterWithOperator.close();
+		operator.close();
+		f.client.close();
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
+});
+
+test("monitor.list and monitor.inspect redact local canonical repository identities from current hosted sessions when no owner target is configured", async () => {
+	const f = await workSocketFixture({ omitOwnerTarget: true });
+	const operatorToken = "fa".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	const sessionOrigin = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "ownerless-results",
+	} as const;
+	const sessionKey = originKey(sessionOrigin);
+	await f.port.bind({ originKey: sessionKey, epoch: 0, repo: directory });
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `monitor-ownerless-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectSession = async (sessionToken: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], sessionToken } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const connectOperator = async (token: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], operatorToken: token } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const operator = await connectOperator(operatorToken);
+	try {
+		const added = await request(operator, "monitor.add", {
+			name: "repo-followup-repo",
+			trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+			eventTypes: ["repo-followup.repo.hourly"],
+			canonicalRepository: "/srv/private/repo",
+		});
+		expect(added?.error).toBeUndefined();
+		const monitorId = added?.result?.monitorId as string;
+		const session = await connectSession(sessionPrincipalToken(f.database, sessionKey, 0));
+		try {
+			const list = await request(session, "monitor.list", {});
+			const local = list?.result?.monitors?.find((monitor: any) => monitor.monitorId === monitorId);
+			expect(local).toBeDefined();
+			expect(local?.canonicalRepository).toBeUndefined();
+			const inspect = await request(session, "monitor.inspect", { monitorId });
+			expect(inspect?.error).toBeUndefined();
+			expect(inspect?.result?.monitor?.canonicalRepository).toBeUndefined();
+			const operatorInspect = await request(operator, "monitor.inspect", { monitorId });
+			expect(operatorInspect?.error).toBeUndefined();
+			expect(operatorInspect?.result?.monitor?.canonicalRepository).toBe(":local:srv/private/repo");
+		} finally {
+			session.close();
+		}
+	} finally {
 		operator.close();
 		f.client.close();
 		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
