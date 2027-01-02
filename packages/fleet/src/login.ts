@@ -3,7 +3,8 @@ import type { GajaeRuntime } from "./runtime";
 export const ENGINES = ["claude", "codex", "agy", "gjc"] as const;
 export type Engine = (typeof ENGINES)[number];
 
-/** Sign-ins that need neither a terminal nor a browser on the same machine. gjc has one per provider. */
+/** Sign-ins that need neither a terminal nor a browser on the same machine. gjc has one per provider,
+ * but never Antigravity: that account is used only through its own CLI, the agy engine. */
 export const LOGIN_METHODS = ["claude", "codex", "agy", "gjc-codex", "gjc-claude"] as const;
 export type LoginMethod = (typeof LOGIN_METHODS)[number];
 

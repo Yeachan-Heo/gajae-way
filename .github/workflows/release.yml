@@ -277,6 +277,13 @@ jobs:
           name: gajae-macos-app
           path: dist/Gajae-macos-arm64.zip
           if-no-files-found: error
+      # Gatekeeper blocks a browser download that is not notarized, so an ad-hoc DMG is not released.
+      - uses: actions/upload-artifact@v4
+        if: env.NOTARY_PROFILE != ''
+        with:
+          name: gajae-macos-dmg
+          path: dist/Gajae-macos-arm64.dmg
+          if-no-files-found: error
 
   # The image uses the workflow's own release binaries, so it can be published
   # before the GitHub release exposes the app and binaries publicly.
@@ -356,6 +363,7 @@ jobs:
           files: |
             release/*.tar.gz
             release/*.zip
+            release/*.dmg
           generate_release_notes: true
           draft: false
           # A tag push matches `v*.*.*` including prerelease tags, so the GitHub
