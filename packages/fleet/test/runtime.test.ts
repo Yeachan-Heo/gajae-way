@@ -69,7 +69,15 @@ function fakeLima(defaultDriver: string) {
 		mkdirSync(join(home, name));
 		writeFileSync(config(name), yaml);
 	};
-	const driver = (name: string) => /^vmType: (.*)$/m.exec(readFileSync(config(name), "utf8"))?.[1] ?? defaultDriver;
+	const driver = (name: string) => {
+		const yaml = readFileSync(config(name), "utf8");
+		try {
+			const parsed = Bun.YAML.parse(yaml) as unknown;
+			if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && Object.hasOwn(parsed, "vmType"))
+				return String((parsed as Record<string, unknown>).vmType);
+		} catch {}
+		return defaultDriver;
+	};
 	const run: CommandRunner = async (command) => {
 		calls.push(command);
 		const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
@@ -145,6 +153,35 @@ test("lima keeps the driver of macOS VMs that load, and one named in the VM's ow
 		await expect(fake.lima("darwin").start("own")).rejects.toThrow("configuration errors");
 		expect(fake.read("gajae-own")).toBe("vmType: krunkit\n");
 		expect(fake.calls.flat().filter((argument) => argument.startsWith("--vm-type"))).toEqual([]);
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima does not append a duplicate driver when the VM names one with quoted or spaced YAML", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		const configs = ['"vmType": krunkit\n', "'vmType': krunkit\n", "vmType : krunkit\n"];
+		for (const [index, yaml] of configs.entries()) {
+			const name = `own${index}`;
+			fake.add(`gajae-${name}`, yaml);
+			await fake.ownership.set(name, { attempt: "existing" });
+			await expect(fake.lima("darwin").start(name)).rejects.toThrow("configuration errors");
+			expect(fake.read(`gajae-${name}`)).toBe(yaml);
+		}
+	} finally {
+		fake.remove();
+	}
+});
+
+test("lima serializes concurrent driver repairs on one VM config", async () => {
+	const fake = fakeLima("krunkit");
+	try {
+		fake.add("gajae-blue", "cpus: 2");
+		await fake.ownership.set("blue", { attempt: "existing" });
+		const lima = fake.lima("darwin");
+		await Promise.all([lima.start("blue"), lima.start("blue"), lima.start("blue")]);
+		expect(fake.read("gajae-blue")).toBe("cpus: 2\nvmType: vz\n");
 	} finally {
 		fake.remove();
 	}

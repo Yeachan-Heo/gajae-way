@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { type KubeOwnershipStore, MemoryOwnership, type OwnedGajae } from "./kube";
@@ -60,9 +60,23 @@ export class LimaRuntime implements GajaeRuntime {
 		const output = await mustRun(this.run, [this.limactl, "list", "--format", format, target]);
 		if (!output.includes("vmType `krunkit` is not a registered driver")) return;
 		const config = join(output.slice(0, output.indexOf("\n")), "lima.yaml");
-		// A driver named in the VM's own config is the user's choice.
-		if (/^vmType:/m.test(await Bun.file(config).text())) return;
-		await appendFile(config, "\nvmType: vz\n");
+		// Concurrent starts of one VM must not both append. The YAML root decides whether the
+		// VM names its own driver: quoted keys and valid spacing are still `vmType`.
+		await withFileLock(
+			`${config}.lock`,
+			async () => {
+				let root: unknown;
+				try {
+					root = Bun.YAML.parse(await readFile(config, "utf8"));
+				} catch {
+					return;
+				}
+				if (typeof root !== "object" || root === null || Array.isArray(root)) return;
+				if (Object.hasOwn(root, "vmType")) return;
+				await appendFile(config, "\nvmType: vz\n");
+			},
+			"the Lima VM config is being updated by another process",
+		);
 	}
 
 	async list(): Promise<readonly Gajae[]> {

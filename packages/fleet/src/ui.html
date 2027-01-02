@@ -245,7 +245,8 @@ function gajaeView(gajae) {
 	// The pod image has no desktop yet, and a pod cannot install one itself.
 	const screen = detail?.ready && place?.kind === "local" && button("화면", () => { location.href = `/viewer#${token}/${path.slice("gajaes/".length)}`; });
 	const power = gajae.state === "running" ? button("끄기", () => run(path, "끄는 중…", () => api(`${path}/stop`, {})))
-		: gajae.state === "stopped" ? button("켜기", () => run(path, "켜는 중…", () => api(`${path}/start`, {})), "primary") : undefined;
+		: gajae.state === "stopped" ? button("켜기", () => run(path, "켜는 중…", () => api(`${path}/start`, {})), "primary")
+		: gajae.state === "broken" && place?.kind === "local" ? button("복구", () => run(path, "복구하는 중…", () => api(`${path}/start`, {})), "primary") : undefined;
 	const failure = gajae.state === "running" ? failures.get(path) : undefined;
 	const remake = (gajae.state === "failed" || failure?.includes("never finished")) && button("다시 만들기", () => run(path, "다시 만드는 중…", async () => { await api(`${path}/delete`, {}); await api(`gajaes/${gajae.place}`, { name: gajae.name, engine: engines.get(path) ?? "gjc" }); }), "primary");
 	if (!detail || detail.ready) waitingSince.delete(path);
