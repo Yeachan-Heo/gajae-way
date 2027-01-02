@@ -1,11 +1,33 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { AVATARS } from "../../cli/src/avatar";
 import { generateDiscordInviteUrl } from "../../cli/src/discord-setup";
 import { generateSlackManifestUrl } from "../../cli/src/slack-setup";
 import { API_FORMATS, assertCustomApi, type CustomApi, connectApi, listModels, setModel } from "./brain";
+import type { AsideBridge } from "./bridge";
 import { openChat } from "./chat";
 import { COPY_ENGINES, type CopyEngine, installLogin, readLocalLogin } from "./credentials";
 import type { ChatCredential, Fleet } from "./fleet";
 import { ENGINES, LOGIN_METHODS, type LoginSession, startLogin } from "./login";
+import agy from "./marks/agy.png" with { type: "file" };
+import aside from "./marks/aside.png" with { type: "file" };
+import claude from "./marks/claude.png" with { type: "file" };
+import codex from "./marks/codex.png" with { type: "file" };
+import discord from "./marks/discord.svg" with { type: "file" };
+import slack from "./marks/slack.svg" with { type: "file" };
+import telegram from "./marks/telegram.svg" with { type: "file" };
+import {
+	createSlackApp,
+	discordIdOf,
+	discordLinks,
+	type Fetcher,
+	finishSlackApp,
+	prepareDiscordBot,
+	SLACK_TOKEN_PAGE,
+	type SlackApp,
+	setSlackIcon,
+	slackSetupToken,
+} from "./messenger";
+import { ColorBook, pictureOf } from "./picture";
 import type { Places } from "./places";
 import { assertGajaeName, IdentityMismatchError, LeftoverGajaeError } from "./runtime";
 import page from "./ui.html" with { type: "text" };
@@ -14,10 +36,28 @@ import { CREDENTIAL_KINDS, type CredentialKind, type Vault } from "./vault";
 export interface FleetServerOptions {
 	readonly places: Places;
 	readonly vault: Vault;
+	/** Absent when this computer has no Aside or cannot run VMs. */
+	readonly bridge?: AsideBridge;
 	/** 0 picks a free port. */
 	readonly port?: number;
+	readonly fetcher?: Fetcher;
+	/** Where each gajae's colour is remembered; absent keeps them for this process only. */
+	readonly colorsPath?: string;
+	/** Told about every failed call, because the window shows only a short explanation. */
+	readonly onError?: (path: string, message: string) => void;
 	readonly readLocal?: (engine: CopyEngine) => Promise<string | undefined>;
 }
+
+const PICTURES: Readonly<Record<string, string>> = {
+	...Object.fromEntries(Object.entries(AVATARS).map(([color, path]) => [`/mascot/${color}.jpg`, path])),
+	"/mark/agy.png": agy,
+	"/mark/aside.png": aside,
+	"/mark/claude.png": claude,
+	"/mark/codex.png": codex,
+	"/mark/discord.svg": discord,
+	"/mark/slack.svg": slack,
+	"/mark/telegram.svg": telegram,
+};
 
 class BadRequest extends Error {}
 
@@ -63,7 +103,7 @@ function secretOf(kind: CredentialKind, body: Body): string {
 
 function chatCredential(kind: CredentialKind, secret: string): ChatCredential {
 	if (kind === "slack") return { platform: "slack", ...(JSON.parse(secret) as { botToken: string; appToken: string }) };
-	if (kind === "api") throw new BadRequest("this credential is not for a chat platform");
+	if (kind === "api" || kind === "slack-setup") throw new BadRequest("this credential is not for a chat platform");
 	return { platform: kind, token: secret };
 }
 
@@ -73,7 +113,7 @@ function chatCredential(kind: CredentialKind, secret: string): ChatCredential {
  * neither other local users nor web pages can drive it.
  */
 export function startFleetServer(options: FleetServerOptions) {
-	const { places, vault } = options;
+	const { places, vault, bridge } = options;
 	const readLocal = options.readLocal ?? ((engine) => readLocalLogin(engine));
 	const token = randomBytes(32).toString("base64url");
 	/** Gajaes being issued, or whose issue failed and has not been dismissed. Keys are `place/name`. */
@@ -82,9 +122,47 @@ export function startFleetServer(options: FleetServerOptions) {
 		{ readonly error?: string; readonly leftover?: boolean; readonly identity?: string }
 	>();
 	const logins = new Map<string, LoginSession>();
+	/** How the latest sign-in of a gajae ended; absent while one is still waiting for the person. */
+	const signIns = new Map<string, "done" | "failed">();
+	const colors = new ColorBook(options.colorsPath);
+	const fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
+	/** Slack apps waiting for their workspace's approval, by OAuth state. */
+	const approvals = new Map<
+		string,
+		{ readonly key: string; readonly app: SlackApp; finished?: Awaited<ReturnType<typeof finishSlackApp>> }
+	>();
 
-	function authorized(request: Request): boolean {
-		const given = Buffer.from(request.headers.get("x-fleet-token") ?? "");
+	/** Without a token from this person, now or earlier, the answer says where to get one. */
+	async function startSlack(key: string, fleet: Fleet, name: string, copied: string | undefined): Promise<object> {
+		const saved = (await vault.list()).find((entry) => entry.kind === "slack-setup");
+		const source = copied ?? (saved && (await vault.reveal(saved.id)).secret);
+		if (!source) return { step: "token", url: SLACK_TOKEN_PAGE };
+		let token: Awaited<ReturnType<typeof slackSetupToken>>;
+		try {
+			token = await slackSetupToken(fetcher, source);
+		} catch (error) {
+			if (copied || !saved) throw error;
+			// The saved one was revoked or used elsewhere, so a new one is needed.
+			await vault.remove(saved.id);
+			return { step: "token", url: SLACK_TOKEN_PAGE };
+		}
+		// Stored before anything else can fail: the one just used no longer works.
+		if (token.refresh) {
+			if (saved) await vault.replace(saved.id, token.refresh);
+			else await vault.add("slack-setup", "Slack", token.refresh);
+		}
+		const state = randomBytes(24).toString("base64url");
+		const app = await createSlackApp(fetcher, token.access, name, state);
+		approvals.set(state, { key, app });
+		// A missing picture must not cost the connection.
+		await pictureOf(fleet.runtime, name, (await colors.all()).get(key) ?? "coral")
+			.then((picture) => setSlackIcon(fetcher, token.access, app.appId, picture))
+			.catch((error: Error) => options.onError?.(`${key} slack icon`, error.message));
+		return { step: "approve", url: app.approveUrl };
+	}
+
+	function authorized(value: string | null): boolean {
+		const given = Buffer.from(value ?? "");
 		const expected = Buffer.from(token);
 		return given.length === expected.length && timingSafeEqual(given, expected);
 	}
@@ -107,6 +185,8 @@ export function startFleetServer(options: FleetServerOptions) {
 				if (current && !(record.identity !== undefined && current.identity === record.identity)) {
 					// The name now holds a machine that cannot be proven to be our leftover.
 					issuing.delete(key);
+					// Its colour is its own too, and is learned when it is inspected.
+					await colors.set(key, undefined);
 					continue;
 				}
 				pending.push({ name, state: "failed", error: record.error });
@@ -117,7 +197,13 @@ export function startFleetServer(options: FleetServerOptions) {
 			hidden.add(name);
 		}
 		const visible = listed.filter(({ name }) => !hidden.has(name)).map(({ name, state }) => ({ name, state }));
-		return { gajaes: [...visible, ...pending] };
+		const known = await colors.all();
+		return {
+			gajaes: [...visible, ...pending].map((gajae) => {
+				const color = known.get(`${place}/${gajae.name}`);
+				return color ? { ...gajae, color } : gajae;
+			}),
+		};
 	}
 
 	async function issue(place: string, fleet: Fleet, body: Body): Promise<object> {
@@ -128,8 +214,9 @@ export function startFleetServer(options: FleetServerOptions) {
 		if (existing && existing.error === undefined) throw new BadRequest(`${name} is being issued`);
 		if (existing?.leftover) throw new BadRequest(`${name} still exists from a failed issue; delete it first`);
 		issuing.set(key, {});
+		const color = await colors.claim(key, name);
 		// The first issue also builds the base VM, which outlasts a request; the UI polls instead.
-		void fleet.issue(name, engine).then(
+		void fleet.issue(name, engine, undefined, color).then(
 			() => issuing.delete(key),
 			(error: Error) =>
 				issuing.set(key, {
@@ -156,8 +243,15 @@ export function startFleetServer(options: FleetServerOptions) {
 		gajaeName(name);
 		const key = `${place}/${name}`;
 		switch (action) {
-			case "inspect":
-				return await fleet.inspect(name);
+			case "inspect": {
+				const detail = await fleet.inspect(name);
+				if (detail.color) await colors.set(key, detail.color);
+				return {
+					...detail,
+					...(signIns.has(key) ? { signIn: signIns.get(key) } : {}),
+					...(place === "local" && bridge ? { aside: bridge.connected(name) } : {}),
+				};
+			}
 			case "start":
 				await fleet.runtime.start(name);
 				return {};
@@ -176,20 +270,27 @@ export function startFleetServer(options: FleetServerOptions) {
 						}
 					}
 					issuing.delete(key);
+					await colors.set(key, undefined);
 					return {};
 				}
 				if (pending) throw new BadRequest(`${name} is being issued`);
 				logins.get(key)?.cancel();
 				await fleet.runtime.delete(name);
+				await colors.set(key, undefined);
 				return {};
 			}
 			case "login": {
 				logins.get(key)?.cancel();
+				signIns.delete(key);
 				const session = await startLogin(fleet.runtime, name, oneOf(LOGIN_METHODS, body, "method"));
 				logins.set(key, session);
-				// The UI learns the outcome from `inspect`; a refused login only ends the session.
-				const finish = () => void (logins.get(key) === session && logins.delete(key));
-				session.done.then(finish, finish);
+				// The UI learns the outcome from `inspect`. A session that a newer one replaced has none.
+				const finish = (outcome: "done" | "failed") => () => {
+					if (logins.get(key) !== session) return;
+					logins.delete(key);
+					signIns.set(key, outcome);
+				};
+				session.done.then(finish("done"), finish("failed"));
 				return session.prompt;
 			}
 			case "login-code": {
@@ -213,10 +314,23 @@ export function startFleetServer(options: FleetServerOptions) {
 				await connectApi(fleet.runtime, name, JSON.parse(secret) as CustomApi);
 				return {};
 			}
+			case "engine":
+				logins.get(key)?.cancel();
+				signIns.delete(key);
+				await fleet.changeEngine(name, oneOf(ENGINES, body, "engine"));
+				// The engine did change, so a browser that is not back yet must not report a failure.
+				if (place === "local")
+					await bridge?.reconnect(name).catch((error: Error) => options.onError?.(`${key} aside`, error.message));
+				return {};
 			case "models":
-				return { models: await listModels(fleet.runtime, name) };
+				return { models: await listModels(fleet.runtime, name, (await fleet.inspect(name)).engine) };
 			case "model":
-				await setModel(fleet.runtime, name, text(body, "model"));
+				await setModel(
+					fleet.runtime,
+					name,
+					(await fleet.inspect(name)).engine,
+					body.model === "" ? undefined : text(body, "model"),
+				);
 				return {};
 			case "chat": {
 				const chat = await openChat(fleet.runtime, name);
@@ -228,6 +342,40 @@ export function startFleetServer(options: FleetServerOptions) {
 				} finally {
 					await chat.close();
 				}
+			}
+			case "slack":
+				return await startSlack(key, fleet, name, typeof body.token === "string" ? body.token.trim() : undefined);
+			case "slack-approved": {
+				const state = text(body, "state");
+				const approval = approvals.get(state);
+				if (approval?.key !== key) throw new BadRequest("this approval was not started here; connect Slack again");
+				const { app } = approval;
+				// Slack accepts a code once. Keeping the result lets a failed connection be tried
+				// again with the same app instead of creating another one.
+				if (!approval.finished) {
+					approval.finished = await finishSlackApp(fetcher, app, text(body, "code"));
+					const stored = { botToken: approval.finished.botToken, appToken: app.appToken };
+					await vault.add("slack", `${approval.finished.team.slice(0, 40)} · ${app.appId}`, JSON.stringify(stored));
+				}
+				const { botToken, owner, team } = approval.finished;
+				await fleet.connect(name, { platform: "slack", botToken, appToken: app.appToken }, owner);
+				approvals.delete(state);
+				return { team };
+			}
+			case "discord-links": {
+				// Only the first part of the token leaves the gajae; it is the bot's public id.
+				const script = 'cut -d. -f1 "$HOME/.gajaeway/secrets/discord-token"';
+				const { stdout } = await fleet.runtime.exec(name, ["sh", "-c", script]);
+				return discordLinks(discordIdOf(stdout.trim()));
+			}
+			case "discord": {
+				const token = text(body, "token");
+				const bot = await prepareDiscordBot(fetcher, token);
+				await fleet.connect(name, { platform: "discord", token });
+				const known = (await vault.list()).filter((entry) => entry.kind === "discord" && entry.label === bot.name);
+				for (const { id } of known) await vault.remove(id);
+				await vault.add("discord", bot.name, token);
+				return bot;
 			}
 			case "connect": {
 				const { entry, secret } = await vault.reveal(text(body, "credential"));
@@ -247,7 +395,12 @@ export function startFleetServer(options: FleetServerOptions) {
 		signal: AbortSignal,
 	): Promise<object | undefined> {
 		const [resource, id, action] = path;
-		if (method === "GET" && resource === "state") return { places: await places.list(), vault: await vault.list() };
+		if (method === "GET" && resource === "state")
+			return {
+				places: await places.list(),
+				vault: await vault.list(),
+				...(bridge ? { aside: await bridge.enabled() } : {}),
+			};
 		if (method === "GET" && resource === "contexts") return { contexts: await places.contexts() };
 		if (resource === "gajaes" && id !== undefined) {
 			const fleet = await places.fleet(id);
@@ -272,6 +425,11 @@ export function startFleetServer(options: FleetServerOptions) {
 		}
 		if (resource === "vault" && id !== undefined && action === "delete") {
 			await vault.remove(id);
+			return {};
+		}
+		if (resource === "aside" && bridge) {
+			if (typeof body.enabled !== "boolean") throw new BadRequest("enabled must be true or false");
+			await bridge.setEnabled(body.enabled);
 			return {};
 		}
 		if (resource === "slack-app") return { url: generateSlackManifestUrl({ appName: text(body, "name") }) };
@@ -299,11 +457,17 @@ export function startFleetServer(options: FleetServerOptions) {
 						"cache-control": "no-store",
 						"referrer-policy": "no-referrer",
 						"content-security-policy":
-							"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+							"default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 					},
 				});
+			// Brand artwork, the same pictures the bots wear; nothing here is private.
+			if (Object.hasOwn(PICTURES, url.pathname))
+				return new Response(Bun.file(PICTURES[url.pathname] as string), {
+					headers: { "cache-control": "max-age=86400" },
+				});
 			if (!url.pathname.startsWith("/api/")) return new Response(null, { status: 404 });
-			if (!authorized(request)) return Response.json({ error: "unauthorized" }, { status: 401 });
+			if (!authorized(request.headers.get("x-fleet-token")))
+				return Response.json({ error: "unauthorized" }, { status: 401 });
 			try {
 				const body = request.method === "POST" ? ((await request.json()) as Body) : {};
 				const path = url.pathname.slice(5).split("/").map(decodeURIComponent);
@@ -311,6 +475,7 @@ export function startFleetServer(options: FleetServerOptions) {
 				return result ? Response.json(result) : new Response(null, { status: 404 });
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
+				options.onError?.(url.pathname, message);
 				return Response.json({ error: message }, { status: error instanceof BadRequest ? 400 : 500 });
 			}
 		},

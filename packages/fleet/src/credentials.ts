@@ -18,8 +18,8 @@ interface EngineLogin {
 	readonly status: string;
 }
 
-/** A custom API counts as well: it needs no login. */
-const GJC_STATUS = `test -s "$HOME/.gajaeway/secrets/custom-api-key" || GJC_CODING_AGENT_DIR="$HOME/.gajaeway/broker/agent" "$HOME/.gajaeway/gjc/current/bin/gjc" accounts list --json | jq -e 'any(.accounts[]; .source != "env" and (.disabled | not))'`;
+/** Prints one connected provider per line. A custom API counts as well: it needs no login. */
+const GJC_STATUS = `if test -s "$HOME/.gajaeway/secrets/custom-api-key"; then echo custom; fi; GJC_CODING_AGENT_DIR="$HOME/.gajaeway/broker/agent" "$HOME/.gajaeway/gjc/current/bin/gjc" accounts list --json | jq -r '.accounts[] | select(.source != "env" and (.disabled | not)) | .provider'`;
 
 const LOGINS: Readonly<Record<CopyEngine, EngineLogin>> = {
 	claude: { file: ".claude/.credentials.json", status: "claude auth status | jq -e .loggedIn" },
@@ -53,10 +53,12 @@ export async function readLocalLogin(engine: CopyEngine, source: LocalSource = {
 	}
 }
 
-export async function isLoggedIn(runtime: GajaeRuntime, name: string, engine: Engine): Promise<boolean> {
+/** What the engine can use: for gjc its providers, for the others the engine itself once signed in. */
+export async function connectedLogins(runtime: GajaeRuntime, name: string, engine: Engine): Promise<readonly string[]> {
 	const status = engine === "gjc" ? GJC_STATUS : LOGINS[engine].status;
 	const result = await runtime.exec(name, ["sh", "-c", `${GUEST_PATH}${status}`]);
-	return result.exitCode === 0;
+	if (engine === "gjc") return [...new Set(result.stdout.split("\n").filter(Boolean))];
+	return result.exitCode === 0 ? [engine] : [];
 }
 
 /** Places a login in a gajae and confirms that the engine accepts it there. */
@@ -70,6 +72,6 @@ export async function installLogin(
 		'set -eu; umask 077; target="$HOME/$1"; mkdir -p "$(dirname "$target")"; cat > "$target.tmp"; mv "$target.tmp" "$target"';
 	const written = await runtime.exec(name, ["sh", "-c", script, "sh", LOGINS[engine].file], secret);
 	if (written.exitCode !== 0) throw new Error(`could not store the ${engine} login: ${written.stderr.trim()}`);
-	if (!(await isLoggedIn(runtime, name, engine)))
+	if ((await connectedLogins(runtime, name, engine)).length === 0)
 		throw new Error(`${engine} did not accept the copied login; sign in from the gajae instead`);
 }

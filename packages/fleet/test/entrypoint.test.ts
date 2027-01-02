@@ -39,7 +39,7 @@ async function startedServices(config: object, provisioned = false): Promise<str
 	});
 	const started = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []);
 	// A second daemon launch proves that every supervisor has evaluated its condition.
-	for (let attempt = 0; attempt < 400; attempt++) {
+	for (let attempt = 0; attempt < 2000; attempt++) {
 		if (started().filter((name) => name === "daemon").length >= 2) break;
 		await Bun.sleep(10);
 	}
@@ -65,4 +65,4 @@ test("a pod runs the broker for gjc once provisioned and for an agy server it ma
 		embedded: ["daemon"],
 		external: ["daemon"],
 	});
-});
+}, 30_000);

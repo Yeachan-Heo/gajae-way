@@ -1,5 +1,9 @@
+import { parseAgyModelsOutput } from "../../gateway/src/orchestrator/agy-stream";
 import { parseListModelsOutput } from "../../gateway/src/orchestrator/broker";
-import { GUEST_PATH } from "./login";
+import { claudeRuntimeAdapter } from "../../gateway/src/orchestrator/claude-engine";
+import { parseCodexModels } from "../../gateway/src/orchestrator/codex-engine";
+import { cliModelSelectorError } from "../../protocol/src/cli-engines";
+import { type Engine, GUEST_PATH } from "./login";
 import type { CommandResult, GajaeRuntime } from "./runtime";
 import servicesScript from "./services.sh" with { type: "text" };
 
@@ -69,23 +73,36 @@ export async function connectApi(runtime: GajaeRuntime, name: string, api: Custo
 	assertCustomApi(api);
 	const script = `set -eu\n${servicesScript}\nbun -e "$1"; restart_services`;
 	must(await runtime.exec(name, ["sh", "-c", script, "sh", WRITE_API], JSON.stringify(api)), "connecting the API");
-	if (api.model) await setModel(runtime, name, `custom/${api.model}`);
+	if (api.model) await setModel(runtime, name, "gjc", `custom/${api.model}`);
 }
 
-/** `provider/model` ids of every provider this gjc gajae is connected to. */
-export async function listModels(runtime: GajaeRuntime, name: string): Promise<readonly string[]> {
-	const script = `${GUEST_PATH}home="$HOME/.gajaeway"
+/** What `setModel` accepts for this gajae: `provider/model` for gjc, the CLI's own ids for the others. */
+export async function listModels(runtime: GajaeRuntime, name: string, engine: Engine): Promise<readonly string[]> {
+	const ask = async (command: string) =>
+		must(await runtime.exec(name, ["sh", "-c", `${GUEST_PATH}${command}`]), "listing models");
+	if (engine === "claude") return await claudeRuntimeAdapter.listModels(() => Promise.reject(new Error("not needed")));
+	if (engine === "codex") return parseCodexModels(await ask("codex debug models"));
+	if (engine === "agy") return parseAgyModelsOutput(await ask("agy models"));
+	const script = `home="$HOME/.gajaeway"
 if [ -f "$home/secrets/custom-api-key" ]; then export GAJAE_CUSTOM_API_KEY="$(cat "$home/secrets/custom-api-key")"; fi
 GJC_CODING_AGENT_DIR="$home/broker/agent" exec "$home/gjc/current/bin/gjc" --list-models`;
-	return parseListModelsOutput(must(await runtime.exec(name, ["sh", "-c", script]), "listing models"));
+	return parseListModelsOutput(await ask(script));
 }
 
-/** Changes the default model. The gateway reloads it without interrupting running turns. */
-export async function setModel(runtime: GajaeRuntime, name: string, model: string): Promise<void> {
-	if (!/^[!-~]+\/[!-~]+$/.test(model)) throw new Error("the model must look like provider/model");
+/**
+ * Changes the default model; without one, a CLI engine uses its own default. The
+ * gateway reloads it without interrupting running turns.
+ */
+export async function setModel(runtime: GajaeRuntime, name: string, engine: Engine, model?: string): Promise<void> {
+	if (engine === "gjc") {
+		if (!model || !/^[!-~]+\/[!-~]+$/.test(model)) throw new Error("the model must look like provider/model");
+	} else if (model !== undefined) {
+		const error = cliModelSelectorError(engine, model);
+		if (error) throw new Error(error);
+	}
 	// The bracket keeps the pattern from matching this shell's own command line.
 	const script = `set -eu; umask 077; config="$HOME/.gajaeway/config.json"
-jq --arg model "$1" '.model = $model' "$config" > "$config.tmp"; mv "$config.tmp" "$config"
+jq --arg model "$1" 'if $model == "" then del(.model) else .model = $model end' "$config" > "$config.tmp"; mv "$config.tmp" "$config"
 pkill -HUP -u "$(id -u)" -f '/gajaeway-[g]ateway daemon' || true`;
-	must(await runtime.exec(name, ["sh", "-c", script, "sh", model]), "choosing the model");
+	must(await runtime.exec(name, ["sh", "-c", script, "sh", model ?? ""]), "choosing the model");
 }

@@ -21,12 +21,8 @@ if [ ! -f "$GAJAEWAY_HOME/config.json" ]; then
 	mv "$GAJAEWAY_HOME/config.json.tmp" "$GAJAEWAY_HOME/config.json"
 fi
 if [ "$ENGINE" = gjc ] && [ ! -f "$GAJAEWAY_HOME/broker/provision/manifest.json" ]; then
-	# Installs the pinned gjc. The broker then needs a credential store to exist, and
-	# `logout` is the gjc command that creates an empty one.
-	gajaeway services install --bin-dir "$(dirname "$(command -v gajaeway)")"
-	SEED="$(mktemp -d)"
-	GJC_CODING_AGENT_DIR="$SEED" "$GAJAEWAY_HOME/gjc/current/bin/gjc" auth-broker logout anthropic
-	gajaeway setup --broker-agent --from "$SEED"
-	rm -rf "$SEED"
+	provision_gjc
 fi
 restart_services
+# A machine that loses power right after this would otherwise keep a half-written install.
+sync
