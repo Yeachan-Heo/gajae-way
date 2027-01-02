@@ -398,7 +398,19 @@ function guide(node, { url, open, steps, kind, label, placeholder }) {
 }
 const finished = (node, message, ...actions) => node.replaceChildren(text("p", message), el("div", { className: "actions" }, ...actions, button("완료", () => done(node))));
 
+/** Goes on with the app this gajae already has; a new one is made only when there is none. */
 async function slack(node, path, name) {
+	wait(node, "Slack 앱을 확인하는 중…");
+	const next = await api(`${path}/slack-reuse`, {});
+	if (next.step === "connected") return finished(node, `같은 앱으로 다시 연결했어요. ${next.team}에서 ${name}에게 DM을 보내 보세요.`, replaceSlack(node, path, name));
+	if (next.step !== "approve") return await newSlack(node, path, name);
+	const approving = approveSlack(node, path, name, next.url);
+	// The app may have been deleted in Slack meanwhile; then its approval can never succeed.
+	node.append(el("div", { className: "actions" }, replaceSlack(node, path, name)));
+	await approving;
+}
+const replaceSlack = (node, path, name) => button("새 앱으로 바꾸기", () => newSlack(node, path, name).catch((error) => retry(node, error.message, () => done(node))), "quiet");
+async function newSlack(node, path, name) {
 	let copied;
 	// Creating an app is visible in the workspace, so it starts from a button, not from opening this step.
 	if (state.vault.some((entry) => entry.kind === "slack-setup"))
@@ -411,7 +423,10 @@ async function slack(node, path, name) {
 		wait(node, `${name} 앱을 만드는 중…`);
 		next = await api(`${path}/slack`, { token: copied });
 	}
-	const approved = await guide(node, { url: next.url, open: "Slack에서 허용하기 ↗", kind: "slack-code", label: "허용한 뒤 열린 페이지 주소", placeholder: "https://localhost/gajae/slack?code=…", steps: [`${name} 앱이 만들어졌어요. Slack에서 허용을 누르세요.`, "연결할 수 없다는 페이지가 나오면 정상이에요. 그 페이지의 주소를 복사하세요."] });
+	await approveSlack(node, path, name, next.url);
+}
+async function approveSlack(node, path, name, url) {
+	const approved = await guide(node, { url, open: "Slack에서 허용하기 ↗", kind: "slack-code", label: "허용한 뒤 열린 페이지 주소", placeholder: "https://localhost/gajae/slack?code=…", steps: [`${name} 앱이 만들어졌어요. Slack에서 허용을 누르세요.`, "연결할 수 없다는 페이지가 나오면 정상이에요. 그 페이지의 주소를 복사하세요."] });
 	if (!URL.canParse(approved.value)) throw new Error("허용한 뒤 열린 페이지의 주소 전체를 복사해 주세요.");
 	const query = new URL(approved.value).searchParams;
 	// Trying again continues with the app that already exists.

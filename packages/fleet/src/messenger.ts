@@ -85,6 +85,23 @@ export async function createSlackApp(fetcher: Fetcher, access: string, name: str
 	};
 }
 
+const SLACK_DEAD = /: (?:invalid_auth|not_authed|token_revoked|token_expired|account_inactive)$/;
+
+/**
+ * The workspace of an app whose tokens still work, or undefined when Slack says they
+ * never will again. Any other failure is thrown: an outage must not look like a lost app.
+ */
+export async function slackTeam(fetcher: Fetcher, botToken: string, appToken: string): Promise<string | undefined> {
+	try {
+		const body = await slack(fetcher, "auth.test", { token: botToken });
+		await slack(fetcher, "apps.connections.open", { token: appToken });
+		return need(body, "team");
+	} catch (error) {
+		if (SLACK_DEAD.test((error as Error).message)) return undefined;
+		throw error;
+	}
+}
+
 /** Gives the app its picture. Slack wants 512 to 2000 pixels; ours are 512. */
 export async function setSlackIcon(
 	fetcher: Fetcher,

@@ -26,6 +26,7 @@ import {
 	type SlackApp,
 	setSlackIcon,
 	slackSetupToken,
+	slackTeam,
 } from "./messenger";
 import { ColorBook, pictureOf } from "./picture";
 import type { Places } from "./places";
@@ -127,12 +128,38 @@ export function startFleetServer(options: FleetServerOptions) {
 	const colors = new ColorBook(options.colorsPath);
 	const fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
 	/** Slack apps waiting for their workspace's approval, by OAuth state. */
+	/** Slack apps being created right now. Keys are `place/name`. */
+	const creating = new Map<string, Promise<object>>();
 	const approvals = new Map<
 		string,
 		{ readonly key: string; readonly app: SlackApp; finished?: Awaited<ReturnType<typeof finishSlackApp>> }
 	>();
 
 	/** Without a token from this person, now or earlier, the answer says where to get one. */
+	/** Connects with the app this gajae already has, so that connecting again never makes another one. */
+	async function reuseSlack(key: string, fleet: Fleet, name: string): Promise<object> {
+		const waiting = [...approvals].findLast(([, approval]) => approval.key === key);
+		if (waiting?.[1].finished) {
+			const [state, { app, finished }] = waiting;
+			const { botToken, owner, team } = finished;
+			await fleet.connect(name, { platform: "slack", botToken, appToken: app.appToken }, owner);
+			approvals.delete(state);
+			return { step: "connected", team };
+		}
+		const script =
+			'cd "$HOME/.gajaeway/secrets" 2>/dev/null && cat slack-bot-token slack-app-token 2>/dev/null || true';
+		const { exitCode, stdout } = await fleet.runtime.exec(name, ["sh", "-c", script]);
+		if (exitCode !== 0) throw new Error(`${name}: could not look for its Slack app`);
+		const [botToken, appToken] = stdout.split("\n");
+		const team = botToken && appToken ? await slackTeam(fetcher, botToken, appToken) : undefined;
+		// Without a working app, one that was made but not approved yet is next in line.
+		if (!botToken || !appToken || team === undefined)
+			return waiting ? { step: "approve", url: waiting[1].app.approveUrl } : { step: "none" };
+		// Its owner is already recorded in the gajae and stays.
+		await fleet.connect(name, { platform: "slack", botToken, appToken });
+		return { step: "connected", team };
+	}
+
 	async function startSlack(key: string, fleet: Fleet, name: string, copied: string | undefined): Promise<object> {
 		const saved = (await vault.list()).find((entry) => entry.kind === "slack-setup");
 		const source = copied ?? (saved && (await vault.reveal(saved.id)).secret);
@@ -343,8 +370,17 @@ export function startFleetServer(options: FleetServerOptions) {
 					await chat.close();
 				}
 			}
-			case "slack":
-				return await startSlack(key, fleet, name, typeof body.token === "string" ? body.token.trim() : undefined);
+			case "slack-reuse":
+				return await reuseSlack(key, fleet, name);
+			case "slack": {
+				// A second click while Slack is still answering gets the same app.
+				const current = creating.get(key);
+				if (current) return await current;
+				const token = typeof body.token === "string" ? body.token.trim() : undefined;
+				const started = startSlack(key, fleet, name, token).finally(() => creating.delete(key));
+				creating.set(key, started);
+				return await started;
+			}
 			case "slack-approved": {
 				const state = text(body, "state");
 				const approval = approvals.get(state);
