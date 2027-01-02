@@ -34,6 +34,12 @@ export interface SlackAdapterConfig {
 	 * half-open socket. Default 15 minutes; minimum 30 seconds.
 	 */
 	readonly socketLivenessTimeoutMs?: number;
+	/**
+	 * Save attachments that are not native PNG/JPEG input under
+	 * `$GAJAEWAY_HOME/adapters/slack/inbound-files` and give the persona their
+	 * paths. Opt-in: it writes files chosen by chat participants to this host.
+	 */
+	readonly inboundFiles?: boolean;
 	/** Voice clips in, spoken replies out. Absent keeps every voice behaviour off. */
 	readonly voice?: SlackVoiceConfig;
 }
@@ -125,6 +131,9 @@ export async function loadSlackAdapterConfig(
 	}
 	if (config.liveReplies !== undefined && typeof config.liveReplies !== "boolean") {
 		throw new SlackAdapterStartupError("Slack adapter liveReplies must be a boolean when set.");
+	}
+	if (config.inboundFiles !== undefined && typeof config.inboundFiles !== "boolean") {
+		throw new SlackAdapterStartupError("Slack adapter inboundFiles must be a boolean when set.");
 	}
 	if (
 		config.socketLivenessTimeoutMs !== undefined &&

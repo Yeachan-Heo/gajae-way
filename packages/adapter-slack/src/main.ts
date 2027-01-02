@@ -35,6 +35,7 @@ import {
 import { SlackDirectory, slackAuthorTrust } from "./author";
 import { adapterHome, type LoadedSlackAdapterConfig, loadSlackAdapterConfig } from "./config";
 import { SlackFileShares } from "./file-shares";
+import { INBOUND_FILE_SWEEP_INTERVAL_MS, SlackInboundFiles, slackInboundFilesDir } from "./inbound-files";
 import { describePanelResponse, type SlackBlockAction } from "./interactions";
 import { type LiveMessage, LiveReplyTracker } from "./live-reply";
 
@@ -228,7 +229,7 @@ export function extractBotCommand(message: SlackInboundMessage, botUserId: strin
 	if (!/^[ \t]+/.test(rest)) return undefined;
 	const command = rest.trim();
 	if (/[\r\n`]/.test(command) || command.includes("<@")) return undefined;
-	return /^\/(?:new|reset|model|monitor|restart)(?:[ \t]+[^\r\n]*)?$/.test(command)
+	return /^\/(?:new|reset|stop|model|monitor|restart)(?:[ \t]+[^\r\n]*)?$/.test(command)
 		? command.replace(/^(\S+)[ \t]+/, "$1 ")
 		: undefined;
 }
@@ -926,7 +927,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 		}
 	}
 
-	async canTranscribe(origin: OriginRef, engagement: EngagementContext): Promise<boolean> {
+	async wouldEngage(origin: OriginRef, engagement: EngagementContext): Promise<boolean> {
 		// A failed optional probe must not disconnect the client before chat.send.
 		try {
 			const client = this.#client;
@@ -1214,6 +1215,10 @@ export async function startSlackAdapter(
 		voiceFetch?: typeof fetch;
 		/** Relay ticket exchange transport; defaults to global fetch. */
 		relayFetch?: (input: string, init?: RequestInit) => Promise<Response>;
+		/** Slack file transport for `inboundFiles`. */
+		fileFetch?: typeof fetch;
+		/** Where `inboundFiles` are saved; defaults to a directory under the adapter home. */
+		inboundFilesDir?: string;
 		recoveryCursorPath?: string;
 		now?: () => number;
 		connectGateway?: (gateway: ReconnectingGateway) => Promise<void>;
@@ -1325,6 +1330,39 @@ export async function startSlackAdapter(
 		(files ?? []).some(isSlackNativeImage)
 			? imageBudget.run(() => prepareSlackImages(files, config.botToken, ports.imageFetch))
 			: prepareSlackImages(files, config.botToken, ports.imageFetch);
+	const inboundFiles =
+		config.inboundFiles === true
+			? new SlackInboundFiles({
+					directory: ports.inboundFilesDir ?? slackInboundFilesDir(adapterHome()),
+					botToken: config.botToken,
+					...(ports.fileFetch ? { fetch: ports.fileFetch } : {}),
+					log: (line) => log.error(line),
+				})
+			: undefined;
+	if (inboundFiles) {
+		void inboundFiles.sweep();
+		// Retention must also hold for an adapter that receives no further files.
+		setInterval(() => void inboundFiles.sweep(), INBOUND_FILE_SWEEP_INTERVAL_MS).unref();
+	}
+	type SavedInboundFiles = { readonly lines: readonly string[]; readonly newlySavedIds: readonly string[] };
+	const noSavedFiles: SavedInboundFiles = { lines: [], newlySavedIds: [] };
+	/** Lines naming the saved files, or none when the gateway would not answer this message anyway. */
+	const saveInboundFiles = async (
+		message: SlackInboundMessage,
+		origin: OriginRef,
+		engagement: EngagementContext,
+		retryBudget: boolean,
+	): Promise<SavedInboundFiles> => {
+		if (!inboundFiles || !SlackInboundFiles.wants(message.files)) return noSavedFiles;
+		if (!(await gateway.wouldEngage(origin, engagement))) return noSavedFiles;
+		const saved = await inboundFiles.saveDetailed(message.files, { retryBudget });
+		return { lines: saved.lines, newlySavedIds: saved.savedIds };
+	};
+	/** A declined authoritative send must not leave files this message newly wrote. */
+	const discardDeclinedSaved = async (result: RecoveredSend, saved: SavedInboundFiles): Promise<void> => {
+		if (result.verdict !== "acked" || result.result?.engaged === true || saved.newlySavedIds.length === 0) return;
+		await inboundFiles?.discardSaved(saved.newlySavedIds);
+	};
 	const prepareVoiceInbound = async (
 		message: SlackInboundMessage,
 		rendered: string,
@@ -1333,7 +1371,7 @@ export async function startSlackAdapter(
 		engagement: EngagementContext,
 	): Promise<{ readonly text: string; readonly voice: boolean }> => {
 		const clip = command === undefined && config.voice ? firstSlackVoiceClip(message.files) : undefined;
-		if (!clip || !config.voice || !(await gateway.canTranscribe(origin, engagement)))
+		if (!clip || !config.voice || !(await gateway.wouldEngage(origin, engagement)))
 			return { text: rendered, voice: false };
 		return {
 			text: withTranscript(
@@ -1635,18 +1673,21 @@ export async function startSlackAdapter(
 					sent = await gateway.requestPrepared(
 						messageId,
 						async () => {
+							const saved = await saveInboundFiles(message, origin, engagement, false);
 							prepared = await prepareImages(message.files);
 							const spoken = await prepareVoiceInbound(message, rendered, command, origin, engagement);
 							voice = spoken.voice;
-							return gateway.requestRecovered(
+							const result = await gateway.requestRecovered(
 								messageId,
 								origin,
-								spoken.text,
+								[spoken.text, ...saved.lines].join("\n"),
 								engagement,
 								timestamp(message.ts),
 								prepared.images,
 								voice,
 							);
+							await discardDeclinedSaved(result, saved);
+							return result;
 						},
 						true,
 					);
@@ -1803,6 +1844,7 @@ export async function startSlackAdapter(
 			// watched get answered hours ago (live, 2026-09-17).
 			try {
 				sent = await gateway.requestPrepared(messageId, async () => {
+					const saved = stale ? noSavedFiles : await saveInboundFiles(message, origin, engagement, true);
 					prepared = await prepareImages(message.files);
 					let outbound = text;
 					if (mayStillArriveLive) {
@@ -1810,15 +1852,17 @@ export async function startSlackAdapter(
 						outbound = spoken.text;
 						voice = spoken.voice;
 					}
-					return gateway.requestRecovered(
+					const result = await gateway.requestRecovered(
 						messageId,
 						origin,
-						outbound,
+						[outbound, ...saved.lines].join("\n"),
 						stale ? { ...engagement, contextOnly: true } : engagement,
 						timestamp(message.ts),
 						prepared.images,
 						voice,
 					);
+					await discardDeclinedSaved(result, saved);
+					return result;
 				});
 			} catch (error) {
 				log.error("Slack recovery image input preparation failed; chat.send was not dispatched.");
@@ -2158,7 +2202,7 @@ export const SLACK_USAGE = [
 ].join("\n");
 export const USAGE_EXIT_CODE = 2;
 /** Every command the gateway implements as a chat command; anything else is refused here. */
-const SLASH_COMMANDS: ReadonlySet<string> = new Set(["/new", "/reset", "/restart", "/model", "/monitor"]);
+const SLASH_COMMANDS: ReadonlySet<string> = new Set(["/new", "/reset", "/stop", "/restart", "/model", "/monitor"]);
 /** A clean recovery pass younger than this is not repeated for a short blip. */
 export const RECOVERY_RECENT_PASS_MS = 60_000;
 /** An outage at least this long always earns a fresh recovery pass. */
@@ -2205,6 +2249,8 @@ export function slashCommandAck(command: string, sent: Pick<RecoveredSend, "verd
 	// `/model` neither resets the session nor restarts anything: it reads or rebinds
 	// the model for this conversation and the gateway answers with the selection.
 	if (command === "/model") return "🦞 model command accepted";
+	// The gateway posts whether anything was actually running.
+	if (command === "/stop") return "🦞 stop command accepted";
 	if (command === "/monitor") return "🦞 monitor command accepted";
 	return "🦞 session reset";
 }

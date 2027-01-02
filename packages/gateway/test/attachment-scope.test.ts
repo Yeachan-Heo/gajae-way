@@ -34,6 +34,22 @@ test("a Slack attachment keeps its file id when its url is redacted from history
 	);
 });
 
+test("a file saved on this host loses its path and keeps its id", () => {
+	const path = "/srv/home [x]/adapters/slack/inbound-files/F0C8P71RK54/report.pdf";
+	const body = `read this\n[file · report.pdf · id F0C8P71RK54 · 12 KB · https://files.slack.com/report.pdf]\n[file saved · id F0C8P71RK54 · ${path}]\n[file not saved · id F0C8P71RK55 · the download failed]\nthanks`;
+	const redacted = redactHistoricalAttachments(body);
+	expect(redacted).toBe(
+		[
+			"read this",
+			"[file · report.pdf · id F0C8P71RK54 · 12 KB · past attachment; not part of this message, do not fetch]",
+			"[file saved · id F0C8P71RK54 · past attachment; not part of this message, do not fetch]",
+			"[file not saved · id F0C8P71RK55 · the download failed]",
+			"thanks",
+		].join("\n"),
+	);
+	expect(redactHistoricalAttachments(redacted)).toBe(redacted);
+});
+
 test("plain urls and prose stay untouched", () => {
 	const body = "see https://example.com/page and [not an attachment] and image: foo.png";
 	expect(redactHistoricalAttachments(body)).toBe(body);

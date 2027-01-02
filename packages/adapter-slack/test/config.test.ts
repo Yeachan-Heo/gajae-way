@@ -119,3 +119,14 @@ test("Slack socketLivenessTimeoutMs must be an integer of at least 30s and passe
 		expect((await loadSlackAdapterConfig({ GAJAEWAY_HOME: home })).socketLivenessTimeoutMs).toBeUndefined();
 	});
 });
+
+test("Slack inboundFiles must be a boolean and is absent by default", async () => {
+	await fixture(async (home, save) => {
+		await save(valid);
+		expect((await loadSlackAdapterConfig({ GAJAEWAY_HOME: home })).inboundFiles).toBeUndefined();
+		await save({ ...valid, inboundFiles: true });
+		expect((await loadSlackAdapterConfig({ GAJAEWAY_HOME: home })).inboundFiles).toBe(true);
+		await save({ ...valid, inboundFiles: "yes" });
+		await expect(loadSlackAdapterConfig({ GAJAEWAY_HOME: home })).rejects.toThrow("inboundFiles must be a boolean");
+	});
+});

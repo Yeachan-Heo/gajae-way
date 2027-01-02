@@ -85,6 +85,8 @@ export interface ClaudeEngineConfig {
 	readonly addDirs?: readonly string[];
 	/** Absolute settings file passed via `--settings`. */
 	readonly settingsFile?: string;
+	/** Continue a conversation turn that hit the 5-hour usage limit once it resets; defaults to false. */
+	readonly resumeAfterLimit?: boolean;
 	/** Canonical state directory anchoring SQLite broker authority; defaults to `<home>/broker/claude`. */
 	readonly stateDir?: string;
 }
@@ -1279,16 +1281,20 @@ function parseToolRules(value: unknown, field: string): readonly string[] | unde
 function parseClaudeConfig(value: unknown): ClaudeEngineConfig | undefined {
 	if (value === undefined) return undefined;
 	const input = requireObject(value, "claude");
-	const ownFields = ["disallowedTools", "addDirs", "settingsFile"];
+	const ownFields = ["disallowedTools", "addDirs", "settingsFile", "resumeAfterLimit"];
 	const shared = parseCliEngineSection("claude", input, ownFields, CLAUDE_EFFORT_LEVELS);
 	const disallowedTools = parseToolRules(input.disallowedTools, "claude disallowedTools");
 	const addDirs = input.addDirs === undefined ? undefined : parseAbsolutePaths(input.addDirs, "claude addDirs");
 	const settingsFile = optionalAbsolutePath(input.settingsFile, "claude settingsFile");
+	const { resumeAfterLimit } = input;
+	if (resumeAfterLimit !== undefined && typeof resumeAfterLimit !== "boolean")
+		throw new ConfigError("config_invalid", "claude resumeAfterLimit must be a boolean");
 	return {
 		...shared,
 		...(disallowedTools === undefined ? {} : { disallowedTools }),
 		...(addDirs === undefined ? {} : { addDirs }),
 		...(settingsFile === undefined ? {} : { settingsFile }),
+		...(resumeAfterLimit === undefined ? {} : { resumeAfterLimit }),
 	};
 }
 

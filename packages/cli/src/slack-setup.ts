@@ -103,6 +103,11 @@ export const SLACK_SLASH_COMMANDS: readonly Omit<SlackManifestSlashCommand, "url
 		should_escape: false,
 	},
 	{
+		command: "/stop",
+		description: "Stop the running turn and keep the session",
+		should_escape: false,
+	},
+	{
 		command: "/restart",
 		description: "Restart the gajae-way gateway (owner only)",
 		should_escape: false,

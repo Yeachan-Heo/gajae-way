@@ -11,6 +11,9 @@
 - **fleet**: Install the macOS app with one line (`scripts/install-app.sh`), and publish the app and the `ghcr.io/yeachan-heo/gajae` image with every release
 - **fleet**: Publish the macOS app as a notarized `Gajae-macos-arm64.dmg` when the release has signing secrets
 - **cli,relay**: Give new Slack apps and Discord invites the permissions of a human teammate by default, such as joining and creating channels, starting threads, pinning, and inviting people, without workspace or server administration. Existing Slack apps need a manifest update and reinstall, and existing Discord bots need the new invite link
+- **gateway,slack,discord,telegram**: Add `/stop` to end the running turn and keep the session, for the `claude`, `codex`, and `agy` engines. Existing Slack apps need a manifest update for the slash command; `@bot /stop` works without it
+- **gateway**: Add opt-in `claude.resumeAfterLimit` to continue a conversation turn that hit Claude's 5-hour usage limit once it resets, and say when a Claude usage limit resets instead of asking to resend in a moment
+- **slack**: Add opt-in `inboundFiles` to save attachments other than PNG/JPEG images, up to 50 MB each, and give the persona their paths
 
 ### Fixes
 - **gateway**: End a CLI-engine turn (`agy`, `claude`, `codex`) when its process exits even if a surviving child still holds the output pipes, instead of leaving the conversation busy and failing finished monitor turns with a timeout

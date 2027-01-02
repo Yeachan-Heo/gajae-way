@@ -1532,6 +1532,58 @@ export class InboxGroup {
 		return [...messageIds];
 	}
 
+	/** Messages from the chat still waiting for a turn, oldest first. */
+	pendingPlatform(originKey: string): InboundMessageRow[] {
+		return this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND source = 'platform' AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid`,
+			)
+			.all(originKey) as InboundMessageRow[];
+	}
+
+	/** Queued usage-limit resumes (`limitResumeMessageId`) that no turn has started on. */
+	queuedLimitResumes(originKey: string): string[] {
+		return this.#db
+			.prepare(
+				`SELECT message_id FROM inbound_messages WHERE origin_key = ? AND source = 'lane_report' AND message_id GLOB 'agent-run/*/limit-[0-9]*' AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND}`,
+			)
+			.all(originKey)
+			.map((row) => (row as { message_id: string }).message_id);
+	}
+
+	discardQueuedLimitResumes(tx: WriteTx, originKey: string): string[] {
+		const ids = this.queuedLimitResumes(originKey);
+		const finish = this.#db.prepare("UPDATE inbound_messages SET state = 'done' WHERE message_id = ?");
+		for (const id of ids) finish.run(tx, id);
+		return ids;
+	}
+
+	/** Strict ingress order boundary: the highest rowid currently stored for an origin. */
+	ingressPosition(originKey: string): number {
+		const row = this.#db
+			.prepare("SELECT COALESCE(MAX(rowid), 0) AS row_id FROM inbound_messages WHERE origin_key = ?")
+			.get(originKey) as { row_id: number } | null;
+		const value = Number(row?.row_id ?? 0);
+		return Number.isSafeInteger(value) && value > 0 ? value : 0;
+	}
+
+	/** Like discardBefore, but bounded by durable ingress order rather than a millisecond timestamp. */
+	discardBeforeIngress(tx: WriteTx, originKey: string, maxRowId: number): string[] {
+		if (!Number.isSafeInteger(maxRowId) || maxRowId <= 0) return [];
+		const ids = this.#db
+			.prepare(
+				`SELECT message_id FROM inbound_messages WHERE origin_key = ? AND source = 'platform' AND state = 'pending' AND turn_state IS NULL AND rowid <= ? AND ${REPLAYABLE_INBOUND}`,
+			)
+			.all(originKey, maxRowId)
+			.map((row) => (row as { message_id: string }).message_id);
+		this.#db
+			.prepare(
+				`UPDATE inbound_messages SET state = 'done' WHERE origin_key = ? AND source = 'platform' AND state = 'pending' AND turn_state IS NULL AND rowid <= ? AND ${REPLAYABLE_INBOUND}`,
+			)
+			.run(tx, originKey, maxRowId);
+		return ids;
+	}
+
 	discardBefore(tx: WriteTx, originKey: string, floorAt: string): string[] {
 		const ids = this.#db
 			.prepare(

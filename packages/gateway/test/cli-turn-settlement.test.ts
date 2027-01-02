@@ -11,6 +11,7 @@ import { type CliProcessControl, CliSessionPort, endedWithoutResult } from "../s
 import type { CliTurnAdapter } from "../src/orchestrator/cli-turn-adapter";
 import { codexRuntimeAdapter, codexTurnAdapter, readCodexContextUsage } from "../src/orchestrator/codex-engine";
 import { SessionTerminalError } from "../src/orchestrator/session-port";
+import { TURN_MARK_ENV, turnMark } from "../src/orchestrator/turn-descendants";
 import { Store } from "../src/store";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -56,7 +57,7 @@ async function scriptedPort(script: string, adapter: CliTurnAdapter = claudeTurn
 		const { sessionId } = await port.bind({ originKey, epoch: 1, repo: workspace });
 		return { sessionId, repo: workspace };
 	};
-	return { port, client, store, recoveredPort, bind };
+	return { port, client, store, workspace, open, recoveredPort, bind };
 }
 
 const emit = (record: object) => `printf '%s\\n' '${JSON.stringify(record)}'`;
@@ -73,7 +74,56 @@ const claudeResult = (result: string, extra: object = {}) =>
 		...extra,
 	});
 
+function processAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+}
+
+async function waitForPidFile(path: string): Promise<number> {
+	const deadline = Date.now() + 5_000;
+	while (Date.now() < deadline) {
+		try {
+			const pid = Number.parseInt((await Bun.file(path).text()).trim(), 10);
+			if (Number.isSafeInteger(pid) && pid > 1) return pid;
+		} catch {
+			/* not written yet */
+		}
+		await Bun.sleep(10);
+	}
+	throw new Error(`pid file ${path} was not written`);
+}
+
+/** Starts a process in its own session, as a server would be; `orphan` also detaches it from the CLI. */
+const startServer = (orphan = false) =>
+	[
+		`perl -MPOSIX=setsid -e '${orphan ? "exit if fork; " : ""}setsid(); exec @ARGV' ${process.execPath} -e 'require("fs").writeFileSync("server.pid", String(process.pid)); setTimeout(() => {}, 30000)' </dev/null >/dev/null 2>&1 &`,
+		"while [ ! -s server.pid ]; do sleep 0.02; done",
+	].join("\n");
+
+async function serverPid(workspace: string): Promise<number> {
+	const pid = await waitForPidFile(join(workspace, "server.pid"));
+	cleanups.push(async () => {
+		if (processAlive(pid)) process.kill(pid, "SIGKILL");
+	});
+	expect(processAlive(pid)).toBe(true);
+	return pid;
+}
+
 describe("per-turn settlement", () => {
+	test("a server that a finished turn left running is not ended", async () => {
+		const { port, bind, workspace } = await scriptedPort(`${startServer()}\n${claudeResult("hello")}`);
+		const session = await bind("slack/dm/FINISHED-SERVER");
+		const reply = await port.request({ ...session, text: "hi", opRef: "gw-server", pollMs: 5, maxWaitMs: 7_000 });
+		expect(reply.assistant.text).toBe("hello");
+		const server = await serverPid(workspace);
+		await Bun.sleep(200);
+		expect(processAlive(server)).toBe(true);
+	}, 15_000);
+
 	test("a surviving child that holds the output pipes does not keep a finished turn running", async () => {
 		const { port, bind } = await scriptedPort(`${claudeResult("hello")}\nsleep 8 &\nexit 0`);
 		const session = await bind("slack/dm/HELD");
@@ -140,6 +190,153 @@ describe("per-turn settlement", () => {
 		expect(reply.assistant.text).toBe("ANSWER");
 	}, 15_000);
 });
+
+describe("stopTurn", () => {
+	test("does not signal the turn when the stop cannot be stored", async () => {
+		const { port, store, bind } = await scriptedPort(`sleep 1\n${claudeResult("ANSWER")}`);
+		const session = await bind("slack/dm/STOP-UNSTORED");
+		await port.send({ ...session, text: "hi", opRef: "gw-unstored" });
+		const started = Date.now() + 5_000;
+		const stored = `claude_op:${session.sessionId}:gw-unstored`;
+		while (Date.now() < started && !store.core.metaGet(stored)?.includes('"pid"')) await Bun.sleep(10);
+		const core = store.core as { metaSet(key: string, value: string): void };
+		const metaSet = core.metaSet;
+		core.metaSet = () => {
+			throw new Error("database or disk is full");
+		};
+		try {
+			await expect(port.stopTurn({ ...session, opRef: "gw-unstored" })).rejects.toThrow("disk is full");
+		} finally {
+			core.metaSet = metaSet;
+		}
+		const deadline = Date.now() + 8_000;
+		const status = async () => (await port.status({ ...session, opRef: "gw-unstored" })).status.status;
+		while (Date.now() < deadline && (await status()) !== "terminal_ok") await Bun.sleep(20);
+		expect(await port.fetchLastAssistant(session)).toMatchObject({ text: "ANSWER" });
+	}, 15_000);
+
+	test("is stored before the signal, so a restart in between settles it as stopped", async () => {
+		const { port, store, recoveredPort, bind } = await scriptedPort("exec sleep 30");
+		const session = await bind("slack/dm/STOP-CRASH");
+		await port.send({ ...session, text: "hi", opRef: "gw-crash" });
+		const stored = `claude_op:${session.sessionId}:gw-crash`;
+		let atSignal: string | undefined;
+		const terminate = port.terminateHost.bind(port);
+		port.terminateHost = async (input) => {
+			atSignal = store.core.metaGet(stored);
+			return await terminate(input);
+		};
+		expect(await port.stopTurn({ ...session, opRef: "gw-crash" })).toBe("stopped");
+		store.core.metaSet(stored, atSignal ?? "");
+		const report = await recoveredPort().status({ ...session, opRef: "gw-crash" });
+		expect(report.status).toMatchObject({ status: "failed", error: { code: "turn_stopped" } });
+	}, 15_000);
+
+	test("ends work that outlives the answer and keeps the answer", async () => {
+		const { port, store, bind } = await scriptedPort(`${claudeResult("ANSWER")}\nexec sleep 30`);
+		const session = await bind("slack/dm/STOP-BACKGROUND");
+		await port.send({ ...session, text: "hi", opRef: "gw-late" });
+		const key = `claude_op:${session.sessionId}:gw-late`;
+		const deadline = Date.now() + 5_000;
+		while (Date.now() < deadline && !store.core.metaGet(key)?.includes("ANSWER")) await Bun.sleep(10);
+		let atSignal = "";
+		const terminate = port.terminateHost.bind(port);
+		port.terminateHost = async (input) => {
+			atSignal = store.core.metaGet(key) ?? "";
+			return await terminate(input);
+		};
+		expect(await port.stopTurn({ ...session, opRef: "gw-late" })).toBe("stopped");
+		// A gateway that dies at the signal still has the answer.
+		expect(JSON.parse(atSignal)).toMatchObject({ status: "terminal_ok", replyText: "ANSWER", stopRequested: true });
+		expect(await port.turnRunning(session)).toBe(false);
+		expect(await port.fetchLastAssistant(session)).toMatchObject({ text: "ANSWER" });
+	}, 15_000);
+
+	for (const orphan of [false, true])
+		test(`a server the turn started in its own session has ended when it is stopped, orphan: ${orphan}`, async () => {
+			const { port, bind, workspace } = await scriptedPort(`${startServer(orphan)}\nexec sleep 30`);
+			const session = await bind(`slack/dm/STOP-SERVER-${orphan}`);
+			await port.send({ ...session, text: "hi", opRef: "gw-server" });
+			const server = await serverPid(workspace);
+			expect(await port.stopTurn({ ...session, opRef: "gw-server" })).toBe("stopped");
+			expect(processAlive(server)).toBe(false);
+			expect(await port.turnRunning(session)).toBe(false);
+		}, 15_000);
+
+	test("a stopped turn whose processes cannot be listed keeps the session fenced until they can", async () => {
+		let listable = false;
+		const { open, bind, client } = await scriptedPort("exec sleep 30");
+		const port = open({
+			inspect: async () => ({ outcome: "gone" }),
+			openOwnershipHandle: () => undefined,
+			descendants: { list: async () => (listable ? [] : undefined), signal: async () => {} },
+		});
+		const session = await bind("slack/dm/STOP-UNLISTABLE");
+		await port.send({ ...session, text: "hi", opRef: "gw-unlistable" });
+		expect(await port.stopTurn({ ...session, opRef: "gw-unlistable" })).toBe("stopping");
+		let sent = false;
+		const next = port.send({ ...session, text: "again", opRef: "gw-after" }).then(() => {
+			sent = true;
+		});
+		await Bun.sleep(600);
+		expect(sent).toBe(false);
+		listable = true;
+		await next;
+		await client.stop();
+	}, 15_000);
+
+	for (const stopRequested of [true, false])
+		test(`a restart ends the server of an interrupted turn only when it was stopped: ${stopRequested}`, async () => {
+			const { store, workspace, open, bind } = await scriptedPort("exec sleep 30");
+			const session = await bind(`slack/dm/RESTART-SERVER-${stopRequested}`);
+			const producerToken = `restart-${stopRequested}`;
+			const cli = Bun.spawn(["sh", "-c", startServer(true)], {
+				cwd: workspace,
+				env: { ...process.env, [TURN_MARK_ENV]: turnMark(producerToken) },
+				stdio: ["ignore", "ignore", "ignore"],
+			});
+			const server = await serverPid(workspace);
+			await cli.exited;
+			const opRef = "gw-restart";
+			store.core.metaSet(
+				`claude_op:${session.sessionId}:${opRef}`,
+				JSON.stringify({
+					status: "in_flight",
+					submitted: true,
+					commandId: "cmd-restart",
+					turnId: "turn-restart",
+					acceptedAt: 1,
+					startedAt: 1,
+					repo: workspace,
+					pid: cli.pid,
+					producerToken,
+					...(stopRequested ? { stopRequested } : {}),
+				}),
+			);
+			expect((await open().status({ ...session, opRef })).status.status).toBe("failed");
+			expect(processAlive(server)).toBe(!stopRequested);
+		}, 15_000);
+});
+
+test("a usage limit survives a restart while the process lingers", async () => {
+	const limited = emit({
+		type: "assistant",
+		session_id: "s-1",
+		error: "rate_limit",
+		is_api_error_message: true,
+		api_error_params: { rate_limit_info: { rateLimitType: "five_hour", resetsAt: 1_900_000_000 } },
+	});
+	const { port, store, recoveredPort, bind } = await scriptedPort(
+		`${limited}\n${claudeResult("limit reached", { is_error: true })}\nexec sleep 30`,
+	);
+	const session = await bind("slack/dm/LIMIT-HELD");
+	await port.send({ ...session, text: "hi", opRef: "gw-limit" });
+	const key = `claude_op:${session.sessionId}:gw-limit`;
+	const deadline = Date.now() + 5_000;
+	while (Date.now() < deadline && !store.core.metaGet(key)?.includes("claude_rate_limit")) await Bun.sleep(10);
+	const report = await recoveredPort().status({ ...session, opRef: "gw-limit" });
+	expect(report.usageLimit).toEqual({ window: "five_hour", resetsAtMs: 1_900_000_000_000 });
+}, 15_000);
 
 describe("output of no submitted run", () => {
 	// Claude Code reports work its killed predecessor left behind before it answers a resumed prompt.

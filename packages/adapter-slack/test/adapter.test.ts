@@ -102,7 +102,7 @@ class Gateway implements GatewayClientLike {
 test("Slack raw bot commands preserve arguments and author without creating a top-level thread", async () => {
 	const f = await fixture();
 	try {
-		for (const [index, command] of ["/new", "/reset", "/model provider/model", "/restart"].entries()) {
+		for (const [index, command] of ["/new", "/reset", "/stop", "/model provider/model", "/restart"].entries()) {
 			await f.event({ ...inbound({ ts: `170000000${index}.000001`, text: `<@UBOT> ${command}` }) });
 			expect(chatSends(f.client).at(-1)).toMatchObject({ origin, text: command, engagement: { authorId: "U1" } });
 		}
@@ -655,6 +655,8 @@ async function fixture(
 		readonly autoRecover?: boolean;
 		readonly now?: () => number;
 		readonly imageFetch?: ImageFetch;
+		readonly fileFetch?: typeof fetch;
+		readonly inboundFilesDir?: string;
 		readonly recoveryCursorPath?: string;
 	} = {},
 ) {
@@ -674,10 +676,13 @@ async function fixture(
 			configPath: "test",
 			gatewaySocket: `/tmp/slack-missing-${crypto.randomUUID()}.sock`,
 			...(channels ? { channels } : {}),
+			...(options.inboundFilesDir ? { inboundFiles: true } : {}),
 		},
 		{
 			api,
 			connectGateway: async () => {},
+			...(options.inboundFilesDir ? { inboundFilesDir: options.inboundFilesDir } : {}),
+			...(options.fileFetch ? { fileFetch: options.fileFetch } : {}),
 			recoveryCursorPath,
 			now: options.now ?? (() => 1_700_000_100_000),
 			log: { log: (line) => logs.push(String(line)), error: (line) => logs.push(String(line)) },
@@ -1991,7 +1996,7 @@ test("Slack adapter stop clears monitor and reconnect timers", async () => {
 	}
 });
 
-for (const command of ["/new", "/reset", "/restart", "/model", "/monitor", "/unknown"])
+for (const command of ["/new", "/reset", "/stop", "/restart", "/model", "/monitor", "/unknown"])
 	test(`Slack slash ${command} delegates authorization and responds honestly`, async () => {
 		const f = await fixture();
 		try {
@@ -2020,7 +2025,9 @@ for (const command of ["/new", "/reset", "/restart", "/model", "/monitor", "/unk
 											? "🦞 model command accepted"
 											: command === "/monitor"
 												? "🦞 monitor command accepted"
-												: "🦞 session reset"
+												: command === "/stop"
+													? "🦞 stop command accepted"
+													: "🦞 session reset"
 									: "not authorized for session commands here",
 					},
 				]);
@@ -3310,5 +3317,107 @@ test("Slack recovery states author trust: every author is classified, a failed l
 	} finally {
 		f.socket.stop();
 		f.recovery.stop();
+	}
+});
+
+test("Slack saves opted-in files only for messages the gateway would answer", async () => {
+	const { rm } = await import("node:fs/promises");
+	const inboundFilesDir = join(tmpdir(), `slack-files-${crypto.randomUUID()}`);
+	let downloads = 0;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			inboundFilesDir,
+			fileFetch: (async () => {
+				downloads++;
+				return new Response("hello");
+			}) as unknown as typeof fetch,
+		},
+	);
+	const file = {
+		id: "F0000001",
+		name: "notes.txt",
+		mimetype: "text/plain",
+		size: 5,
+		url_private: "https://files.slack.com/notes.txt",
+	};
+	const saved = `[file saved · id F0000001 · ${join(inboundFilesDir, "F0000001", "notes.txt")}]`;
+	try {
+		f.client.engaged = false;
+		await f.event({ ...inbound({ ts: "1700000001.000001", text: "ignored", files: [file] }) });
+		expect(downloads).toBe(0);
+		expect(chatSends(f.client).at(-1)?.text).not.toContain("file saved");
+
+		f.client.engaged = true;
+		await f.event({ ...inbound({ ts: "1700000003.000001", text: "read this", files: [file] }) });
+		expect(downloads).toBe(1);
+		expect(chatSends(f.client).at(-1)?.text).toEndWith(`\n${saved}`);
+
+		f.api.history.C1 = [
+			{ type: "message", user: "U1", ts: "1700000040.000001", text: "while you were away", files: [file] },
+		];
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect(chatSends(f.client).at(-1)?.text).toStartWith("while you were away");
+		expect(chatSends(f.client).at(-1)?.text).toEndWith(saved);
+	} finally {
+		f.socket.stop();
+		await rm(inboundFilesDir, { recursive: true, force: true });
+	}
+});
+
+test("Slack removes newly saved files when the authoritative send declines admission", async () => {
+	const { readdir, rm } = await import("node:fs/promises");
+	const inboundFilesDir = join(tmpdir(), `slack-files-declined-${crypto.randomUUID()}`);
+	let downloads = 0;
+	let engaged = true;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			inboundFilesDir,
+			fileFetch: (async () => {
+				downloads++;
+				return new Response("hello");
+			}) as unknown as typeof fetch,
+		},
+	);
+	f.client.request = (async <T>(verb: string, params?: unknown): Promise<T> => {
+		f.client.requests.push({ verb, params });
+		if (verb === "chat.send") return { engaged, turnId: engaged ? "turn" : null } as T;
+		return { engaged: true, turnId: "turn" } as T;
+	}) as typeof f.client.request;
+	const first = {
+		id: "F0000001",
+		name: "one.txt",
+		mimetype: "text/plain",
+		size: 5,
+		url_private: "https://files.slack.com/one.txt",
+	};
+	const second = {
+		id: "F0000002",
+		name: "two.txt",
+		mimetype: "text/plain",
+		size: 5,
+		url_private: "https://files.slack.com/two.txt",
+	};
+	try {
+		await f.event({ ...inbound({ ts: "1700000100.000001", text: "keep", files: [first] }) });
+		await flush();
+		expect(await readdir(join(inboundFilesDir, "F0000001"))).toEqual(["one.txt"]);
+
+		engaged = false;
+		await f.event({ ...inbound({ ts: "1700000101.000001", text: "reuse", files: [first] }) });
+		await flush();
+		expect(downloads).toBe(1);
+		expect(await readdir(join(inboundFilesDir, "F0000001"))).toEqual(["one.txt"]);
+
+		await f.event({ ...inbound({ ts: "1700000102.000001", text: "declined", files: [second] }) });
+		await flush();
+		expect(downloads).toBe(2);
+		expect(await readdir(inboundFilesDir)).toEqual(["F0000001"]);
+	} finally {
+		f.socket.stop();
+		await rm(inboundFilesDir, { recursive: true, force: true });
 	}
 });

@@ -332,7 +332,7 @@ Codex loads project `.codex/` layers — including `.codex/config.toml`, hooks, 
 
 | Section | Fields |
 |---|---|
-| `claude` | `executable`, `disallowedTools`, `effort` (`low`-`max`), `addDirs`, `settingsFile`, `stateDir` |
+| `claude` | `executable`, `disallowedTools`, `effort` (`low`-`max`), `addDirs`, `settingsFile`, `resumeAfterLimit`, `stateDir` |
 | `codex` | `executable`, `effort` (`low`-`ultra`), `stateDir` |
 
 Every turn runs without permission checks: Claude Code with `--dangerously-skip-permissions` and Codex with `--dangerously-bypass-approvals-and-sandbox`. Anyone who can talk to the agent can therefore have it run commands, change files, and use the network with all rights of the gateway's user, and there is no setting that turns this off. Restrict who may engage it, and run the gateway as a dedicated user or on a host you would trust the agent with. Text from anyone the agent was not asked to answer (declined messages, quotes of them, thread roots, history, reactions, and button presses) is left out of these engines' prompts; the prompt only says how many were withheld, so the agent does not know what they said. Pages, files, and command output the agent reads itself are not filtered and can still carry injected instructions. Claude Code refuses this mode as root outside a recognized sandbox, so do not run the gateway as root with `engine: "claude"`.
@@ -340,6 +340,8 @@ Every turn runs without permission checks: Claude Code with `--dangerously-skip-
 `model` and `/model set` take the CLI's own model id (`opus`, `gpt-6-astra`), that id with the matching provider prefix (`anthropic/`, `openai-codex/`, `openai/`), or a GJC preset whose default selector uses that provider, each with an optional `:low` to `:max` suffix. Other providers and `:off` are refused.
 
 If the gateway stops while a turn is running, the turn may already have acted. A conversation gets a failure notice and nothing is sent again; a monitor event stays held instead of being authored a second time.
+
+With `"resumeAfterLimit": true` in the `claude` section, a conversation turn that hits Claude's 5-hour usage limit continues by itself one to two minutes after the limit resets. The gateway posts when that will be, then asks the same session to finish what was left and not to repeat what is done; the original message is not sent again. The schedule survives a restart, and one that came due while the gateway was down runs at startup. A new message from a person, `/stop`, or `/new` cancels it. At most five resumes follow one message. Weekly limits, messages from other bots, monitors, and work lanes are never resumed this way. It is off by default because it spends usage while nobody is watching; without it, the notice only says when the limit resets.
 
 These engines differ from `gjc`: a message sent during a turn waits for the next turn instead of steering it, a running turn cannot be aborted conditionally, `serviceTier` accepts only `none`, `auto`, and `default`, and compaction is left to the CLI.
 
@@ -585,6 +587,17 @@ Slack and Discord additionally bound pre-admission image work across all convers
 
 Slack image downloads manually follow only a bounded redirect from `files.slack.com` to `files-edge.slack.com`. The bearer token is sent only to `files.slack.com`, never to the redirected host. HTML responses and every other redirect host are rejected.
 
+### Other files in Slack
+
+Set `"inboundFiles": true` in `adapter-slack.json` to let the persona open attachments that are not native images, such as PDFs, spreadsheets, archives, logs, and GIF/WebP images. The adapter saves each one under `$GAJAEWAY_HOME/adapters/slack/inbound-files/<file id>/` and adds its absolute path to the message. It is off by default because it writes files chosen by chat participants to the host. The bot needs the `files:read` scope.
+
+- Nothing is downloaded until the gateway confirms that it would answer the message.
+- Up to ten files per message and 50 MB per file are accepted, with 60 seconds for the whole message. At most two messages download at once and eight start in a rolling 60-second window, counted separately from images.
+- A file that cannot be saved is named with the reason, and the message is still answered.
+- Files are readable only by the gateway user. They are removed within a day after they turn seven days old. The directory holds at most 1 GB: when a file does not fit, it is not saved and its line says so, because an older file may still be named by a message that waits for its turn.
+- The path reaches only the turn that answers the message. Later history, handoffs to other conversations, and daily memory keep the file id without the path.
+- Files added by a message edit are not saved.
+
 When a Telegram file download or gateway request fails transiently, the adapter retries the same update before advancing the polling offset. A terminal gateway `invalid_params` rejection instead persists sanitized rejection evidence together with the update cursor and advances past that update, so one invalid message cannot block other chats or reactions.
 
 ### 5. Start the gateway
@@ -628,7 +641,9 @@ Create the Slack app from a manifest with:
 - Bot token scopes: `app_mentions:read assistant:write bookmarks:read bookmarks:write calls:read calls:write canvases:read canvases:write channels:history channels:join channels:manage channels:read channels:write.invites channels:write.topic chat:write chat:write.public commands dnd:read emoji:read files:read files:write groups:history groups:read groups:write groups:write.invites groups:write.topic im:history im:read im:write im:write.topic lists:read lists:write mpim:history mpim:read mpim:write mpim:write.topic pins:read pins:write reactions:read reactions:write reminders:read reminders:write search:read.files search:read.public search:read.users team:read usergroups:read usergroups:write users.profile:read users:read users:read.email users:write`. These cover what a human teammate can do in the workspace; admin, app-management, and Slack Connect scopes are left out. The scopes grant access only: the adapter does not join channels by itself. To give an existing app the new scopes, update its manifest and reinstall it to the workspace.
 - `files:write` is required for outbound persona file attachments; the gateway accepts standalone `MEDIA:<absolute-path>` lines for Slack replies.
 - Event subscriptions (bot events): `message.channels message.groups message.im message.mpim reaction_added reaction_removed`.
-- Slash commands `/new`, `/reset`, `/restart`, `/model`, and `/monitor` (any request URL; Socket Mode delivers them over the socket). Register `/model` and `/monitor` even if you never plan to type them: Slack delivers a slash command to whichever workspace app registered its name, so if this app does not register `/model` or `/monitor`, typing it anywhere — including this bot's own DM — reaches whichever other app claimed it instead.
+- Slash commands `/new`, `/reset`, `/stop`, `/restart`, `/model`, and `/monitor` (any request URL; Socket Mode delivers them over the socket). Register `/model` and `/monitor` even if you never plan to type them: Slack delivers a slash command to whichever workspace app registered its name, so if this app does not register `/model` or `/monitor`, typing it anywhere — including this bot's own DM — reaches whichever other app claimed it instead.
+
+`/stop` ends the turn running in this conversation, with every program its CLI process started (also a server left running by an earlier turn of the same process), and keeps its session, so the next message continues from there; messages already waiting behind the turn are then answered. If nothing has started yet, for example while a failed launch waits for its retry, the waiting messages are dropped instead. Anyone who may use `/new` may use it. It works with the `claude`, `codex`, and `agy` engines; with `gjc` the gateway says that it cannot stop the turn. It stops the persona's own turn, not work lanes or monitors. Slack does not accept slash commands inside a thread, so write `@bot /stop` there; that form also works before an existing app's manifest registers the command.
 
 Add the bot to every channel it should read; Slack delivers no history or events for channels the bot is not a member of.
 

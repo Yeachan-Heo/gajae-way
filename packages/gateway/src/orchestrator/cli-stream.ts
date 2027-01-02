@@ -1,4 +1,5 @@
 import type { CliEngine } from "@gajae-gateway/protocol";
+import type { UsageLimit } from "@gajae-gateway/subsession";
 import type { TailFrame } from "./tail-runner";
 
 export interface CliUsage {
@@ -43,6 +44,8 @@ export type CliStreamEvent =
 			/** The CLI started this run itself, for example to report finished background work. */
 			readonly autonomous?: true;
 			readonly usage?: CliUsage;
+			/** The usage window that refused the turn, when the CLI named it. */
+			readonly usageLimit?: UsageLimit;
 	  };
 
 /** Turns one CLI process's stdout lines into normalized events; one decoder serves one process. */

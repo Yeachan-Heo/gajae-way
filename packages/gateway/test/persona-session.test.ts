@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { originKey, type PromptImage } from "@gajae-gateway/protocol";
 import { GjcCliError } from "@gajae-gateway/subsession";
 import type { GjcModelSelection } from "../src/config";
+import { limitResumeKey } from "../src/orchestrator/limit-resume";
 import {
 	AGENT_RUN_GRACE_MS,
 	AGENT_RUN_MAX_MS,
@@ -104,7 +105,12 @@ async function eventually(predicate: () => boolean, message: string): Promise<vo
 	expect(predicate(), message).toBe(true);
 }
 
-function enqueue(messageId: string, body: string, source: "platform" | "lane_report" = "platform"): void {
+function enqueue(
+	messageId: string,
+	body: string,
+	source: "platform" | "lane_report" = "platform",
+	receivedAt?: string,
+): void {
 	const accepted = database?.transaction((tx) =>
 		database?.inbox.enqueue(tx, {
 			messageId,
@@ -112,6 +118,7 @@ function enqueue(messageId: string, body: string, source: "platform" | "lane_rep
 			originRefJson: JSON.stringify(ORIGIN),
 			body,
 			source,
+			...(receivedAt === undefined ? {} : { receivedAt }),
 		}),
 	);
 	expect(accepted).toBe(true);
@@ -155,6 +162,7 @@ async function harness(
 		clearTimeout?: (timer: unknown) => void;
 		now?: () => number;
 		onBindHold?: ConstructorParameters<typeof PersonaSessionManager>[0]["onBindHold"];
+		resumeAfterLimit?: boolean;
 	} = {},
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-persona-session-"));
@@ -769,7 +777,9 @@ test("a fitting real relay request commits its send fence before the write", asy
 	const port = new ScriptedSessionPort();
 	await harness(port);
 	await establishStoredSession(port, "fence-fixture");
-	const binding = database!.bindings.getSessionRecord(KEY)!;
+	const binding = database!.bindings.getSessionRecord(KEY);
+	expect(binding).toBeDefined();
+	if (!binding) return;
 	enqueue("fence-write", "fits");
 	database!.transaction((tx) =>
 		database!.inbox.bindTurn(tx, {
@@ -9996,4 +10006,120 @@ test("a recovered legacy active turn holds steering until its principal can be r
 	await eventually(() => port.sends.length === 2, "follow-up was not dispatched after principal refresh");
 	expect(port.steers).toHaveLength(0);
 	expect(port.sends[1]!.text).toContain("follow up while active");
+});
+
+test("/stop drops a message whose launch failed, but not one sent after the /stop", async () => {
+	const port = new ScriptedSessionPort();
+	let binding = false;
+	const gate = Promise.withResolvers<void>();
+	port.bind = async () => {
+		binding = true;
+		await gate.promise;
+		throw new Error("host did not start");
+	};
+	Object.assign(port, { stopTurn: async () => "not_running" });
+	await harness(port);
+	enqueue("before", "stop this");
+	const admitted = manager!.notifyInbound(KEY);
+	await eventually(() => binding, "bind did not start");
+	const stopped = manager!.stopTurn(KEY);
+	await Bun.sleep(5);
+	enqueue("after", "do this instead");
+	gate.resolve();
+	await admitted;
+	expect(await stopped).toBe("dropped");
+	expect(database!.inbox.pendingRows().map((row) => row.message_id)).toEqual(["after"]);
+});
+
+test("a launch that fails just before /stop is not sent again", async () => {
+	const port = new ScriptedSessionPort();
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) });
+	Object.assign(port, {
+		stopTurn: async ({ opRef }: { opRef: string }) => {
+			port.fail(opRef, "connection reset", { code: "internal", outcome: REPEATABLE_SUBMISSION });
+			return "not_running";
+		},
+	});
+	enqueue("stopped", "work");
+	await manager!.notifyInbound(KEY);
+	expect(await manager!.stopTurn(KEY)).toBe("not_running");
+	await eventually(() => manager!.state(KEY) === "idle", "stopped turn did not settle");
+	await Bun.sleep(30);
+	expect(port.sends).toHaveLength(1);
+	expect(failures).toHaveLength(1);
+});
+
+test("a queued limit resume is cancelled when resume-after-limit is disabled", async () => {
+	const port = new ScriptedSessionPort();
+	await harness(port, {}, undefined, { resumeAfterLimit: false });
+	enqueue("agent-run/session-1/limit-1-gw-op", "resume notice", "lane_report");
+	await manager!.recover();
+	expect(port.sends).toHaveLength(0);
+	expect(database!.inbox.queuedLimitResumes(KEY)).toEqual([]);
+	expect(database!.inbox.pendingRows()).toHaveLength(0);
+});
+
+test("human input committed after the pre-send check cancels an unsubmitted limit resume", async () => {
+	const port = new ScriptedSessionPort();
+	await harness(port, { effectiveModel: "provider/a" }, undefined, { resumeAfterLimit: true });
+	await establishStoredSession(port, "seed-limit-resume");
+	port.sends.length = 0;
+	port.sendAttempts.length = 0;
+	const binding = database!.bindings.getSessionRecord(KEY)!;
+	database!.core.metaSet(
+		limitResumeKey(KEY),
+		JSON.stringify({
+			originRefJson: JSON.stringify(ORIGIN),
+			sessionId: binding.sessionId,
+			epoch: binding.epoch,
+			opRef: "gw-cut-off",
+			attempt: 1,
+			dueAtMs: 0,
+		}),
+	);
+	const originalSend = port.send.bind(port);
+	let injected = false;
+	port.send = async (input) => {
+		if (!injected) {
+			injected = true;
+			// Ingress commits while dispatch is past its initial pending-human check.
+			enqueue("human-race", "do this instead");
+			void manager!.notifyInbound(KEY);
+		}
+		return await originalSend(input);
+	};
+	await manager!.recover();
+	await eventually(
+		() => port.sends.some((send) => send.text.includes("do this instead")),
+		"human message was not dispatched after cancelling the resume",
+	);
+	expect(port.sends).toHaveLength(1);
+	expect(port.sends[0]?.text).toContain("do this instead");
+	expect(port.sends.some((send) => send.text.includes("usage limit has reset"))).toBe(false);
+	expect(database!.inbox.queuedLimitResumes(KEY)).toEqual([]);
+});
+
+test("/stop keeps a message that arrived in the same millisecond after the command", async () => {
+	const timestamp = "2027-01-02T00:00:00.000Z";
+	const port = new ScriptedSessionPort();
+	let binding = false;
+	const gate = Promise.withResolvers<void>();
+	port.bind = async () => {
+		binding = true;
+		await gate.promise;
+		throw new Error("host did not start");
+	};
+	Object.assign(port, { stopTurn: async () => "not_running" });
+	await harness(port, {}, undefined, { now: () => Date.parse(timestamp) });
+	enqueue("before-same-ms", "stop this", "platform", timestamp);
+	const admitted = manager!.notifyInbound(KEY);
+	await eventually(() => binding, "bind did not start");
+	const stopped = manager!.stopTurn(KEY);
+	await Bun.sleep(5);
+	enqueue("after-same-ms", "do this instead", "platform", timestamp);
+	gate.resolve();
+	await admitted;
+	expect(await stopped).toBe("dropped");
+	expect(database!.inbox.pendingRows().map((row) => row.message_id)).toEqual(["after-same-ms"]);
 });
