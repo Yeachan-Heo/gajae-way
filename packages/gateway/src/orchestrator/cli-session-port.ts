@@ -219,6 +219,8 @@ interface HostedProcess {
 	readonly host: EngineHost;
 	readonly modelKey: string;
 	readonly producerToken: string;
+	/** It was started for a monitor turn and counts against their share of the pool. */
+	readonly background: boolean;
 	run?: ActiveRun;
 	recycleAfterTurn: boolean;
 	closed: boolean;
@@ -890,7 +892,7 @@ export class CliSessionPort implements SessionPort {
 		this.#hasInjectedProcessControl = options.processControl !== undefined;
 		this.#log = options.log;
 		this.#database.bindings.assertAuthority(this.#authority);
-		this.#client.setIdleSlotReclaimer(() => this.#reclaimIdleResident());
+		this.#client.setIdleSlotReclaimer((backgroundOnly) => this.#reclaimIdleResident(backgroundOnly));
 		this.#recovery = this.#reconcileInterruptedOperations();
 	}
 
@@ -2916,6 +2918,7 @@ export class CliSessionPort implements SessionPort {
 				host: attachEngineHost(this.#adapter, child, resident, (event) => this.#onHostEvent(created, event)),
 				modelKey,
 				producerToken: record.producerToken ?? "",
+				background: record.priority === "background",
 				closed: false,
 				recycleAfterTurn: false,
 				lastUsedAt: this.#now(),
@@ -3099,9 +3102,10 @@ export class CliSessionPort implements SessionPort {
 	}
 
 	/** Retires the least-recently-used idle resident worker or reports none available. */
-	async #reclaimIdleResident(): Promise<boolean> {
+	async #reclaimIdleResident(backgroundOnly: boolean): Promise<boolean> {
 		let candidate: HostedProcess | undefined;
 		for (const worker of this.#residents.values()) {
+			if (backgroundOnly && !worker.background) continue;
 			if (worker.closed || worker.run !== undefined) continue;
 			if (this.#activeTurns.has(worker.sessionId) || this.#pendingStarts.has(worker.sessionId)) continue;
 			if (candidate === undefined || worker.lastUsedAt < candidate.lastUsedAt) candidate = worker;

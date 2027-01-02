@@ -261,8 +261,8 @@ export class CliClient implements RuntimeBrokerClient {
 	#version: string | undefined;
 	#respawns: number[] = [];
 	#onStartupWedge: ((wedge: BrokerStartupWedge) => void) | undefined;
-	#reclaimIdleSlot: ((subcommand: string) => Promise<boolean>) | undefined;
-	#reclaiming: Promise<boolean> | undefined;
+	#reclaimIdleSlot: ((backgroundOnly: boolean) => Promise<boolean>) | undefined;
+	#reclaiming: { readonly backgroundOnly: boolean; readonly attempt: Promise<boolean> } | undefined;
 
 	constructor(options: CliClientOptions, adapter: CliRuntimeAdapter) {
 		this.#options = options;
@@ -340,7 +340,7 @@ export class CliClient implements RuntimeBrokerClient {
 	 * new turn or command invokes it to retire one idle worker and free a slot
 	 * instead of starving behind it until the queue timeout.
 	 */
-	setIdleSlotReclaimer(reclaimer: ((subcommand: string) => Promise<boolean>) | undefined): void {
+	setIdleSlotReclaimer(reclaimer: ((backgroundOnly: boolean) => Promise<boolean>) | undefined): void {
 		this.#reclaimIdleSlot = reclaimer;
 	}
 
@@ -622,8 +622,10 @@ export class CliClient implements RuntimeBrokerClient {
 
 	/** True when retiring an idle resident worker would admit this caller next. */
 	#canReclaimFor(backgroundTurn: boolean): boolean {
-		if (this.#inflight < this.#maxPoolSize || this.#stopped || !this.#reclaimIdleSlot) return false;
-		if (backgroundTurn && this.#backgroundTurnsFull()) return false;
+		if (this.#stopped || !this.#reclaimIdleSlot) return false;
+		// An idle background resident still holds its share, so retiring one admits this turn.
+		if (backgroundTurn && this.#backgroundTurnsFull()) return !this.#queue.some((entry) => entry.backgroundTurn);
+		if (this.#inflight < this.#maxPoolSize) return false;
 		return this.#queue.every((entry) => entry.backgroundTurn && this.#backgroundTurnsFull());
 	}
 
@@ -647,12 +649,19 @@ export class CliClient implements RuntimeBrokerClient {
 			if (signal?.aborted) throw new CliTurnCancelledError(this.engine);
 			const reclaimer = this.#reclaimIdleSlot;
 			if (!reclaimer) break;
-			let attempt = this.#reclaiming;
+			const backgroundOnly = backgroundTurn && this.#backgroundTurnsFull();
+			const current = this.#reclaiming;
+			if (current && current.backgroundOnly !== backgroundOnly) {
+				// It looks at other residents, so its answer says nothing about this caller's.
+				await current.attempt.catch(() => undefined);
+				continue;
+			}
+			let attempt = current?.attempt;
 			if (attempt === undefined) {
-				attempt = reclaimer(subcommand).finally(() => {
-					if (this.#reclaiming === attempt) this.#reclaiming = undefined;
+				attempt = reclaimer(backgroundOnly).finally(() => {
+					if (this.#reclaiming?.attempt === attempt) this.#reclaiming = undefined;
 				});
-				this.#reclaiming = attempt;
+				this.#reclaiming = { backgroundOnly, attempt };
 			}
 			let reclaimed = false;
 			try {

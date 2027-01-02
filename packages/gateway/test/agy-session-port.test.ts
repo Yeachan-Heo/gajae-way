@@ -4519,6 +4519,61 @@ describe("AgySessionPort", () => {
 		}
 	});
 
+	test("idle monitor workers give up their share of the pool to the next monitor, and conversations keep theirs", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-pool-share-"));
+		const workspace = join(home, "workspace");
+		const invocations: FakeTurnInvocation[] = [];
+		const client = new AgyClient({
+			executable: "/usr/local/bin/agy",
+			stateDir: join(home, "broker", "agy"),
+			gatewayHome: home,
+			cwd: workspace,
+			maxPoolSize: 4,
+			spawn: makeFakeAgySpawn(invocations, (prompt) => ({ reply: `reply:${prompt}` })),
+		});
+		const authority = { canonicalAgentDir: client.agentDir, identity: `agy:${client.agentDir}` };
+		const store = await Store.open(join(home, "gateway.db"), { authority });
+		try {
+			const port = new AgySessionPort({
+				gatewayHome: home,
+				workspace,
+				database: store,
+				client,
+				config: { serverMode: "attached", sandbox: true, transport: "persistent" },
+				authority,
+			});
+			const ask = async (sessionId: string, opRef: string) => {
+				const result = await port.request({
+					sessionId,
+					repo: workspace,
+					text: opRef,
+					opRef,
+					waitTimeoutMs: 10,
+					maxWaitMs: 2_000,
+					pollMs: 5,
+				});
+				expect(result.status.status.status).toBe("terminal_ok");
+			};
+			// The conversation is the least recently used worker, but not a monitor's to retire.
+			const talk = await port.bind({ originKey: "slack/dm/POOL-SHARE", epoch: 1, repo: workspace });
+			await ask(talk.sessionId, "gw-share-talk-1");
+			const monitors: string[] = [];
+			for (let index = 0; index < 3; index++) {
+				const monitor = await port.bind({ originKey: `monitor/eventtype/share-${index}`, epoch: 1, repo: workspace });
+				monitors.push(monitor.sessionId);
+				await ask(monitor.sessionId, `gw-share-monitor-${index}`);
+			}
+			expect(invocations).toHaveLength(4);
+			await ask(talk.sessionId, "gw-share-talk-2");
+			expect(invocations).toHaveLength(4);
+			for (const sessionId of [talk.sessionId, ...monitors]) await port.close({ sessionId, repo: workspace });
+			await client.stop();
+		} finally {
+			store.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("retires an idle persistent worker when another session is already queued for a slot", async () => {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-agy-pool-queued-"));
 		const workspace = join(home, "workspace");
