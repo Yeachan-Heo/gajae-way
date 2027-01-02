@@ -59,7 +59,7 @@ After services are enabled, use the OS service manager (and `gajaeway ops restar
 
 ## Fleet: one isolated machine per gajae
 
-`packages/fleet` issues, signs in, connects, stops, and deletes gajaes from one small window. Each gajae is its own machine: a Lima VM on a Mac, or a single-replica StatefulSet with its own volume on your own server or a Kubernetes cluster. One window manages all of these places at once. Both kinds run the same `provision.sh` and `bootstrap.sh`.
+`packages/fleet` issues, signs in, connects, stops, and deletes gajaes from one small window. Each gajae is its own machine: a Lima VM on a Mac, or a single-replica StatefulSet with its own volume on a server or a Kubernetes cluster. The window manages the gajaes on this computer. Both kinds run the same `provision.sh` and `bootstrap.sh`.
 
 ### macOS app (Apple Silicon, macOS 14+)
 
@@ -67,7 +67,7 @@ After services are enabled, use the OS service manager (and `gajaeway ops restar
 curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
 ```
 
-This installs the app from the latest release and opens it; run it again to update. A release built with signing secrets (see below) also has `Gajae-macos-arm64.dmg`: open it and drag the app to Applications. Without them the app is signed ad hoc and only the installer works, because macOS blocks an ad-hoc signed app that was downloaded with a browser. From a checkout, `sh scripts/build-macos-app.sh` writes `dist/Gajae.app`, the zip, and the DMG. Lima is bundled. The first gajae also builds the base VM (`gajaebase`), so it takes longer than later ones, which are clones. Nothing from the Mac is mounted into a VM. Quitting the app leaves the VMs running; they do not start by themselves after the Mac restarts. Delete `gajaebase` with `limactl delete gajaebase` to pick up newer releases for gajaes issued afterwards; existing ones are unaffected. The app lists and deletes only the Lima VMs it recorded creating in `~/.gajaeway-fleet/ownership.json`; any other `gajae-*` VM is left alone and has to be managed with `limactl`.
+This installs the app from the latest stable release that has it, or from the newest beta while none does, and opens it; run it again to update. `GAJAE_APP_VERSION=v1.0.0-beta.1` picks a version. New gajaes run the release with the app's own version. A release built with signing secrets (see below) also has `Gajae-macos-arm64.dmg`: open it and drag the app to Applications. Without them the app is signed ad hoc and only the installer works, because macOS blocks an ad-hoc signed app that was downloaded with a browser. From a checkout, `sh scripts/build-macos-app.sh` writes `dist/Gajae.app`, the zip, and the DMG. Lima is bundled. The first gajae also builds the base VM (`gajaebase`), so it takes longer than later ones, which are clones. Nothing from the Mac is mounted into a VM. Quitting the app leaves the VMs running; they do not start by themselves after the Mac restarts. Delete `gajaebase` with `limactl delete gajaebase` to pick up newer releases for gajaes issued afterwards; existing ones are unaffected. The app lists and deletes only the Lima VMs it recorded creating in `~/.gajaeway-fleet/ownership.json`; any other `gajae-*` VM is left alone and has to be managed with `limactl`.
 
 #### Your own Aside browser
 

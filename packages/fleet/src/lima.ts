@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { version } from "../../cli/package.json";
 import { type KubeOwnershipStore, MemoryOwnership, type OwnedGajae } from "./kube";
 import { withFileLock } from "./private-file";
 import provisionScript from "./provision.sh" with { type: "text" };
@@ -121,7 +122,9 @@ export class LimaRuntime implements GajaeRuntime {
 				"--mount-none",
 				"template:ubuntu-24.04",
 			]);
-			await mustRun(this.run, [this.limactl, "shell", "--workdir=/", building, "--", "sh", "-s"], provisionScript);
+			// The gajaes run the release this app belongs to. "Latest" would skip a beta.
+			const script = `export GAJAEWAY_VERSION=v${version}\n${provisionScript}`;
+			await mustRun(this.run, [this.limactl, "shell", "--workdir=/", building, "--", "sh", "-s"], script);
 			await mustRun(this.run, [this.limactl, "stop", building]);
 			await mustRun(this.run, [this.limactl, "rename", "--tty=false", building, this.baseInstance]);
 			await this.#clearBuild(building);

@@ -1,7 +1,7 @@
 # gajae-way
 
 **Agent to Employee. Do you even need a UI?**  
-You hired an intern — you wouldn't build a custom Kanban dashboard just to talk to them. Drop **gajae-way** straight into **Slack, Discord, or Telegram** with plain-Markdown memory, isolated background `git worktree` lanes, and a portable runtime (`agy`, `gjc`, with Claude Code & Codex planned).
+You hired an intern — you wouldn't build a custom Kanban dashboard just to talk to them. Drop **gajae-way** straight into **Slack, Discord, or Telegram** with plain-Markdown memory, isolated background `git worktree` lanes, and a portable runtime (`agy`, `gjc`, Claude Code, Codex).
 
 <p align="center">
   <img src="assets/og-social.png" alt="gajae-way — Agent to Employee" width="760">
@@ -22,7 +22,48 @@ You hired an intern — you wouldn't build a custom Kanban dashboard just to tal
 
 ---
 
-## 90-Second Quick Start
+## Quick Start: the macOS app (1.0 beta)
+
+On an Apple Silicon Mac with macOS 14 or later, one line installs the app and opens it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
+```
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/images/app-1-start.png" alt=""><br><b>1. Hire.</b> Press <b>가재 만들기</b>. The first gajae takes a few minutes, because its virtual machine is built once.</td>
+    <td width="50%" valign="top"><img src="docs/images/app-2-ai.png" alt=""><br><b>2. Give it an AI.</b> Sign in to ChatGPT or Claude, or add your own API, then pick a model.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/images/app-3-slack.png" alt=""><br><b>3. Connect a messenger.</b> Follow the steps for Slack, Discord or Telegram. The app creates the Slack app for you.</td>
+    <td width="50%" valign="top"><img src="docs/images/app-4-ready.png" alt=""><br><b>4. Say hello.</b> Send it a DM. <b>화면</b> opens its own desktop, where you can sign in to sites for it.</td>
+  </tr>
+</table>
+
+Each gajae lives in its own Linux VM, and no folder of your Mac is shared with it. If you have the [Aside](https://aside.com) browser, a gajae can use it with your logins; turn that off under **브라우저** when others talk to the gajae.
+
+> **This is a beta.** The window is in Korean for now. Gajaes do not start by themselves after the Mac restarts, and macOS may ask for keychain access after an update. Run the same line again to update. More in the [Deployment Guide](docs/deployment.md#fleet-one-isolated-machine-per-gajae).
+
+<details>
+<summary>Choose a version, or install from source</summary>
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | GAJAE_APP_VERSION=v1.0.0-beta.1 sh
+```
+
+From a checkout, with Bun and the Xcode Command Line Tools:
+
+```sh
+bun install && sh scripts/build-macos-app.sh
+GAJAE_APP_URL="file://$PWD/dist/Gajae-macos-arm64.zip" sh scripts/install-app.sh
+```
+
+An app built from an unreleased version cannot prepare new gajaes, because they install the release with the app's version.
+
+</details>
+
+## Quick Start: the command line
 
 Two commands — no Bun, Docker, Redis, or Postgres required (macOS Apple Silicon, Linux x64/arm64):
 
@@ -36,20 +77,9 @@ $HOME/.local/bin/gajaeway up --engine agy --open
 
 Make sure Antigravity CLI (`agy` ≥ 1.6.0) is installed and signed in (`agy models`). On a fresh home, `$HOME/.local/bin/gajaeway up --engine agy --open` opens Slack's **1-click App Manifest** page, scans your local repos to draft `SOUL.md` / `USER.md` / `AGENTS.md`, starts the broker, gateway daemon, and chat adapters in the background, and waits until the stack is healthy.
 
-**Prefer an app?** On an Apple Silicon Mac, one line installs a window that issues gajaes, each in its own VM, on your own Linux server over SSH, or on Kubernetes. See [Fleet](docs/deployment.md#fleet-one-isolated-machine-per-gajae).
+To try the 1.0 beta here, put the version in front of `sh` in the first command: `| GAJAEWAY_VERSION=v1.0.0-beta.1 sh`.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
-```
-
-It installs the latest release into `/Applications` and opens it (macOS 14+). Run the same line again to update. To install from a source checkout (needs Bun and the Xcode Command Line Tools):
-
-```sh
-bun install && sh scripts/build-macos-app.sh
-GAJAE_APP_URL="file://$PWD/dist/Gajae-macos-arm64.zip" sh scripts/install-app.sh
-```
-
-**Connect your tools** — GitHub and Google Workspace (Gmail, Calendar, Drive, Docs, Sheets, Tasks) are built in:
+**Connect your tools** — GitHub and Google Workspace (Gmail, Calendar, Drive, Docs, Sheets, Tasks) are built in since the 1.0 beta:
 
 ```sh
 gajaeway connect github
@@ -126,13 +156,13 @@ Slack / Discord / Telegram  (team channels, threads, DMs — zero custom UI)
           ┌─────────────────────┼─────────────────────┐
           ▼                     ▼                     ▼
      GJC Runtime      Antigravity CLI (agy)    Claude Code / Codex
-   (engine: "gjc")       (engine: "agy")            (planned)
+   (engine: "gjc")       (engine: "agy")       ("claude", "codex")
 ```
 
 - **Zero custom UI — Slack & Discord native.** Message your AI teammate where dev, biz, and sales already work. Progress appears quietly as reaction-gradient presence on the message — never "Reading file..." spam.
 - **Noisy team rooms → parallel `git worktree` lanes.** Chat stays responsive while real coding tasks run in background `work` lanes (`--repo` creates a managed isolated worktree; `--cwd` uses your checkout).
 - **Memory you can `cat` and `git diff`.** Identity (`SOUL.md`, `USER.md`, `AGENTS.md`) and long-term memory (`$GAJAEWAY_HOME/memory`) are plain Markdown — 100% transparent, auditable, and zero vector-DB lock-in.
-- **Portable runtime (`gjc` ↔ `agy`; Claude Code & Codex planned).** The employee's soul, memory, channels, and cron monitors belong to the gateway, not the CLI harness underneath.
+- **Portable runtime (`gjc` ↔ `agy` ↔ Claude Code ↔ Codex).** The employee's soul, memory, channels, and cron monitors belong to the gateway, not the CLI harness underneath.
 - **Single binaries, zero infra stack.** One SQLite file, one Markdown folder, `launchd`/`systemd` — no Docker, Redis, or Postgres required.
 
 > **Security note:** Conversation `origin` isolation separates chat context, not tenants. Every room shares the persona's workspace, memory, and host authority (`mention-open` is not a per-author allowlist). Use gajae-way with trusted participants or run separate deployments per trust domain.
@@ -147,7 +177,7 @@ Slack / Discord / Telegram  (team channels, threads, DMs — zero custom UI)
 | **Noisy multi-person rooms** | Overlapping turns & reply spam | Not chat-native | **Origin-isolated turns, burst serialization & silence rules** |
 | **Background execution** | Blocks chat or bloats context | Isolated UI tasks, weak chat continuity | **Resident persona + isolated `git worktree` work lanes** |
 | **Memory & audit** | Ephemeral or opaque DB | Vendor-hosted state | **Plain Markdown (`cat` / `git diff`) + self-audit monitors** |
-| **Runtime portability** | Locked to one harness | Single-vendor SaaS | **Decoupled runtime (`agy`, `gjc`; Claude Code & Codex planned)** |
+| **Runtime portability** | Locked to one harness | Single-vendor SaaS | **Decoupled runtime (`agy`, `gjc`, Claude Code, Codex)** |
 | **Operations** | Script stack / external DBs | Hosted only | **Standalone compiled binaries + SQLite** |
 
 ---

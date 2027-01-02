@@ -2,12 +2,23 @@
 
 ## [Unreleased]
 
+## [1.0.0-beta.1] - 2027-01-02
+
+The first beta of 1.0. It adds a macOS app that gives each gajae a virtual machine of its own.
+
+### Known limits of this beta
+- Gajaes do not start by themselves after the Mac restarts; open the app and turn them on.
+- The app is not signed with an Apple Developer ID. Install it with the one-line installer, and expect macOS to ask for keychain access again after an update.
+- The window is in Korean only.
+- A base VM that already exists is not updated. Delete `gajaebase` with `limactl delete gajaebase` to have new gajaes run a newer release.
+
 ### Features
 - **cli**: Add built-in GitHub and Google Workspace integrations: `gajaeway connect github|google` installs the official CLI if needed and runs its login, `gajaeway connect status` shows what is connected, and every persona session is told how to use them
-- **fleet**: Add a minimal control plane that issues, signs in, connects, stops, and deletes isolated gajaes, each in its own Lima VM on a Mac or its own StatefulSet on a Linux server added over SSH or a Kubernetes cluster, with chat tokens kept in the OS keychain
+- **fleet**: Add a minimal control plane that issues, signs in, connects, stops, and deletes isolated gajaes, each in its own Lima VM on a Mac, with chat tokens kept in the OS keychain
 - **fleet**: Let a `gjc` gajae use a custom OpenAI- or Anthropic-compatible API, a ChatGPT login, a Claude login, or a mix, and choose its model from the window
 - **fleet**: Connect gajaes in local VMs to the Aside browser already open on the Mac, without setup and without copying cookies or profiles into the VM; it can be turned off in the window
 - **fleet**: Show and control the desktop of a gajae in a local VM from the window, including a browser whose logins stay in that gajae
+- **fleet**: Move a gajae to another engine while it keeps its persona, memory and messengers, give each gajae its own colour, and connect Slack, Discord and Telegram with guided steps
 - **fleet**: Install the macOS app with one line (`scripts/install-app.sh`), and publish the app and the `ghcr.io/yeachan-heo/gajae` image with every release
 - **fleet**: Publish the macOS app as a notarized `Gajae-macos-arm64.dmg` when the release has signing secrets
 - **cli,relay**: Give new Slack apps and Discord invites the permissions of a human teammate by default, such as joining and creating channels, starting threads, pinning, and inviting people, without workspace or server administration. Existing Slack apps need a manifest update and reinstall, and existing Discord bots need the new invite link

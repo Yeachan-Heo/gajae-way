@@ -4,10 +4,25 @@
 #   curl -fsSL https://raw.githubusercontent.com/Yeachan-Heo/gajae-way/main/scripts/install-app.sh | sh
 # Optional environment variables:
 #   GAJAE_APP_DIR  — target directory (default: /Applications, or ~/Applications when that is not writable)
-#   GAJAE_APP_URL  — archive to install (default: the latest GitHub release)
+#   GAJAE_APP_VERSION — release tag, e.g. v1.0.0-beta.1 (default: the latest stable release that
+#                    has the app, or the newest beta while no stable release has it)
+#   GAJAE_APP_URL  — archive to install instead
 set -eu
 
-URL="${GAJAE_APP_URL:-https://github.com/Yeachan-Heo/gajae-way/releases/latest/download/Gajae-macos-arm64.zip}"
+REPO="Yeachan-Heo/gajae-way"
+ASSET="Gajae-macos-arm64.zip"
+if [ -n "${GAJAE_APP_URL:-}" ]; then
+	URL="$GAJAE_APP_URL"
+elif [ -n "${GAJAE_APP_VERSION:-}" ]; then
+	URL="https://github.com/$REPO/releases/download/$GAJAE_APP_VERSION/$ASSET"
+else
+	URL="https://github.com/$REPO/releases/latest/download/$ASSET"
+	# GitHub's "latest" never names a beta, so before the first stable app the newest release that has it is used.
+	if ! curl -fsIL --retry 3 -o /dev/null "$URL" 2> /dev/null; then
+		URL="$(curl -fsSL --retry 3 "https://api.github.com/repos/$REPO/releases?per_page=30" | grep -o "https://github.com/$REPO/releases/download/[^\"]*/$ASSET" | head -n 1)" || true
+		[ -n "$URL" ] || { echo "no release with the gajae app was found; check the network and try again" >&2; exit 1; }
+	fi
+fi
 
 [ "$(uname -s)" = Darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || {
 	echo "the gajae app requires an Apple Silicon Mac" >&2
