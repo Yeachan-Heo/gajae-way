@@ -6780,6 +6780,90 @@ test("monitor.add and monitor.update require owner operator authority for hosted
 	}
 });
 
+test("monitor.add admits a current non-owner session only for ordinary monitors", async () => {
+	const f = await workSocketFixture();
+	const ownerOrigin = { platform: "discord", kind: "channel", conversationId: "results" } as const;
+	const otherOrigin = {
+		platform: "discord",
+		kind: "dm",
+		conversationId: "monitor-add-non-owner",
+		peerId: "other",
+	} as const;
+	const ownerKey = originKey(ownerOrigin);
+	const otherKey = originKey(otherOrigin);
+	await f.port.bind({ originKey: ownerKey, epoch: 0, repo: directory });
+	await f.port.bind({ originKey: otherKey, epoch: 0, repo: directory });
+	let sequence = 0;
+	const request = async (client: Awaited<ReturnType<typeof connect>>, verb: string, params: unknown) => {
+		const id = `monitor-add-${sequence++}`;
+		client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	const connectSession = async (sessionToken: string) => {
+		const client = await connect(f.config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], sessionToken } });
+		await waitFor(client.frames, 1);
+		return client;
+	};
+	const ordinarySpec = {
+		name: "pr-watcher-ordinary",
+		trigger: { kind: "cron", schedule: "0 * * * *", timezone: "UTC" },
+		eventTypes: ["github.pr.opened"],
+	};
+	const currentToken = sessionPrincipalToken(f.database, otherKey, 0);
+	const other = await connectSession(currentToken);
+	const invalid = await connectSession("gwp1.invalid.token");
+	try {
+		const added = await request(other, "monitor.add", ordinarySpec);
+		expect(added?.error).toBeUndefined();
+		const monitorId = added?.result?.monitorId as string;
+		expect(typeof monitorId).toBe("string");
+		expect(
+			await request(other, "monitor.add", {
+				...ordinarySpec,
+				name: "repo-followup-clawhip",
+			}),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(
+			await request(other, "monitor.add", {
+				...ordinarySpec,
+				name: "pr-watcher-repo-event",
+				eventTypes: ["repo-followup.clawhip.hourly"],
+			}),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(
+			await request(other, "monitor.add", {
+				...ordinarySpec,
+				name: "pr-watcher-canonical",
+				canonicalRepository: "acme/clawhip",
+			}),
+		).toMatchObject({ error: { code: "unauthorized" } });
+		expect(await request(other, "monitor.update", { monitorId, enabled: false })).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		expect(await request(invalid, "monitor.add", ordinarySpec)).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		f.database.transaction((tx) => f.database.bindings.rotateEpoch(tx, otherKey));
+		expect(await request(other, "monitor.add", ordinarySpec)).toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		const staleAfterRotation = await connectSession(currentToken);
+		try {
+			expect(await request(staleAfterRotation, "monitor.add", ordinarySpec)).toMatchObject({
+				error: { code: "unauthorized" },
+			});
+		} finally {
+			staleAfterRotation.close();
+		}
+	} finally {
+		other.close();
+		invalid.close();
+		f.client.close();
+	}
+});
+
 test("monitor.list and monitor.inspect redact local canonical repository identities from non-operators", async () => {
 	const f = await workSocketFixture();
 	const operatorToken = "ef".repeat(32);

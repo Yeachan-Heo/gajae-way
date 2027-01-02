@@ -2231,18 +2231,21 @@ function monitorForReader(monitor: MonitorRecord, operatorAuthority: boolean): M
 	return redacted;
 }
 
+function sessionPrincipalCurrent(principal: SessionPrincipal, database: Store): boolean {
+	const current = database.bindings.getSessionRecord(principal.originKey);
+	return (
+		current !== undefined &&
+		current.sessionId !== "" &&
+		current.sessionId === principal.sessionId &&
+		current.epoch === principal.epoch
+	);
+}
+
 function monitorOperatorAuthority(connection: Connection, database: Store, runtime: Runtime): boolean {
 	const principal = connection.sessionPrincipal;
 	if (principal === undefined && connection.sessionTokenDeclared === true) return false;
 	if (principal !== undefined) {
-		const current = database.bindings.getSessionRecord(principal.originKey);
-		if (
-			!current ||
-			!current.sessionId ||
-			current.sessionId !== principal.sessionId ||
-			current.epoch !== principal.epoch
-		)
-			return false;
+		if (!sessionPrincipalCurrent(principal, database)) return false;
 		const owner = runtime.config.ownerTarget?.origin;
 		return owner !== undefined && principal.originKey === originKey(owner);
 	}
@@ -2275,6 +2278,16 @@ function assertMonitorOperatorAuthority(connection: Connection, database: Store,
 		!monitorOperatorAuthority(connection, database, runtime)
 	)
 		throw new ProtocolError("unauthorized", `${verb} requires the owner operator`);
+}
+
+function assertMonitorAddAuthority(connection: Connection, database: Store): void {
+	if (connection.sessionPrincipal !== undefined) {
+		if (!sessionPrincipalCurrent(connection.sessionPrincipal, database))
+			throw new ProtocolError("unauthorized", "monitor.add requires a current session token");
+		return;
+	}
+	if (connection.sessionTokenDeclared === true)
+		throw new ProtocolError("unauthorized", "monitor.add requires a current session token");
 }
 
 async function handleRequest(
@@ -3231,7 +3244,7 @@ async function handleRequest(
 		}
 		case "monitor.add": {
 			await runtime.monitorStartup;
-			assertMonitorOperatorAuthority(connection, options.database, runtime, "monitor.add");
+			assertMonitorAddAuthority(connection, options.database);
 			const params = request.params as
 				| {
 						name?: unknown;
