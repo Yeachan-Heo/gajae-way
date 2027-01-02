@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseLoginPrompt, startLogin } from "../src/login";
+import { LOGIN_METHODS, parseLoginPrompt, startLogin } from "../src/login";
 import type { GajaeRuntime } from "../src/runtime";
 
 /** Runs `script` on the host in place of the engine CLI inside a gajae. */
@@ -29,6 +29,11 @@ test("a link cut off mid-chunk is not used", () => {
 	expect(parseLoginPrompt("claude", "visit:\nhttps://claude.ai/oauth/authorize?x=1\n")?.url).toBe(
 		"https://claude.ai/oauth/authorize?x=1",
 	);
+});
+
+test("an Antigravity account signs in only through the agy engine", () => {
+	expect(LOGIN_METHODS.filter((method) => method.startsWith("gjc-"))).toEqual(["gjc-codex", "gjc-claude"]);
+	expect(LOGIN_METHODS).toContain("agy");
 });
 
 test("a link to any other host is refused", () => {

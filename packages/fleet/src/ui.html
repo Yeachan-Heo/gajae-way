@@ -58,8 +58,8 @@ details { margin-top: 26px; } summary { cursor: pointer; color: var(--dim); marg
 <script type="module">
 const token = location.hash.slice(1);
 const ENGINES = { gjc: "GJC", claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
-const LOGINS = { gjc: [["gjc-codex", "ChatGPT"], ["gjc-claude", "Claude"]], claude: [["claude", "Claude"]], codex: [["codex", "ChatGPT"]], agy: [["agy", "Google"]] };
-const MARKS = { ChatGPT: "codex.png", Claude: "claude.png", Google: "agy.png", Slack: "slack.svg", Discord: "discord.svg", Telegram: "telegram.svg", Aside: "aside.png" };
+const LOGINS = { gjc: [["gjc-codex", "ChatGPT"], ["gjc-claude", "Claude"]], claude: [["claude", "Claude"]], codex: [["codex", "ChatGPT"]], agy: [["agy", "Antigravity"]] };
+const MARKS = { ChatGPT: "codex.png", Claude: "claude.png", Antigravity: "agy.png", Slack: "slack.svg", Discord: "discord.svg", Telegram: "telegram.svg", Aside: "aside.png" };
 const KINDS = { slack: "Slack", discord: "Discord", telegram: "Telegram", api: "내 API", "slack-setup": "Slack 앱 생성 권한" };
 const FORMATS = { "openai-completions": "OpenAI 호환 (대부분)", "openai-responses": "OpenAI Responses", "anthropic-messages": "Anthropic 호환" };
 const STATES = { running: "실행 중", starting: "켜는 중", stopped: "꺼짐", broken: "문제가 있어요", issuing: "만드는 중이에요. 첫 가재는 몇 분 걸려요.", failed: "만들지 못했어요" };
