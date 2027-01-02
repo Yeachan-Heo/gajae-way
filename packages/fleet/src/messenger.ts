@@ -85,6 +85,42 @@ export async function createSlackApp(fetcher: Fetcher, access: string, name: str
 	};
 }
 
+/** The app ID inside a Socket Mode app-level token (`xapp-1-A123-...`). */
+export function slackAppId(appToken: string): string | undefined {
+	const parts = appToken.split("-");
+	return parts.length >= 4 && /^A[A-Z0-9]+$/.test(parts[2] ?? "") ? parts[2] : undefined;
+}
+
+const SLACK_DEAD = /: (?:invalid_auth|not_authed|token_revoked|token_expired|account_inactive)$/;
+
+/**
+ * The workspace of an app whose tokens still work and belong together, or undefined when
+ * Slack says they never will again. Any other failure is thrown: an outage must not look like a lost app.
+ */
+export async function slackTeam(fetcher: Fetcher, botToken: string, appToken: string): Promise<string | undefined> {
+	try {
+		const appId = slackAppId(appToken);
+		// The app token names the app; without it there is no way to prove the pair matches.
+		if (!appId) return undefined;
+		const body = await slack(fetcher, "auth.test", { token: botToken });
+		const botId = body.bot_id;
+		if (typeof botId !== "string" || !botId) return undefined;
+		await slack(fetcher, "apps.connections.open", { token: appToken });
+		// auth.test and apps.connections.open validate each token on its own; Slack's bot
+		// record is what ties this bot user to the app that owns the app token.
+		const info = await slack(fetcher, "bots.info", { token: botToken, bot: botId }).catch((error: Error) => {
+			// An app set up by hand may lack users:read; its tokens still work, so it is kept unchecked.
+			if (error.message.endsWith(": missing_scope")) return undefined;
+			throw error;
+		});
+		if (info && (info.bot as Record<string, unknown> | undefined)?.app_id !== appId) return undefined;
+		return need(body, "team");
+	} catch (error) {
+		if (SLACK_DEAD.test((error as Error).message)) return undefined;
+		throw error;
+	}
+}
+
 /** Gives the app its picture. Slack wants 512 to 2000 pixels; ours are 512. */
 export async function setSlackIcon(
 	fetcher: Fetcher,

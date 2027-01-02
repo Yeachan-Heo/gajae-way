@@ -23,11 +23,43 @@ function fixture() {
 
 test("the index is private and never contains the secret", async () => {
 	const { vault } = fixture();
-	const entry = await vault.add("slack", " work ", "xoxb-very-secret");
+	const entry = await vault.add("slack", " work ", "xoxb-very-secret", { gajae: "local/red", pending: true });
 	expect(entry.label).toBe("work");
+	expect(entry.gajae).toBe("local/red");
+	expect(entry.pending).toBe(true);
 	expect(readFileSync(vault.indexPath, "utf8")).not.toContain("xoxb-very-secret");
 	expect(statSync(vault.indexPath).mode & 0o777).toBe(0o600);
 	expect((await vault.reveal(entry.id)).secret).toBe("xoxb-very-secret");
+});
+
+test("update settles or detaches metadata without touching the secret", async () => {
+	const { vault } = fixture();
+	const entry = await vault.add("slack", "work", "xoxb-secret", { gajae: "local/red", pending: true });
+	const settled = await vault.update(entry.id, { pending: false });
+	expect(settled.gajae).toBe("local/red");
+	expect(settled.pending).toBeUndefined();
+	const detached = await vault.update(entry.id, { gajae: null, pending: false });
+	expect(detached.gajae).toBeUndefined();
+	expect((await vault.reveal(entry.id)).secret).toBe("xoxb-secret");
+});
+
+test("updateMany writes metadata atomically and rejects an unknown id without changes", async () => {
+	const { vault } = fixture();
+	const first = await vault.add("slack", "first", "secret-1", { gajae: "local/red", pending: true });
+	const second = await vault.add("slack", "second", "secret-2", { gajae: "local/red", pending: true });
+	await expect(
+		vault.updateMany([
+			{ id: first.id, pending: false },
+			{ id: "missing", pending: false },
+		]),
+	).rejects.toThrow("no such credential");
+	expect((await vault.list()).find((entry) => entry.id === first.id)?.pending).toBe(true);
+	const updated = await vault.updateMany([
+		{ id: first.id, gajae: null, pending: false },
+		{ id: second.id, pending: false },
+	]);
+	expect(updated.find((entry) => entry.id === first.id)?.gajae).toBeUndefined();
+	expect(updated.find((entry) => entry.id === second.id)?.pending).toBeUndefined();
 });
 
 test("concurrent additions are all kept", async () => {

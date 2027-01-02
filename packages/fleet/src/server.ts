@@ -25,7 +25,9 @@ import {
 	SLACK_TOKEN_PAGE,
 	type SlackApp,
 	setSlackIcon,
+	slackAppId,
 	slackSetupToken,
+	slackTeam,
 } from "./messenger";
 import { ColorBook, pictureOf } from "./picture";
 import type { Places } from "./places";
@@ -33,7 +35,7 @@ import { assertGajaeName, IdentityMismatchError, LeftoverGajaeError } from "./ru
 import { type ScreenSocket, screenCommand, screenHandlers, startScreen, stopScreen } from "./screen";
 import viewer from "./screen/viewer.html";
 import page from "./ui.html" with { type: "text" };
-import { CREDENTIAL_KINDS, type CredentialKind, type Vault } from "./vault";
+import { CREDENTIAL_KINDS, type CredentialKind, type Vault, type VaultEntry, type VaultMetadataPatch } from "./vault";
 
 export interface FleetServerOptions {
 	readonly places: Places;
@@ -103,8 +105,22 @@ function secretOf(kind: CredentialKind, body: Body): string {
 	return JSON.stringify({ botToken: text(body, "botToken"), appToken: text(body, "appToken") });
 }
 
+function slackSecret(secret: string): { botToken: string; appToken: string; owner?: string } {
+	const parsed = JSON.parse(secret) as Record<string, unknown>;
+	if (typeof parsed.botToken !== "string" || typeof parsed.appToken !== "string")
+		throw new Error("this Slack credential is incomplete");
+	return {
+		botToken: parsed.botToken,
+		appToken: parsed.appToken,
+		...(typeof parsed.owner === "string" && parsed.owner ? { owner: parsed.owner } : {}),
+	};
+}
+
 function chatCredential(kind: CredentialKind, secret: string): ChatCredential {
-	if (kind === "slack") return { platform: "slack", ...(JSON.parse(secret) as { botToken: string; appToken: string }) };
+	if (kind === "slack") {
+		const { botToken, appToken } = slackSecret(secret);
+		return { platform: "slack", botToken, appToken };
+	}
 	if (kind === "api" || kind === "slack-setup") throw new BadRequest("this credential is not for a chat platform");
 	return { platform: kind, token: secret };
 }
@@ -129,13 +145,241 @@ export function startFleetServer(options: FleetServerOptions) {
 	const colors = new ColorBook(options.colorsPath);
 	const fetcher = options.fetcher ?? ((input, init) => fetch(input, init));
 	/** Slack apps waiting for their workspace's approval, by OAuth state. */
-	const approvals = new Map<
-		string,
-		{ readonly key: string; readonly app: SlackApp; finished?: Awaited<ReturnType<typeof finishSlackApp>> }
-	>();
+	type SlackApproval = {
+		readonly key: string;
+		readonly app: SlackApp;
+		readonly generation: number;
+		finished?: Awaited<ReturnType<typeof finishSlackApp>>;
+		credentialId?: string;
+	};
+	const approvals = new Map<string, SlackApproval>();
+	/** Slack apps being created right now. Keys are `place/name`; conflicting tokens are refused, not shared. */
+	const creating = new Map<string, { readonly token: string | undefined; readonly promise: Promise<object> }>();
+	/** Bumped per gajae when deleted, reissued, or given a newer Slack app. */
+	const slackGenerations = new Map<string, number>();
+	const slackGeneration = (key: string): number => slackGenerations.get(key) ?? 0;
+	/** Keys whose old Slack associations still need cleanup before any saved credential is trusted. */
+	const slackCleanup = new Set<string>();
+	/** Superseded credentials whose detach failed and must be retried before reusing any saved credential. */
+	const slackStaleCredentials = new Set<string>();
+
+	async function slackTokens(fleet: Fleet, name: string) {
+		const script =
+			'cd "$HOME/.gajaeway/secrets" 2>/dev/null && cat slack-bot-token slack-app-token 2>/dev/null || true';
+		const { exitCode, stdout } = await fleet.runtime.exec(name, ["sh", "-c", script]);
+		if (exitCode !== 0) throw new Error(`${name}: could not look for its Slack app`);
+		const [botToken, appToken] = stdout.split("\n");
+		return botToken && appToken ? { botToken, appToken } : undefined;
+	}
+
+	function clearApprovals(key: string): void {
+		for (const [state, approval] of approvals) if (approval.key === key) approvals.delete(state);
+	}
+
+	/** Invalidates pending and in-flight Slack work for a deleted or replaced gajae. */
+	function invalidateSlack(key: string): void {
+		clearApprovals(key);
+		creating.delete(key);
+		slackGenerations.set(key, slackGeneration(key) + 1);
+	}
+
+	function assertSlackGeneration(key: string, generation: number, name: string): void {
+		if (slackGeneration(key) !== generation) throw new BadRequest(`${name} changed while connecting Slack`);
+	}
+
+	async function assertApprovalCurrent(
+		key: string,
+		state: string,
+		approval: SlackApproval,
+		name: string,
+	): Promise<void> {
+		if (approval.generation === slackGeneration(key)) return;
+		if (approvals.get(state) === approval) approvals.delete(state);
+		if (approval.credentialId) {
+			try {
+				await vault.update(approval.credentialId, { gajae: null, pending: false });
+			} catch (error) {
+				slackStaleCredentials.add(approval.credentialId);
+				options.onError?.(`${key} slack cleanup`, (error as Error).message);
+				throw error;
+			}
+		}
+		throw new BadRequest(`${name} changed while connecting Slack`);
+	}
+
+	/** Saves an approved pair and associates it with its gajae until delivery succeeds. */
+	async function rememberSlackApproval(
+		key: string,
+		app: SlackApp,
+		finished: Awaited<ReturnType<typeof finishSlackApp>>,
+	): Promise<string> {
+		const stored = { botToken: finished.botToken, appToken: app.appToken, owner: finished.owner };
+		const entry = await vault.add("slack", `${finished.team.slice(0, 40)} · ${app.appId}`, JSON.stringify(stored), {
+			gajae: key,
+			pending: true,
+		});
+		return entry.id;
+	}
+
+	/** Marks the delivered credential current and detaches only older superseded credentials atomically. */
+	async function settleSlack(key: string, credentialId: string): Promise<void> {
+		const entries = await vault.list();
+		const position = entries.findIndex((entry) => entry.id === credentialId);
+		if (position < 0) throw new Error(`no such credential: ${credentialId}`);
+		const patches: VaultMetadataPatch[] = [{ id: credentialId, pending: false }];
+		for (const [index, entry] of entries.entries()) {
+			if (index >= position || entry.kind !== "slack" || entry.gajae !== key) continue;
+			patches.push({ id: entry.id, gajae: null, pending: false });
+		}
+		await vault.updateMany(patches);
+		slackCleanup.delete(key);
+	}
+
+	/** Removes saved associations from a deleted gajae's Slack credentials atomically. */
+	async function forgetSlack(key: string): Promise<void> {
+		const entries = (await vault.list()).filter((entry) => entry.kind === "slack" && entry.gajae === key);
+		if (entries.length === 0) return;
+		await vault.updateMany(entries.map((entry) => ({ id: entry.id, gajae: null, pending: false })));
+	}
+
+	async function cleanupSlack(key: string): Promise<void> {
+		try {
+			await forgetSlack(key);
+			slackCleanup.delete(key);
+		} catch (error) {
+			slackCleanup.add(key);
+			throw error;
+		}
+	}
+
+	type SavedSlack = {
+		readonly id: string;
+		readonly botToken: string;
+		readonly appToken: string;
+		readonly owner?: string;
+		readonly team: string;
+	};
+
+	async function resolveSlackEntry(entry: VaultEntry): Promise<SavedSlack | undefined> {
+		let secret: string;
+		try {
+			secret = (await vault.reveal(entry.id)).secret;
+		} catch (error) {
+			const message = (error as Error).message;
+			if (message.startsWith("no such credential") || message.includes("missing from the OS keychain"))
+				return undefined;
+			throw error;
+		}
+		let parsed: ReturnType<typeof slackSecret>;
+		try {
+			parsed = slackSecret(secret);
+		} catch {
+			return undefined;
+		}
+		const team = await slackTeam(fetcher, parsed.botToken, parsed.appToken);
+		return team === undefined ? undefined : { id: entry.id, ...parsed, team };
+	}
+
+	/** Newest approved credential for this gajae; only a pending newest approval supersedes installed tokens. */
+	async function savedSlack(key: string): Promise<{ readonly pending: boolean; readonly resolved?: SavedSlack }> {
+		for (const id of [...slackStaleCredentials]) {
+			try {
+				await vault.update(id, { gajae: null, pending: false });
+				slackStaleCredentials.delete(id);
+			} catch (error) {
+				if ((error as Error).message.startsWith("no such credential")) {
+					slackStaleCredentials.delete(id);
+					continue;
+				}
+				throw error;
+			}
+		}
+		if (slackCleanup.has(key)) await cleanupSlack(key);
+		const entries = (await vault.list())
+			.map((entry, position) => ({ entry, position }))
+			.filter(({ entry }) => entry.kind === "slack" && entry.gajae === key)
+			.sort((a, b) => b.entry.createdAt.localeCompare(a.entry.createdAt) || b.position - a.position);
+		const newest = entries[0]?.entry;
+		return newest
+			? { pending: newest.pending === true, resolved: await resolveSlackEntry(newest) }
+			: { pending: false };
+	}
+
+	/** Connects with the app this gajae already has, so that connecting again never makes another one. */
+	async function reuseSlack(key: string, fleet: Fleet, name: string): Promise<object> {
+		const generation = slackGeneration(key);
+		const waiting = [...approvals].findLast(([, approval]) => approval.key === key);
+		const approved = waiting?.[1].finished;
+		if (waiting && approved) {
+			const [state, approval] = waiting;
+			await assertApprovalCurrent(key, state, approval, name);
+			if (!approval.credentialId) approval.credentialId = await rememberSlackApproval(key, approval.app, approved);
+			await assertApprovalCurrent(key, state, approval, name);
+			await fleet.connect(
+				name,
+				{ platform: "slack", botToken: approved.botToken, appToken: approval.app.appToken },
+				approved.owner,
+			);
+			await assertApprovalCurrent(key, state, approval, name);
+			await settleSlack(key, approval.credentialId);
+			await assertApprovalCurrent(key, state, approval, name);
+			if (approvals.get(state) === approval) approvals.delete(state);
+			return { step: "connected", team: approved.team };
+		}
+		assertSlackGeneration(key, generation, name);
+		const saved = await savedSlack(key);
+		assertSlackGeneration(key, generation, name);
+		// A pending approved credential is the latest workspace choice, even if the gajae still holds
+		// old tokens. If Slack rejects that credential, do not resurrect an older workspace.
+		if (saved.pending) {
+			if (saved.resolved) {
+				await fleet.connect(
+					name,
+					{ platform: "slack", botToken: saved.resolved.botToken, appToken: saved.resolved.appToken },
+					saved.resolved.owner,
+				);
+				assertSlackGeneration(key, generation, name);
+				await settleSlack(key, saved.resolved.id);
+				assertSlackGeneration(key, generation, name);
+				return { step: "connected", team: saved.resolved.team };
+			}
+			// The newest approved app is unusable; an unapproved one may still be waiting.
+			if (waiting) return { step: "approve", url: waiting[1].app.approveUrl };
+			return { step: "none" };
+		}
+		const tokens = await slackTokens(fleet, name);
+		const team = tokens && (await slackTeam(fetcher, tokens.botToken, tokens.appToken));
+		assertSlackGeneration(key, generation, name);
+		if (tokens && team !== undefined) {
+			// Its owner is already recorded in the gajae and stays.
+			await fleet.connect(name, { platform: "slack", ...tokens });
+			assertSlackGeneration(key, generation, name);
+			return { step: "connected", team };
+		}
+		// Without a working app, one that was made but not approved yet is next in line.
+		if (waiting) return { step: "approve", url: waiting[1].app.approveUrl };
+		// Restarting clears in-memory approvals; the saved pair must be recovered before answering
+		// none, which would make the UI create a duplicate app.
+		if (saved.resolved) {
+			await fleet.connect(
+				name,
+				{ platform: "slack", botToken: saved.resolved.botToken, appToken: saved.resolved.appToken },
+				saved.resolved.owner,
+			);
+			assertSlackGeneration(key, generation, name);
+			return { step: "connected", team: saved.resolved.team };
+		}
+		return { step: "none" };
+	}
 
 	/** Without a token from this person, now or earlier, the answer says where to get one. */
-	async function startSlack(key: string, fleet: Fleet, name: string, copied: string | undefined): Promise<object> {
+	async function startSlack(
+		key: string,
+		fleet: Fleet,
+		name: string,
+		copied: string | undefined,
+		generation: number,
+	): Promise<object> {
 		const saved = (await vault.list()).find((entry) => entry.kind === "slack-setup");
 		const source = copied ?? (saved && (await vault.reveal(saved.id)).secret);
 		if (!source) return { step: "token", url: SLACK_TOKEN_PAGE };
@@ -155,7 +399,12 @@ export function startFleetServer(options: FleetServerOptions) {
 		}
 		const state = randomBytes(24).toString("base64url");
 		const app = await createSlackApp(fetcher, token.access, name, state);
-		approvals.set(state, { key, app });
+		assertSlackGeneration(key, generation, name);
+		// A newly created app supersedes any earlier approval or in-flight Slack work for this gajae.
+		const nextGeneration = generation + 1;
+		slackGenerations.set(key, nextGeneration);
+		clearApprovals(key);
+		approvals.set(state, { key, app, generation: nextGeneration });
 		// A missing picture must not cost the connection.
 		await pictureOf(fleet.runtime, name, (await colors.all()).get(key) ?? "coral")
 			.then((picture) => setSlackIcon(fetcher, token.access, app.appId, picture))
@@ -219,7 +468,12 @@ export function startFleetServer(options: FleetServerOptions) {
 		const color = await colors.claim(key, name);
 		// The first issue also builds the base VM, which outlasts a request; the UI polls instead.
 		void fleet.issue(name, engine, undefined, color).then(
-			() => issuing.delete(key),
+			async () => {
+				// A new gajae under this name starts with no Slack approval inherited from an earlier one.
+				invalidateSlack(key);
+				await cleanupSlack(key).catch((error: Error) => options.onError?.(`${key} slack cleanup`, error.message));
+				issuing.delete(key);
+			},
 			(error: Error) =>
 				issuing.set(key, {
 					error: error.message,
@@ -263,6 +517,9 @@ export function startFleetServer(options: FleetServerOptions) {
 			case "delete": {
 				const pending = issuing.get(key);
 				if (pending?.error !== undefined) {
+					invalidateSlack(key);
+					// Cleanup runs before the irreversible machine deletion so a failure can be retried.
+					await cleanupSlack(key);
 					if (pending.leftover && pending.identity !== undefined) {
 						try {
 							await fleet.runtime.delete(name, pending.identity);
@@ -277,6 +534,8 @@ export function startFleetServer(options: FleetServerOptions) {
 				}
 				if (pending) throw new BadRequest(`${name} is being issued`);
 				logins.get(key)?.cancel();
+				invalidateSlack(key);
+				await cleanupSlack(key);
 				await fleet.runtime.delete(name);
 				await colors.set(key, undefined);
 				return {};
@@ -351,30 +610,65 @@ export function startFleetServer(options: FleetServerOptions) {
 					await chat.close();
 				}
 			}
-			case "slack":
-				return await startSlack(key, fleet, name, typeof body.token === "string" ? body.token.trim() : undefined);
+			case "slack-info": {
+				const tokens = await slackTokens(fleet, name);
+				const team = tokens && (await slackTeam(fetcher, tokens.botToken, tokens.appToken));
+				return { ...(team ? { team } : {}), ...(tokens ? { appId: slackAppId(tokens.appToken) } : {}) };
+			}
+			case "slack-reuse":
+				return await reuseSlack(key, fleet, name);
+			case "slack": {
+				const raw = typeof body.token === "string" ? body.token.trim() : "";
+				const token = raw || undefined;
+				const current = creating.get(key);
+				if (current) {
+					// Only identical intentions share one app; another workspace token gets refused and can retry.
+					if (current.token !== token)
+						throw new BadRequest(`${name} is already being connected to another Slack workspace`);
+					return await current.promise;
+				}
+				const generation = slackGeneration(key);
+				const started = startSlack(key, fleet, name, token, generation).finally(() => {
+					if (creating.get(key)?.promise === started) creating.delete(key);
+				});
+				creating.set(key, { token, promise: started });
+				return await started;
+			}
 			case "slack-approved": {
 				const state = text(body, "state");
 				const approval = approvals.get(state);
 				if (approval?.key !== key) throw new BadRequest("this approval was not started here; connect Slack again");
 				const { app } = approval;
-				// Slack accepts a code once. Keeping the result lets a failed connection be tried
+				// Slack accepts a code once. Keeping the result lets a failed connection or vault write be tried
 				// again with the same app instead of creating another one.
-				if (!approval.finished) {
-					approval.finished = await finishSlackApp(fetcher, app, text(body, "code"));
-					const stored = { botToken: approval.finished.botToken, appToken: app.appToken };
-					await vault.add("slack", `${approval.finished.team.slice(0, 40)} · ${app.appId}`, JSON.stringify(stored));
+				let finished = approval.finished;
+				if (!finished) {
+					finished = await finishSlackApp(fetcher, app, text(body, "code"));
+					approval.finished = finished;
 				}
-				const { botToken, owner, team } = approval.finished;
-				await fleet.connect(name, { platform: "slack", botToken, appToken: app.appToken }, owner);
-				approvals.delete(state);
-				return { team };
+				await assertApprovalCurrent(key, state, approval, name);
+				if (!approval.credentialId) approval.credentialId = await rememberSlackApproval(key, app, finished);
+				await assertApprovalCurrent(key, state, approval, name);
+				await fleet.connect(
+					name,
+					{ platform: "slack", botToken: finished.botToken, appToken: app.appToken },
+					finished.owner,
+				);
+				await assertApprovalCurrent(key, state, approval, name);
+				await settleSlack(key, approval.credentialId);
+				await assertApprovalCurrent(key, state, approval, name);
+				if (approvals.get(state) === approval) approvals.delete(state);
+				return { team: finished.team };
 			}
 			case "discord-links": {
 				// Only the first part of the token leaves the gajae; it is the bot's public id.
 				const script = 'cut -d. -f1 "$HOME/.gajaeway/secrets/discord-token"';
 				const { stdout } = await fleet.runtime.exec(name, ["sh", "-c", script]);
-				return discordLinks(discordIdOf(stdout.trim()));
+				// Asked from inside the gajae, so its token stays there. Without an answer the links still work.
+				const ask = `printf 'header = "Authorization: Bot %s"\\n' "$(cat "$HOME/.gajaeway/secrets/discord-token")" | curl -sf -m 10 -K - https://discord.com/api/v10/users/@me/guilds | jq -c '[.[].name]'`;
+				const guilds = await fleet.runtime.exec(name, ["sh", "-c", ask]);
+				const servers = guilds.exitCode === 0 && guilds.stdout.trim() ? { servers: JSON.parse(guilds.stdout) } : {};
+				return { ...discordLinks(discordIdOf(stdout.trim())), ...servers };
 			}
 			case "discord": {
 				const token = text(body, "token");
@@ -469,7 +763,7 @@ export function startFleetServer(options: FleetServerOptions) {
 						"cache-control": "no-store",
 						"referrer-policy": "no-referrer",
 						"content-security-policy":
-							"default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+							"default-src 'none'; img-src 'self' data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 					},
 				});
 			// Brand artwork, the same pictures the bots wear; nothing here is private.
